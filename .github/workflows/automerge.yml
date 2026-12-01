@@ -195,7 +195,19 @@ jobs:
           fi
           # Run CI on main for the merged commit: tests, then the Render deploy
           # and health checks (a GITHUB_TOKEN merge fires no push event).
-          gh workflow run ci.yml --repo "$REPO" --ref main || echo "::warning::could not dispatch ci.yml"
+          # render.yaml has autoDeploy off, so this dispatch IS the deploy. A
+          # failed dispatch must turn the run red, never pass with a warning.
+          dispatch() {
+            for attempt in 1 2 3 4 5; do
+              if gh workflow run "$1" --repo "$REPO" --ref main; then return 0; fi
+              echo "::warning::dispatch of $1 failed (attempt $attempt of 5)"
+              sleep $((attempt * 5))
+            done
+            echo "::error::Could not dispatch $1 after #$PR merged. Run it by hand from the Actions tab."
+            return 1
+          }
+          dispatched_ok=true
+          dispatch ci.yml || dispatched_ok=false
           # Release when this merge changed VERSION.
           merge_sha=""
           for _ in 1 2 3 4 5; do
@@ -204,8 +216,8 @@ jobs:
             sleep 3
           done
           if [ -z "$merge_sha" ]; then
-            echo "::warning::no merge commit found; not dispatching release.yml"
-            exit 0
+            echo "::error::no merge commit found for #$PR; release.yml was not dispatched."
+            exit 1
           fi
           parent_sha=$(gh api "repos/$REPO/commits/$merge_sha" --jq '.parents[0].sha')
           ver() { gh api "repos/$REPO/contents/VERSION?ref=$1" --jq .content | base64 -d | tr -d '[:space:]'; }
@@ -213,7 +225,8 @@ jobs:
           old_version=$(ver "$parent_sha")
           if [ -n "$new_version" ] && [ "$new_version" != "$old_version" ]; then
             echo "VERSION $old_version -> $new_version: dispatching release.yml."
-            gh workflow run release.yml --repo "$REPO" --ref main || echo "::warning::could not dispatch release.yml"
+            dispatch release.yml || dispatched_ok=false
           else
             echo "VERSION unchanged ($new_version): no release."
           fi
+          if [ "$dispatched_ok" != true ]; then exit 1; fi
