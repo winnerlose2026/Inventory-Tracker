@@ -534,7 +534,10 @@ class ProductionSheet:
 # "CINN. RAISIN", "SALT & PEPPER", "EVERYTHING, SLICED").
 _LINE_RE = re.compile(
     r"^[ \t]*(\d{1,3}(?:,\d{3})+|\d+)[ \t]*CS[ \t]+"
-    r"([A-Z][A-Z0-9\-/.&, \t]*?)[ \t]*$",
+    # Variety = words separated by blanks; trailing blanks are left to the
+    # [ \t]*$ after it. (A lazy class that also held blanks let both parts
+    # fight over a long blank run: O(n^2), CodeQL py/polynomial-redos.)
+    r"([A-Z][A-Z0-9\-/.&,]*(?:[ \t]+[A-Z0-9\-/.&,]+)*)[ \t]*$",
     re.MULTILINE | re.IGNORECASE,
 )
 
@@ -548,7 +551,14 @@ _HEADER_RE = re.compile(
     # leading digits before the warehouse name. Warehouse may contain
     # hyphens (e.g. "CW-MID-ATL", "CW-NY") — Chefs Warehouse routes use
     # them on the PDF header even though the subject uses other forms.
-    r"(\d+)\s+Total\s+Cases\s*\d*\s*([A-Z][A-Z 0-9\-]*?)\s*\.\s*PO\s*\.\s*([A-Z0-9]+)",
+    #
+    # Written so no two adjacent parts can match the same characters (CodeQL
+    # py/polynomial-redos): a run of digits or spaces in a crafted PDF used to
+    # cost O(n^2) -- 0.5 s at 8 KB. The warehouse is words separated by
+    # spaces, so the spaces between words and the ones before "." no longer
+    # compete.
+    r"(?<!\d)(\d+)\s+Total\s+Cases(?:\s*\d+)?\s*"
+    r"([A-Z][A-Z0-9\-]*(?: +[A-Z0-9\-]+)*)\s*\.\s*PO\s*\.\s*([A-Z0-9]+)",
     re.IGNORECASE,
 )
 

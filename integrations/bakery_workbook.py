@@ -278,7 +278,7 @@ def parse_sheet(ws, week_start):
 
 
 def parse_workbook_detailed(source, *, force: bool = False) -> dict:
-    """Parse a workbook (a path, bytes or a binary file object).
+    """Parse a workbook (bytes or a binary file object).
 
     Returns {"labor": [...], "weeks": [...], "problems": [...], "notes":
     [...], "sheets": N, "data_through": "<last week_start>" | ""}.
@@ -290,10 +290,13 @@ def parse_workbook_detailed(source, *, force: bool = False) -> dict:
     if isinstance(source, (bytes, bytearray)):
         validate_xlsx_bytes(bytes(source))
         source = io.BytesIO(bytes(source))
-    elif isinstance(source, (str, Path)):
-        data = Path(source).read_bytes()
-        validate_xlsx_bytes(data)
-        source = io.BytesIO(data)
+    elif isinstance(source, (str, Path)) or not hasattr(source, "read"):
+        # Paths are read by the callers that have one (parse_workbook, the
+        # laptop script), never here: the upload endpoint passes request bytes
+        # straight in, and this keeps a filesystem path off that route
+        # entirely (CodeQL py/path-injection).
+        raise TypeError("parse_workbook_detailed takes bytes or a binary file "
+                        "object; read the file first")
     # read_only=False is deliberate: parse_sheet reads cells by address, and
     # read-only worksheets re-scan on every random access -- across 260+
     # sheets that took minutes. An eager load is ~5 s; data_only=True returns
@@ -338,7 +341,7 @@ def parse_workbook_detailed(source, *, force: bool = False) -> dict:
 
 def parse_workbook(path, *, force: bool = False):
     """(labor_entries, bakery_weeks) -- the shape the laptop script posts."""
-    res = parse_workbook_detailed(path, force=force)
+    res = parse_workbook_detailed(Path(path).read_bytes(), force=force)
     return res["labor"], res["weeks"]
 
 

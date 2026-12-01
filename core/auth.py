@@ -3,6 +3,7 @@
 Session-based login for the browser, INVENTORY_API_TOKEN header for cron jobs
 and scripts. Kept free of any app/blueprint import so anything can depend on it.
 """
+import functools
 import hashlib
 import os
 import secrets
@@ -31,9 +32,19 @@ def _allowed_users() -> set:
 def password_version() -> str:
     """Short fingerprint of the current shared password. Stored in the session
     at login (session["pwv"]) so changing INVENTORY_PASSWORD signs every
-    browser out instead of leaving 30-day cookies alive."""
-    pw = os.environ.get("INVENTORY_PASSWORD", "")
-    return hashlib.sha256(("pwv:" + pw).encode("utf-8")).hexdigest()[:12]
+    browser out instead of leaving 30-day cookies alive.
+
+    Flask session cookies are signed, not encrypted, so anyone holding a
+    cookie can read this value. It is a slow PBKDF2 hash (CodeQL
+    py/weak-sensitive-data-hashing) so it can't be used to guess the password
+    offline the way a plain SHA-256 could; computed once per process."""
+    return _pwv_for(os.environ.get("INVENTORY_PASSWORD", ""))
+
+
+@functools.lru_cache(maxsize=4)
+def _pwv_for(pw: str) -> str:
+    return hashlib.pbkdf2_hmac("sha256", pw.encode("utf-8"),
+                               b"inventory-tracker-pwv", 200_000).hex()[:12]
 
 
 def _require_pwv() -> bool:

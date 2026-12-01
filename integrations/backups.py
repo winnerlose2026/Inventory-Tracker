@@ -214,7 +214,10 @@ def make_snapshot(label: str = "manual", *, record_feed: bool = True) -> dict:
     except Exception as exc:  # noqa: BLE001
         print("[backups] snapshot failed: %s: %s" % (type(exc).__name__, exc),
               file=sys.stderr)
-        result = {"ok": False, "error": "%s: %s" % (type(exc).__name__, exc)}
+        # Type only: this result is returned by /api/admin/backup/run, and the
+        # full message is in the log line above (CodeQL py/stack-trace-exposure).
+        result = {"ok": False,
+                  "error": "%s (see server log)" % type(exc).__name__}
     if result.get("ok"):
         feed_health.clear_issue("backup-failed")
         feed_health.clear_issue("backup-disk-low")
@@ -243,6 +246,19 @@ def make_snapshot(label: str = "manual", *, record_feed: bool = True) -> dict:
     return result
 
 
+def _contained(base: Path, name: str) -> Path:
+    """base/name, refused unless it stays a direct child of ``base``.
+
+    The label is cleaned to [a-z0-9-] before it gets here, but the check sits
+    right on the path so the guarantee does not depend on every caller (and
+    so CodeQL py/path-injection can see it)."""
+    root = os.path.normpath(str(base))
+    full = os.path.normpath(os.path.join(root, name))
+    if not full.startswith(root + os.sep) or os.sep in full[len(root) + 1:]:
+        raise ValueError("backup name escapes the backup folder")
+    return Path(full)
+
+
 def _make_snapshot(label: str) -> dict:
     free = free_bytes()
     if 0 <= free < MIN_FREE_BYTES:
@@ -253,13 +269,15 @@ def _make_snapshot(label: str) -> dict:
     bdir.mkdir(parents=True, exist_ok=True)
     now = _utcnow()
     stamp = now.strftime("%Y%m%dT%H%M%SZ")
-    name = "%s-%s.tar.gz" % (stamp, label)
+    final = _contained(bdir, "%s-%s.tar.gz" % (stamp, label))
     n = 1
-    while (bdir / name).exists():        # two snapshots in one second
+    while final.exists():                # two snapshots in one second
         n += 1
-        name = "%s-%s.tar.gz" % (stamp, _clean_label("%s-%d" % (label[:36], n)))
+        final = _contained(bdir, "%s-%s.tar.gz" % (
+            stamp, _clean_label("%s-%d" % (label[:36], n))))
+    name = final.name
     stage = bdir / (".staging-%s-%d" % (stamp, os.getpid()))
-    partial = bdir / ("." + name + ".partial")
+    partial = final.with_name("." + name + ".partial")
     try:
         stage.mkdir(parents=True, exist_ok=False)
         staged = []
@@ -304,9 +322,9 @@ def _make_snapshot(label: str) -> dict:
                 tar.addfile(info, io.BytesIO(mbytes))
             raw.flush()
             os.fsync(raw.fileno())
-        os.replace(partial, bdir / name)
+        os.replace(partial, final)
         it._fsync_dir(bdir)
-        size = (bdir / name).stat().st_size
+        size = final.stat().st_size
         return {"ok": True, "name": name, "size": size, "label": label,
                 "ts": manifest["created"], "files": manifest["files"]}
     finally:

@@ -448,7 +448,11 @@ def _send_email(subject: str, body: str) -> tuple:
             return True, "sent to %s" % ", ".join(payload["to"])
         return False, str(data.get("error") or "send failed")[:300]
     except Exception as exc:  # noqa: BLE001
-        return False, "%s: %s" % (type(exc).__name__, exc)
+        # Full text to the log only: this detail is returned by
+        # POST /api/watchdog/run (CodeQL py/stack-trace-exposure).
+        print("[watchdog] send failed: %s: %s" % (type(exc).__name__, exc),
+              file=sys.stderr)
+        return False, "%s (see server log)" % type(exc).__name__
 
 
 def _state_path():

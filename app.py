@@ -55,9 +55,12 @@ from core.auth import derive_secret_key  # noqa: E402
 app.config["SECRET_KEY"], _SECRET_KEY_SOURCE = derive_secret_key()
 if _SECRET_KEY_SOURCE not in ("FLASK_SECRET_KEY", "SECRET_KEY"):
     import sys as _sys
-    print("[auth] WARNING: FLASK_SECRET_KEY is not set; session key source is "
-          "%s. Set FLASK_SECRET_KEY in the Render dashboard (changing it signs "
-          "everyone out once)." % _SECRET_KEY_SOURCE, file=_sys.stderr)
+    print("[auth] WARNING: FLASK_SECRET_KEY is not set; the session key is %s. "
+          "Set FLASK_SECRET_KEY in the Render dashboard (changing it signs "
+          "everyone out once)." % ("random per process"
+                                   if _SECRET_KEY_SOURCE == "random"
+                                   else "derived from another variable"),
+          file=_sys.stderr)
 # Largest request body accepted (ingest payloads with attachments run a few
 # MB). Without a cap one oversized POST could exhaust the worker's memory.
 app.config["MAX_CONTENT_LENGTH"] = int(
