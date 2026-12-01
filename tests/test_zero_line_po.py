@@ -1,5 +1,7 @@
 """A PO PDF that parses to zero lines is an error, a queue entry and an issue
 (review 2026-11-12, item 1). It used to return events=[] errors=[] and vanish."""
+import pytest
+
 import inventory_tracker as it
 from integrations import email_scanner as ES
 from integrations.usfoods_po_parser import UsFoodsPO
@@ -33,6 +35,30 @@ def test_non_po_pdf_with_no_lines_stays_quiet(monkeypatch):
         b"not a pdf", "US Foods", "<m>", "Vendor portal invoice 4411",
         filename="Invoice_4411.pdf")
     assert events == [] and errors == []
+
+
+@pytest.mark.parametrize("name", [
+    "- US Foods Document Delivery - WillCallInvoice - 1241362",  # 2026-11-20
+    "Invoice_1241362", "Invoices for 11/20", "INVOICE1241362",
+    "Document Delivery - WillCallStatement - 123",
+    "Document Delivery - CreditMemo - 123", "PastDue notice",
+])
+def test_usf_paperwork_word_runs_are_not_dropped_pos(monkeypatch, name):
+    """Run-together / suffixed paperwork names stay quiet even when the PDF's
+    own text carries a "PO Number" field (the real WillCallInvoice did)."""
+    monkeypatch.setattr(ES, "_usfoods_parse_po_pdf", lambda b: UsFoodsPO())
+    monkeypatch.setattr(ES, "_pdf_text_looks_like_po", lambda b: True)
+    events, errors = ES._usfoods_po_to_events(
+        b"not a pdf", "US Foods", "<m>", name, filename=name + ".pdf")
+    assert events == [] and errors == []
+
+
+def test_real_po_request_name_is_still_a_po(monkeypatch):
+    monkeypatch.setattr(ES, "_usfoods_parse_po_pdf", lambda b: UsFoodsPO())
+    events, errors = ES._usfoods_po_to_events(
+        b"%PDF", "US Foods", "<m>", "US Foods PO Request - 7135734C",
+        filename="US Foods PO Request - 7135734C - Date 112026.PDF")
+    assert len(errors) == 1 and ES.is_po_failure(errors[0])
 
 
 def test_scan_queues_the_message_and_raises_an_issue(monkeypatch):
