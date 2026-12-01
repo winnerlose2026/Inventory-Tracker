@@ -4,6 +4,7 @@ new failure, the cron fails on it, a failed scan still stamps scan health, and
 (review 2026-11-12, item 7)."""
 import importlib
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -40,10 +41,13 @@ def test_failure_classes():
 
 
 def test_each_problem_is_a_new_failure_exactly_once(tmp_path, monkeypatch):
+    # Received yesterday, so it stays inside the 14-day lookback whatever day
+    # the suite runs. The fixed date it had went stale once it aged out.
+    received = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
     unparsed = [{"kind": "report", "reason": "no events parsed", "id": "<u1@x>",
                  "mailbox": "jd@ms.hhbagels.com", "sender": "maria.hernandez@usfoods.com",
                  "subject": "Weekly Inventory & Usage Report", "filenames": [],
-                 "received": "2026-11-09T14:00:05Z", "sent": ""}]
+                 "received": received, "sent": ""}]
     evt = ES.EmailEvent(event_type="on_hand",
                         item=SyncItem(quantity=5, distributor="US Foods",
                                       variety="Rainbow", warehouse="Nowhere, ZZ"))
