@@ -35,6 +35,18 @@ def test_non_po_pdf_with_no_lines_stays_quiet(monkeypatch):
     assert events == [] and errors == []
 
 
+def test_usf_will_call_invoice_is_not_a_dropped_po(monkeypatch):
+    """US Foods' "Document Delivery - WillCallInvoice" PDF (2026-11-20): the
+    word run "WillCallInvoice" has no word boundary before "Invoice"."""
+    monkeypatch.setattr(ES, "_usfoods_parse_po_pdf", lambda b: UsFoodsPO())
+    # the invoice's own text carries a "PO Number" field
+    monkeypatch.setattr(ES, "_pdf_text_looks_like_po", lambda b: True)
+    subj = "- US Foods Document Delivery - WillCallInvoice - 1241362"
+    events, errors = ES._usfoods_po_to_events(
+        b"not a pdf", "US Foods", "<m>", subj, filename=subj + ".pdf")
+    assert events == [] and errors == []
+
+
 def test_scan_queues_the_message_and_raises_an_issue(monkeypatch):
     monkeypatch.setattr(ES, "_usfoods_parse_po_pdf", lambda b: UsFoodsPO())
     msg = mime("buyer@usfoods.com", "US Foods PO Request - 7135734C",

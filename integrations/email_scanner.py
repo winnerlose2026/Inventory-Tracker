@@ -410,8 +410,11 @@ def fetch_failed_error(upn: str, subject: str, sender: str) -> str:
 # statements and delivery paperwork the same senders also attach as PDFs.
 _PO_HINT_RE = re.compile(
     r"(?<![A-Za-z])P\.?O\.?(?![A-Za-z])|purchase\s*order", re.I)
+# "invoice" has no leading \b: US Foods names will-call paperwork
+# "WillCallInvoice" (2026-11-20), which a word boundary never matched, so a
+# zero-line invoice PDF was raised as a dropped PO for two weeks.
 _NOT_PO_HINT_RE = re.compile(
-    r"\b(invoice|statement|remittance|credit memo|past due|affidavit"
+    r"invoice\b|\b(statement|remittance|credit memo|past due|affidavit"
     r"|payment advice|check\s*#)", re.I)
 # A PDF whose own text says it is a payment document, not an order. Cheney's
 # accounts-payable "Check #  $0.00" mail (2026-11-13) attaches an ACH
