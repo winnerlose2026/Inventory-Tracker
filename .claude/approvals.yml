@@ -1,0 +1,23 @@
+# Claude Approvals policy. JD's merge gate, 2026-12-01.
+#
+# A pull request merges only after Claude's Code Review passes, which means no
+# Important finding is still open. PR Steward fixes or answers the findings and
+# CI failures; once the review reads pass, Claude approves and the
+# "Claude Approvals" check goes green. Until then the check holds the merge: the
+# rule asks for two people, which this one-person repo can't supply, so nothing
+# merges on a failed or missing review.
+#
+# Changes to protected files (this policy, REVIEW.md, CODEOWNERS and the like)
+# also need a person. When JD's own commit is the latest, he counts. Otherwise
+# he comments "@claude approve" on the PR.
+#
+# Reference: https://code.claude.com/docs/en/approvals-policy
+version: 1
+rules:
+  - purpose: "Hold every change until Claude's Code Review passes. Then Claude's approval is enough."
+    paths: ["**"]
+    nested: inherit
+    verdict: { claude: comments, seats: 2 }
+    override:
+      - if: "claude/code_review = pass"
+        verdict: { claude: approves, seats: [{ count: 1, from: [humans, bots, "!bot:github-actions"] }] }
