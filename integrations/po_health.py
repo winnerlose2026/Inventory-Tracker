@@ -389,6 +389,13 @@ def untracked_pos(now: datetime) -> dict:
         key = _norm_po_key(po)
         if not key or key in known or not any(ch.isdigit() for ch in key):
             return
+        # Lineage splits one all-digit PO across trucks and bills the extra
+        # truck as <PO>A / <PO>B (1202942A was 1202942, JD 2026-12-01). Letter
+        # endings are part of US Foods PO numbers, so only an all-digit base
+        # that the ledger knows counts.
+        if (len(key) > 1 and key[-1].isalpha() and key[:-1].isdigit()
+                and key[:-1] in known):
+            return
         out.setdefault(key, {"po_number": str(po).strip(), "seen": []})["seen"].append(where)
 
     try:

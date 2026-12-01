@@ -230,7 +230,8 @@ def test_untracked_pos_from_threads_freight_and_production(tmp_path, monkeypatch
     it.save_inventory({"plain bagel 4oz [usf - houston]": {
         "name": "Plain Bagel 4oz [USF - Houston]", "warehouse": "Houston, TX",
         "distributor": "US Foods",
-        "on_order": [{"po_number": "KNOWN1", "qty": 56, "eta": day(-10)}]}})
+        "on_order": [{"po_number": "KNOWN1", "qty": 56, "eta": day(-10)},
+                     {"po_number": "1202942", "qty": 56, "eta": day(-10)}]}})
     it.save_canceled_pos({"CANCELED9": {"reason": "x"}})
     it.save_po_delivery_threads({"synced_at": now.isoformat(), "not_in_tracker": [
         {"po_number": "014511763291", "request_sent": day(3) + "T15:00:00Z",
@@ -246,13 +247,19 @@ def test_untracked_pos_from_threads_freight_and_production(tmp_path, monkeypatch
         {"invoice_number": "F1", "po_number": "7777777B2", "distributor": "US Foods",
          "ship_date": day(5), "dest_dc": "Houston, TX"},
         {"invoice_number": "F2", "po_number": "KNOWN1", "distributor": "US Foods",
-         "ship_date": day(5), "dest_dc": "Houston, TX"}])
+         "ship_date": day(5), "dest_dc": "Houston, TX"},
+        # Lineage's split-truck suffix on a booked all-digit PO: not lost
+        {"invoice_number": "F3", "po_number": "1202942A", "distributor": "Chefs Warehouse",
+         "ship_date": day(5), "dest_dc": "Hanover, MD"},
+        # an all-digit base nobody booked is still flagged
+        {"invoice_number": "F4", "po_number": "5550001A", "distributor": "Chefs Warehouse",
+         "ship_date": day(5), "dest_dc": "Hanover, MD"}])
     it._write_json(it.PRODUCTION_FILE, [
         {"po_number": "CWNY.PO.1209205", "distributor": "Chefs Warehouse",
          "production_date": day(4), "total_cases": 56, "warehouse": "Bronx, NY"},
         {"po_number": "", "distributor": "US Foods", "production_date": day(4)}])
     found = PH.untracked_pos(now)
-    assert set(found) == {"014511763291", "7777777B2", "CWNY.PO.1209205"}
+    assert set(found) == {"014511763291", "7777777B2", "CWNY.PO.1209205", "5550001A"}
     out = PH.run_checks()
     assert out["untracked"]["untracked"] == sorted(found)
     iss = feed_health.snapshot()["issues"]
