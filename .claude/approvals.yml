@@ -20,4 +20,4 @@ rules:
     verdict: { claude: comments, seats: 2 }
     override:
       - if: "claude/code_review = pass"
-        verdict: { claude: approves, seats: [{ count: 1, from: everyone }] }
+        verdict: { claude: approves, seats: [{ count: 1, from: [humans, bots, "!bot:github-actions"] }] }
