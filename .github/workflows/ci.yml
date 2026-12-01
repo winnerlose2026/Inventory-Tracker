@@ -4,6 +4,9 @@ on:
   push:
     branches: [ main ]
   pull_request:
+  # automerge.yml dispatches this on main after it merges a PR: a merge made
+  # with GITHUB_TOKEN fires no push event, and the deploy below must still run.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -90,7 +93,7 @@ jobs:
   # the cron never runs new scan code against an old or broken web service.
   deploy:
     needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     # One deploy at a time, in push order; a newer push waits rather than
     # cancelling a deploy that is half-way through.

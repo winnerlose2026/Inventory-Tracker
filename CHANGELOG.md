@@ -4,6 +4,49 @@ All notable changes to the H&H Bagels Inventory Tracker. Versions follow
 [semantic versioning](https://semver.org/); the current version is in `VERSION`
 and is reported live at `/healthz`.
 
+## [1.4.0] — 2026-12-01
+
+### Added
+- **Hourly snapshots** of every data file, with restore and upload.
+- **Feed health and an hourly watchdog** that emails once per problem;
+  `/readyz` and authenticated `/healthz/deep`.
+- **Scanned production sheets read by OCR** every 10 minutes, with a self-test
+  on Render; Toast sales moved into SQLite with a nightly pull.
+- Mailbox scans fire when distributor mail arrives (debounced), across every
+  folder except Sent, Drafts, Deleted and Junk.
+- One rep registry (`GET /api/reps`); cross-check of distributor-reported
+  on-order against pending POs; alert when a warehouse goes quiet on POs.
+- Cheney EDI 810 invoices stored and checked against reported usage.
+- Lineage: carrier delivery confirmations accepted, follow-ups run through the
+  cutover, and H&H can set the planned Woodside pickup date.
+- Order plan shows each DC's data age and a seasonal uplift.
+- Auto-merge: PRs merge on their own once CI is green and Claude Ship's Code
+  Review and Approvals pass; releases publish when `VERSION` changes.
+
+### Changed
+- UI shows failed saves and loads, a health banner, and data-age / stale cues;
+  late POs read as Late on Pending POs, same rule as the Planner.
+- Production planner: one capacity model; late POs stay in the bake queue.
+- Bakery workbook is ingested on the server.
+- Auth: stable session key, password-versioned sessions, scoped tokens, admins.
+  The session password fingerprint is now PBKDF2 (everyone signs in once more).
+- CI serialises deploys, verifies the release on `/healthz`, and pins the route list.
+- Merges to `main` go only through PRs that pass Claude Ship's review gate.
+
+### Fixed
+- Production sheets no longer lose lines, sheets or whole weeks quietly.
+- Large unexplained shrinks of inventory or the ledger are refused; on-hand
+  counts are bounded; reports that repeat the last count are held.
+- PO parsers reconcile lines against the PDF total; Chefs Warehouse's newest
+  document wins; duplicate PO revisions collapse by document order.
+- Atomic saves everywhere; Graph subscription state is read and written safely
+  and survives a Microsoft 503.
+- The same email is never sent twice within 24 hours.
+- Relabeled US Foods and Manassas report columns are read.
+- Nightly out-of-memory restart stopped.
+- CodeQL: linear-time production-sheet regexes, contained backup paths, no
+  exception text in API responses, validated Graph sender.
+
 ## [1.3.0] — 2026-11-04
 
 ### Added

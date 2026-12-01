@@ -1,0 +1,58 @@
+name: Release
+
+# Keeps GitHub Releases in step with VERSION (which /healthz reports live).
+# Runs when a merge to main changes VERSION, or by hand (Actions -> Release ->
+# Run workflow). Auto-merges made with GITHUB_TOKEN fire no push event, so
+# automerge.yml dispatches this workflow itself when VERSION changed.
+#
+# Tags v<VERSION> at the commit on main and publishes a release whose notes are
+# that version's section of CHANGELOG.md plus GitHub's generated PR list. If
+# the release already exists it does nothing.
+on:
+  push:
+    branches: [main]
+    paths: [VERSION]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Publish v<VERSION> if it isn't released yet
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ver="$(tr -d '[:space:]' < VERSION)"
+          if ! [[ "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::VERSION '$ver' is not MAJOR.MINOR.PATCH"
+            exit 1
+          fi
+          tag="v$ver"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::notice::Release $tag already exists. Nothing to do."
+            exit 0
+          fi
+          # This version's section of CHANGELOG.md: from its "## [x.y.z]"
+          # heading up to the next "## [" heading.
+          awk -v v="$ver" '
+            index($0, "## [" v "]") == 1 {on=1; next}
+            on && /^## \[/ {exit}
+            on {print}
+          ' CHANGELOG.md > notes.md
+          if ! grep -q '[^[:space:]]' notes.md; then
+            echo "::error::CHANGELOG.md has no section for [$ver]. Add one before bumping VERSION."
+            exit 1
+          fi
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "$tag" \
+            --notes-file notes.md --generate-notes
