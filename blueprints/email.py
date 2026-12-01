@@ -3,6 +3,7 @@ the ingest-events endpoint. Extracted from app.py (refactor — see
 REFACTOR_PLAN.md). Shared helpers come from core/."""
 import contextlib
 import os
+import re
 from datetime import datetime, timedelta
 
 from flask import Blueprint, jsonify, request
@@ -619,7 +620,11 @@ def api_scan_health():
             sku_count = len(_inv)
             sku_gaps = _sku_count_gaps(_inv, STALE_COUNT_DAYS)
         except DataFileCorrupt as exc:
-            sku_count, inventory_error = -1, str(exc)
+            # The exception names the file and parser position; that goes to
+            # the log, the response just says what is wrong.
+            _log_exc(exc, "scan health inventory count")
+            sku_count, inventory_error = -1, ("inventory.json exists but will "
+                                              "not parse (see server log)")
         except Exception as exc:  # noqa: BLE001
             _log_exc(exc, "scan health inventory count")
             sku_count, inventory_error = -1, "inventory unreadable"
@@ -1135,6 +1140,11 @@ def api_cheney_stock_images():
             lookback = 9
         lookback = max(1, min(lookback, 60))
         sender = (request.args.get("sender") or "mross@cheneybrothers.com").strip().lower()
+        # Only an email address may reach the Graph $search below.
+        if not re.fullmatch(r"[a-z0-9._%+\-]{1,64}@[a-z0-9\-]{1,63}(?:\.[a-z0-9\-]{1,63}){1,4}",
+                            sender):
+            return jsonify({"ok": False, "error": "sender must be an email address",
+                            "facilities": []}), 400
 
         client = EmailInboxClient()
         if not client._has_ms365_credentials():
@@ -1160,6 +1170,10 @@ def api_cheney_stock_images():
             list_url = (f"{GRAPH_BASE}/users/{uq}/messages?$search={search}"
                         f"&$select=id,subject,receivedDateTime,hasAttachments,from"
                         f"&$top=25")
+            if (urllib.parse.urlparse(list_url).hostname or "").lower() \
+                    not in _TRUSTED_OUTBOUND_HOSTS:
+                errors.append(f"{user}: list: refused untrusted host")
+                continue
             try:
                 _req = urllib.request.Request(list_url, method="GET", headers={
                     "Authorization": f"Bearer {token}",

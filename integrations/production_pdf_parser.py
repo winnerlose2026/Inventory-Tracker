@@ -534,23 +534,79 @@ class ProductionSheet:
 # "CINN. RAISIN", "SALT & PEPPER", "EVERYTHING, SLICED").
 _LINE_RE = re.compile(
     r"^[ \t]*(\d{1,3}(?:,\d{3})+|\d+)[ \t]*CS[ \t]+"
-    r"([A-Z][A-Z0-9\-/.&, \t]*?)[ \t]*$",
+    # Variety = words separated by blanks; trailing blanks are left to the
+    # [ \t]*$ after it. (A lazy class that also held blanks let both parts
+    # fight over a long blank run: O(n^2), CodeQL py/polynomial-redos.)
+    r"([A-Z][A-Z0-9\-/.&,]*(?:[ \t]+[A-Z0-9\-/.&,]+)*)[ \t]*$",
     re.MULTILINE | re.IGNORECASE,
 )
 
 _TRAILING_LOT_DATE_RE = re.compile(r"\s+\d[\d/]{7,}$")
 
 # "<total> Total Cases<WAREHOUSE>.PO.<po_number>"
-_HEADER_RE = re.compile(
-    # "<total> Total Cases [<lot_digits>] <WAREHOUSE>.PO.<po_number>"
-    # La Mirada renders an extra lot # between "Cases" and the warehouse
-    # because of how pypdf merges adjacent text runs; absorb optional
-    # leading digits before the warehouse name. Warehouse may contain
-    # hyphens (e.g. "CW-MID-ATL", "CW-NY") — Chefs Warehouse routes use
-    # them on the PDF header even though the subject uses other forms.
-    r"(\d+)\s+Total\s+Cases\s*\d*\s*([A-Z][A-Z 0-9\-]*?)\s*\.\s*PO\s*\.\s*([A-Z0-9]+)",
+#
+# Matched in two steps so no regex has two adjacent parts that can match the
+# same characters (CodeQL py/polynomial-redos; a run of digits or spaces in a
+# crafted PDF used to cost O(n^2)):
+#   1. _TOTAL_CASES_RE finds each "Total Cases" anchor.
+#   2. _header_total() reads the digits just before it by hand, and
+#      _HEADER_TAIL_RE matches what follows.
+# La Mirada renders an extra lot # between "Cases" and the warehouse because
+# of how pypdf merges adjacent text runs, so the tail absorbs optional digits
+# before the warehouse name. The warehouse may contain hyphens (e.g.
+# "CW-MID-ATL", "CW-NY") and spaces; Chefs Warehouse routes use them on the
+# PDF header even though the subject uses other forms. The name is capped at
+# 80 characters so a header anchor repeated many times cannot each scan to the
+# end of the text.
+_TOTAL_CASES_RE = re.compile(r"Total[ \t\r\n]+Cases", re.IGNORECASE)
+_HEADER_TAIL_RE = re.compile(
+    r"([A-Z][A-Z0-9\- ]{0,79})\.[ \t\r\n]*PO[ \t\r\n]*\.[ \t\r\n]*([A-Z0-9]+)",
     re.IGNORECASE,
 )
+
+
+def _header_total(text: str, end: int) -> "tuple[int, int] | None":
+    """Digits (with at least one whitespace char) just before text[:end]."""
+    i = end
+    while i > 0 and text[i - 1].isspace():
+        i -= 1
+    if i == end:
+        return None
+    j = i
+    while j > 0 and text[j - 1] in "0123456789":
+        j -= 1
+    if j == i:
+        return None
+    return j, i
+
+
+def _skip_lot_digits(text: str, i: int) -> int:
+    """Index of the warehouse name: skip blanks, an optional lot number and
+    blanks again, by hand so there is nothing to backtrack over."""
+    n = len(text)
+    while i < n and text[i].isspace():
+        i += 1
+    j = i
+    while j < n and text[j] in "0123456789":
+        j += 1
+    if j == i:
+        return i
+    while j < n and text[j].isspace():
+        j += 1
+    return j
+
+
+def _match_header(text: str):
+    """(total_cases, warehouse_raw, po_number) from the first header, or None."""
+    for anchor in _TOTAL_CASES_RE.finditer(text):
+        digits = _header_total(text, anchor.start())
+        if not digits:
+            continue
+        tail = _HEADER_TAIL_RE.match(text, _skip_lot_digits(text, anchor.end()))
+        if tail:
+            return int(text[digits[0]:digits[1]]), tail.group(1), tail.group(2)
+    return None
+
 
 # Fallback: extract the warehouse from a Daily Production subject line.
 # Subjects observed in the wild:
@@ -893,12 +949,12 @@ def parse_production_text(text: str, subject: str = "",
         return sheet
 
     # Header — warehouse + PO number from "<total> Total Cases<WAREHOUSE>.PO.<po#>"
-    m = _HEADER_RE.search(text)
+    m = _match_header(text)
     if m:
-        sheet.total_cases = int(m.group(1))
+        sheet.total_cases = m[0]
         sheet.header_total_cases = sheet.total_cases
-        sheet.warehouse_raw = m.group(2).strip()
-        sheet.po_number = m.group(3).strip()
+        sheet.warehouse_raw = m[1].strip()
+        sheet.po_number = m[2].strip()
         sheet.po_body = sheet.po_number
         sheet.warehouse, sheet.distributor = _classify_warehouse(sheet.warehouse_raw)
     sheet.po_subject = subject_po(subject)

@@ -131,7 +131,7 @@ def main() -> int:
         return 2
 
     try:
-        res = parse_workbook_detailed(path, force=args.force)
+        res = parse_workbook_detailed(path.read_bytes(), force=args.force)
     except WorkbookError as exc:
         # Nothing is posted: every run REPLACES all stored bakery rows, so a
         # mis-dated or truncated workbook must not overwrite good history.

@@ -220,12 +220,18 @@ async function api(url, method = 'GET', body = null, opts = {}) {
     }
   }
   if (r.ok && !raw.trim()) return {};   // 204 / empty success
-  const snippet = raw
-    .replace(/<script[\s\S]*?<\/script>/gi, ' ')
-    .replace(/<[^>]*>/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-    .slice(0, 180);
+  // Plain text of the error page via the browser's own parser (no scripts run
+  // in a DOMParser document); a regex tag filter misses forms like
+  // </script > (CodeQL js/bad-tag-filter).
+  let snippet = '';
+  try {
+    const doc = new DOMParser().parseFromString(raw, 'text/html');
+    doc.querySelectorAll('script, style').forEach(el => el.remove());
+    snippet = (doc.body ? doc.body.textContent : '') || '';
+  } catch (_) {
+    snippet = '';
+  }
+  snippet = snippet.replace(/\s+/g, ' ').trim().slice(0, 180);
   const where = `${method} ${url}`;
   const status = `HTTP ${r.status}${r.statusText ? ' ' + r.statusText : ''}`;
   if (r.status === 502 || r.status === 503 || r.status === 504) {
