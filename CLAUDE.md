@@ -105,4 +105,12 @@ A PR is ready to merge only when all of these hold on its head commit:
   get a reply but don't hold the merge.
 
 Open PRs ready for review, not as drafts. Code Review and PR Steward skip drafts.
+
+Once all of that holds, `.github/workflows/automerge.yml` squash-merges the PR
+and deletes its branch, then dispatches `ci.yml` on main (tests + Render
+deploy). Add the `hold` label, or open a draft, to keep a PR from merging.
+
+Releases follow `VERSION`. To cut one, bump `VERSION` and add its
+`## [x.y.z]` section to `CHANGELOG.md` in the same PR; `release.yml` then tags
+`vx.y.z` and publishes the release with that section as its notes.
 `main` takes changes only through PRs that pass this gate.

@@ -1,0 +1,232 @@
+name: Auto-merge when green
+
+# Owner policy (JD, 2026-12-01): PRs merge on their own once every check is
+# green AND Claude Ship is done. No manual "merge" click, no PR left lingering.
+# Ported from toast-mcp-server's automerge.yml; same gate.
+#
+# The job waits until, on the head commit:
+#   - CI's required checks ("test", "ocr-tests") exist and succeeded, and no
+#     other check run failed;
+#   - Claude's "Claude Code Review" check has finished and the "Claude
+#     Approvals" check passed (.claude/approvals.yml: it passes only once Code
+#     Review has no open Important finding). Both must come from the Claude
+#     GitHub App (slug "claude"), so a workflow can't fake them;
+#   - PR Steward isn't mid-fix (no `claude-pr-steward-is-working` label);
+#   - no Important (🔴) finding from claude[bot] is still open. Optional nits
+#     don't hold the merge, as they don't hold Claude Approvals.
+# When the Approvals check turns green later (after a fix, or a finding closed
+# without a push), its check_run event re-runs this job.
+#
+# Scope: non-draft PRs into main opened from a branch in THIS repo by the repo
+# owner (that includes Claude sessions, which push as the owner). Fork PRs and
+# other authors are never auto-merged.
+#
+# It squash-merges and deletes the branch. To hold a PR back, open it as a
+# draft or add the `hold` label.
+#
+# Post-merge. A merge made with GITHUB_TOKEN fires no push event, so CI's
+# push-only deploy job would never run. This job therefore dispatches ci.yml on
+# main (tests + the Render deploy + health checks), and release.yml when the
+# merge changed VERSION.
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review, labeled, unlabeled]
+    branches: [main]
+  check_run:
+    types: [completed]
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  actions: write
+
+jobs:
+  automerge:
+    if: >-
+      (github.event_name == 'pull_request' &&
+      github.event.pull_request.state == 'open' &&
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == github.repository_owner &&
+      !contains(github.event.pull_request.labels.*.name, 'hold')) ||
+      (github.event_name == 'check_run' &&
+      github.event.check_run.name == 'Claude Approvals' &&
+      github.event.check_run.app.slug == 'claude' &&
+      github.event.check_run.conclusion == 'success')
+    # Job-level, so a check_run event whose `if` skips this job can't cancel a
+    # run that is waiting to merge.
+    concurrency:
+      group: automerge-${{ github.event.pull_request.number || github.event.check_run.head_sha }}
+      cancel-in-progress: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      # A check_run event carries no PR, so find the open PR for that commit and
+      # apply the same owner / same-repo / not-draft / no-hold rules as above.
+      - name: Find the PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          EV_PR: ${{ github.event.pull_request.number }}
+          EV_SHA: ${{ github.event.pull_request.head.sha || github.event.check_run.head_sha }}
+        run: |
+          set -euo pipefail
+          if [ -n "$EV_PR" ]; then
+            echo "PR=$EV_PR" >> "$GITHUB_ENV"
+            echo "SHA=$EV_SHA" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          pr=$(gh api "repos/$REPO/commits/$EV_SHA/pulls" --jq \
+            "[.[] | select(.state == \"open\" and .draft == false and .base.ref == \"main\" and .head.repo.full_name == \"$REPO\" and .user.login == \"$OWNER\" and .head.sha == \"$EV_SHA\" and ([.labels[].name] | index(\"hold\") == null))] | .[0].number // empty")
+          if [ -z "$pr" ]; then
+            echo "No open owner PR at $EV_SHA that this job may merge."
+            echo "SKIP=true" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          echo "PR=$pr" >> "$GITHUB_ENV"
+          echo "SHA=$EV_SHA" >> "$GITHUB_ENV"
+
+      - name: Wait for checks, then merge if all green
+        if: env.SKIP != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          SELF: automerge
+          # Check-run names that must exist AND succeed. Keep in sync with the
+          # job names in ci.yml and main's required status checks.
+          REQUIRED: |-
+            test
+            ocr-tests
+        run: |
+          set -euo pipefail
+          sleep 30
+          merged=false
+          for _ in $(seq 1 80); do
+            pr_state=$(gh api "repos/$REPO/pulls/$PR" --jq .state)
+            if [ "$pr_state" = "closed" ]; then
+              echo "PR is no longer open. Nothing to do."
+              exit 0
+            fi
+            if [ "$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)" != "$SHA" ]; then
+              echo "Head moved. The newer run will handle it."
+              exit 0
+            fi
+            runs=$(gh api "repos/$REPO/commits/$SHA/check-runs?per_page=100" \
+              --jq "[.check_runs[] | select(.name != env.SELF)]")
+            # The two Claude checks are judged below, not here: "Claude Approvals"
+            # reads as not passing while Code Review findings are still being fixed.
+            failed=$(jq -r '[.[] | select(.name != "Claude Approvals" and .name != "Claude Code Review") | select(.status == "completed" and (.conclusion | IN("success","skipped","neutral") | not)) | .name] | join(", ")' <<<"$runs")
+            if [ -n "$failed" ]; then
+              echo "::error::Not merging: failed checks: $failed"
+              exit 1
+            fi
+            pending=$(jq '[.[] | select(.status != "completed")] | length' <<<"$runs")
+            missing=""
+            while IFS= read -r name; do
+              [ -z "$name" ] && continue
+              ok=$(jq --arg n "$name" '[.[] | select(.name == $n and .status == "completed" and .conclusion == "success")] | length' <<<"$runs")
+              if [ "$ok" -eq 0 ]; then missing="${missing:+$missing, }$name"; fi
+            done <<<"$REQUIRED"
+            claude_latest() {
+              jq -c --arg n "$1" '[.[] | select(.name == $n and .app.slug == "claude")] | sort_by(.started_at) | last // empty' <<<"$runs"
+            }
+            review=$(claude_latest "Claude Code Review")
+            approvals=$(claude_latest "Claude Approvals")
+            claude_wait=""
+            if [ -z "$review" ] || [ "$(jq -r .status <<<"$review")" != "completed" ]; then
+              claude_wait="Code Review not finished"
+            elif [ -z "$approvals" ] || [ "$(jq -r .status <<<"$approvals")" != "completed" ]; then
+              claude_wait="Claude Approvals not finished"
+            elif [ "$(jq -r .conclusion <<<"$approvals")" != "success" ]; then
+              claude_wait="Claude Approvals: $(jq -r '.output.title // .conclusion' <<<"$approvals")"
+            fi
+            if [ -z "$claude_wait" ]; then
+              steward=$(gh api "repos/$REPO/issues/$PR/labels" --jq '[.[].name] | index("claude-pr-steward-is-working") != null')
+              if [ "$steward" = "true" ]; then claude_wait="PR Steward is working"; fi
+            fi
+            if [ -z "$claude_wait" ]; then
+              # The $-names in the query are GraphQL variables, not shell ones.
+              # shellcheck disable=SC2016
+              open_threads=$(gh api graphql -F owner="${REPO%/*}" -F repo="${REPO#*/}" -F num="$PR" -f query='
+                query($owner: String!, $repo: String!, $num: Int!) {
+                  repository(owner: $owner, name: $repo) { pullRequest(number: $num) {
+                    reviewThreads(first: 100) { nodes { isResolved comments(first: 1) { nodes { body author { login __typename } } } } } } } }' \
+                --jq '[.data.repository.pullRequest.reviewThreads.nodes[] | select(.isResolved | not) | .comments.nodes[0] | select(.author.__typename == "Bot" and ((.author.login | ascii_downcase) == "claude" or (.author.login | ascii_downcase) == "claude[bot]")) | select(.body | startswith("🔴"))] | length')
+              if [ "$open_threads" -gt 0 ]; then claude_wait="$open_threads Important Claude finding(s) open"; fi
+            fi
+            # CI is done and only Claude's verdict is outstanding: stop quietly.
+            # Claude Approvals passing, a push, or a label change re-runs this job.
+            if [ "$pending" -eq 0 ] && [ -z "$missing" ] && [ -n "$claude_wait" ] && \
+               [ -n "$approvals" ] && [ "$(jq -r .status <<<"$approvals")" = "completed" ]; then
+              echo "CI is green. Waiting on Claude Ship: $claude_wait. Not merging yet."
+              exit 0
+            fi
+            if [ "$pending" -eq 0 ] && [ -z "$missing" ] && [ -z "$claude_wait" ]; then
+              state=$(gh api "repos/$REPO/pulls/$PR" \
+                --jq '{s: .state, d: .draft, h: .head.sha, hold: ([.labels[].name] | index("hold") != null)}')
+              if [ "$(jq -r .s <<<"$state")" != "open" ] || [ "$(jq -r .d <<<"$state")" = "true" ] || [ "$(jq -r .hold <<<"$state")" = "true" ]; then
+                echo "PR is closed, draft or on hold. Not merging."
+                exit 0
+              fi
+              if [ "$(jq -r .h <<<"$state")" != "$SHA" ]; then
+                echo "Head moved. The newer run will handle it."
+                exit 0
+              fi
+              echo "All checks green and Claude Ship is done. Merging #$PR."
+              if ! gh pr merge "$PR" --repo "$REPO" --squash --delete-branch --match-head-commit "$SHA"; then
+                if [ "$(gh api "repos/$REPO/pulls/$PR" --jq .merged)" = "true" ]; then
+                  echo "Already merged by a parallel run."
+                  exit 0
+                fi
+                echo "::error::Merge of #$PR failed."
+                exit 1
+              fi
+              merged=true
+              break
+            fi
+            echo "Waiting: pending=$pending missing=[${missing}] claude=[${claude_wait}]"
+            sleep 30
+          done
+          if [ "$merged" != true ]; then
+            echo "::error::Timed out waiting: missing=[${missing}] claude=[${claude_wait}] pending=$pending"
+            exit 1
+          fi
+          # Run CI on main for the merged commit: tests, then the Render deploy
+          # and health checks (a GITHUB_TOKEN merge fires no push event).
+          # render.yaml has autoDeploy off, so this dispatch IS the deploy. A
+          # failed dispatch must turn the run red, never pass with a warning.
+          dispatch() {
+            for attempt in 1 2 3 4 5; do
+              if gh workflow run "$1" --repo "$REPO" --ref main; then return 0; fi
+              echo "::warning::dispatch of $1 failed (attempt $attempt of 5)"
+              sleep $((attempt * 5))
+            done
+            echo "::error::Could not dispatch $1 after #$PR merged. Run it by hand from the Actions tab."
+            return 1
+          }
+          dispatched_ok=true
+          dispatch ci.yml || dispatched_ok=false
+          # Release when this merge changed VERSION.
+          merge_sha=""
+          for _ in 1 2 3 4 5; do
+            merge_sha=$(gh api "repos/$REPO/pulls/$PR" --jq '.merge_commit_sha // empty')
+            [ -n "$merge_sha" ] && break
+            sleep 3
+          done
+          if [ -z "$merge_sha" ]; then
+            echo "::error::no merge commit found for #$PR; release.yml was not dispatched."
+            exit 1
+          fi
+          parent_sha=$(gh api "repos/$REPO/commits/$merge_sha" --jq '.parents[0].sha')
+          ver() { gh api "repos/$REPO/contents/VERSION?ref=$1" --jq .content | base64 -d | tr -d '[:space:]'; }
+          new_version=$(ver "$merge_sha")
+          old_version=$(ver "$parent_sha")
+          if [ -n "$new_version" ] && [ "$new_version" != "$old_version" ]; then
+            echo "VERSION $old_version -> $new_version: dispatching release.yml."
+            dispatch release.yml || dispatched_ok=false
+          else
+            echo "VERSION unchanged ($new_version): no release."
+          fi
+          if [ "$dispatched_ok" != true ]; then exit 1; fi

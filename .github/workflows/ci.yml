@@ -4,6 +4,9 @@ on:
   push:
     branches: [ main ]
   pull_request:
+  # automerge.yml dispatches this on main after it merges a PR: a merge made
+  # with GITHUB_TOKEN fires no push event, and the deploy below must still run.
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -58,11 +61,11 @@ jobs:
   # The three test files that need an OCR stack skip themselves in the job
   # above (the web build carries no OCR engine). Run them here with the
   # optional requirements so the screenshot / stock-image readers are
-  # exercised somewhere. Advisory for now: a failure is reported but does not
-  # block the deploy.
+  # exercised. Required (JD, 2026-12-01): the Houston screenshots, Cheney
+  # stock images and scanned production sheets all depend on OCR, so a
+  # failure here blocks the merge and the deploy like any other test.
   ocr-tests:
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
       - name: Set up Python
@@ -89,8 +92,8 @@ jobs:
   # -> only then the 6-hour cron (RENDER_CRON_DEPLOY_HOOK_URL, optional), so
   # the cron never runs new scan code against an old or broken web service.
   deploy:
-    needs: test
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [test, ocr-tests]
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     # One deploy at a time, in push order; a newer push waits rather than
     # cancelling a deploy that is half-way through.
