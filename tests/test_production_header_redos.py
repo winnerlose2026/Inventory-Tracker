@@ -42,3 +42,13 @@ def test_header_match_is_linear_on_crafted_text():
         t0 = time.perf_counter()
         _match_header(text)
         assert time.perf_counter() - t0 < 2.0
+
+
+def test_header_lot_digits_and_digit_runs_after_anchor():
+    assert _match_header("5 Total Cases 12 345 NY.PO.A1") is None  # lot # is one run
+    assert _match_header("5 Total Cases 12 NY.PO.A1") == (5, "NY", "A1")
+    n = 200_000
+    for text in ("5 Total Cases " + "9" * n, ("5 Total Cases " + "9" * 50 + " ") * 4000):
+        t0 = time.perf_counter()
+        assert _match_header(text) is None
+        assert time.perf_counter() - t0 < 2.0

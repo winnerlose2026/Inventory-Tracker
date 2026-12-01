@@ -560,7 +560,6 @@ _TRAILING_LOT_DATE_RE = re.compile(r"\s+\d[\d/]{7,}$")
 # end of the text.
 _TOTAL_CASES_RE = re.compile(r"Total[ \t\r\n]+Cases", re.IGNORECASE)
 _HEADER_TAIL_RE = re.compile(
-    r"[ \t\r\n]*(?:\d+[ \t\r\n]*)?"
     r"([A-Z][A-Z0-9\- ]{0,79})\.[ \t\r\n]*PO[ \t\r\n]*\.[ \t\r\n]*([A-Z0-9]+)",
     re.IGNORECASE,
 )
@@ -581,13 +580,29 @@ def _header_total(text: str, end: int) -> "tuple[int, int] | None":
     return j, i
 
 
+def _skip_lot_digits(text: str, i: int) -> int:
+    """Index of the warehouse name: skip blanks, an optional lot number and
+    blanks again, by hand so there is nothing to backtrack over."""
+    n = len(text)
+    while i < n and text[i].isspace():
+        i += 1
+    j = i
+    while j < n and text[j] in "0123456789":
+        j += 1
+    if j == i:
+        return i
+    while j < n and text[j].isspace():
+        j += 1
+    return j
+
+
 def _match_header(text: str):
     """(total_cases, warehouse_raw, po_number) from the first header, or None."""
     for anchor in _TOTAL_CASES_RE.finditer(text):
         digits = _header_total(text, anchor.start())
         if not digits:
             continue
-        tail = _HEADER_TAIL_RE.match(text, anchor.end())
+        tail = _HEADER_TAIL_RE.match(text, _skip_lot_digits(text, anchor.end()))
         if tail:
             return int(text[digits[0]:digits[1]]), tail.group(1), tail.group(2)
     return None
