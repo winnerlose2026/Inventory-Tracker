@@ -19,7 +19,9 @@ It is live, people are logged in, and the data is real. Read
    ```
    Every fix gets at least one test. `safe_push.py` catches truncated and
    NUL-padded files; it needs `pip install pyyaml` to check the YAML files.
-4. Push the branch, open a PR, merge to `main` when CI is green.
+4. Push the branch and open a PR (ready for review, not a draft). Merge to
+   `main` only when the gate in "How PRs land" below passes: CI alone isn't
+   enough.
 5. **Deploys are automatic and ordered**: CI runs the suite, calls the web
    service's deploy hook, waits until `/healthz` reports the new commit,
    checks `/readyz`, and only then deploys the 6-hour scan cron. A failed
@@ -87,3 +89,19 @@ Always read the dry run first. A live restore snapshots the current state as
 disk was lost, upload the off-site copy first
 (`POST /api/admin/backups/upload`, body = the `.tar.gz`). Full procedure:
 `docs/OPERATIONS.md`.
+
+## How PRs land
+
+Claude Ship runs on this repo. Code Review reviews every push, PR Steward fixes
+review findings and failing checks, and Claude Approvals (`.claude/approvals.yml`)
+holds the merge until Code Review passes.
+
+A PR is ready to merge only when all of these hold on its head commit:
+- CI is green.
+- The **Claude Approvals** check is green. It turns green once Code Review has
+  no open Important finding, and Claude then approves the PR.
+- PR Steward isn't mid-fix (no `claude-pr-steward-is-working` label).
+- No review thread from `claude[bot]` is still open.
+
+Open PRs ready for review, not as drafts. Code Review and PR Steward skip drafts.
+`main` takes changes only through PRs that pass this gate.
