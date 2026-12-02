@@ -17,6 +17,7 @@ from ._common import (
     parse_date_iso,
     iter_rows,
     normalize_to_cases,
+    usage_to_cases,
     opt_float,
     opt_int,
     _resolve,
@@ -40,13 +41,18 @@ def _build_name(distributor: str, variety: str, warehouse: str) -> str:
 
 
 def parse_inventory_csv(distributor: str, filename: str,
-                        content: bytes) -> tuple[list[dict], list[str]]:
+                        content: bytes,
+                        received_at: str = "") -> tuple[list[dict], list[str]]:
     events: list[dict] = []
     errors: list[str] = []
     # The count's "as of" moment: a per-row as_of / snapshot column, else a
-    # date in the file name. An undated count is useless -- without its date
-    # the apply path cannot tell which deliveries it already includes -- so
-    # rows with neither are skipped (and refused downstream anyway).
+    # date in the file name, else -- when the caller knows it -- the time the
+    # file was RECEIVED (``received_at``, the SFTP drop's MDTM time, ISO UTC):
+    # the row then goes out undated with source_received_at set and the apply
+    # path's fallback dates the count by it. Only a row with none of the
+    # three is skipped: without its date the apply path cannot tell which
+    # deliveries it already includes.
+    received_at = str(received_at or "").strip()
     file_date = date_from_filename(filename)
     undated = 0
     for idx, row in enumerate(iter_rows(content), start=1):
@@ -68,7 +74,7 @@ def parse_inventory_csv(distributor: str, filename: str,
             continue
 
         count_date = parse_date_iso(_resolve(row, "as_of")) or file_date
-        if not count_date:
+        if not count_date and not received_at:
             undated += 1
             continue
 
@@ -105,7 +111,8 @@ def parse_inventory_csv(distributor: str, filename: str,
         sku = _resolve(row, "distributor_sku")
         if sku:
             item["distributor_sku"] = sku
-        wu = opt_float(_resolve(row, "weekly_usage"))
+        wu = usage_to_cases(opt_float(_resolve(row, "weekly_usage")),
+                            unit_raw, unit_norm, cs)
         if wu is not None:
             item["weekly_usage"] = wu
 
@@ -116,9 +123,11 @@ def parse_inventory_csv(distributor: str, filename: str,
             "source_subject": f"SFTP inventory snapshot: {filename}",
             "po_number": "",
             "po_revision": "",
-            "count_date": count_date,
+            "count_date": count_date or "",
             "parser_source": f"{PARSER_SOURCE}:{filename}",
         })
+        if received_at:
+            events[-1]["source_received_at"] = received_at
 
     if undated:
         errors.append(

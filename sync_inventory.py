@@ -1072,8 +1072,17 @@ def _event_in_case_units(evt, item: dict):
             size = 0.0
         if size > 0:
             from dataclasses import replace as _dc_replace
+            # The row's weekly usage is in the same eaches as its quantity:
+            # convert it with the same case size, or a converted count would
+            # carry e.g. 600 "cases a week" next to 10 cases on hand.
+            wu = getattr(evt.item, "weekly_usage", None)
+            if wu is not None:
+                try:
+                    wu = round(float(wu) / size, 2)
+                except (TypeError, ValueError):
+                    wu = None
             new_item = _dc_replace(evt.item, quantity=round(float(qty or 0) / size, 2),
-                                   unit="cs")
+                                   unit="cs", weekly_usage=wu)
             return _dc_replace(evt, item=new_item), ""
         return evt, (f"{evt.event_type} {qty!r} is in eaches and no case size "
                      f"is known to convert it to cases")

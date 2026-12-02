@@ -554,6 +554,8 @@ _BODY_ITEM_RE = re.compile(
     re.VERBOSE,
 )
 
+_BODY_EACH_WORDS = ("each", "ea", "eaches")
+
 _TAG_RE = re.compile(r"^\s*#\s*(event|distributor|warehouse)\s*:\s*(.+?)\s*$",
                      re.IGNORECASE | re.MULTILINE)
 
@@ -868,7 +870,15 @@ def _parse_body_items(body, distributor, default_event):
         variety = (m.group("variety") or m.group("variety2") or "").strip()
         warehouse = (m.group("warehouse") or warehouse_override or "").strip()
         qty = float(m.group("qty"))
-        unit = (m.group("unit") or "each").strip() or "each"
+        # A hand-keyed line ("Plain @ Ocala, FL: 30") is a case count: the
+        # SKUs are tracked in cases and that is what reps and JD type. Only a
+        # line that spells out each/ea/eaches is an each figure (which the
+        # apply path then divides by the case size).
+        unit = (m.group("unit") or "").strip().lower()
+        if unit in _BODY_EACH_WORDS:
+            unit = "each"
+        elif unit in ("", "cs", "case", "cases", "ca"):
+            unit = "cs"
         items.append(SyncItem(
             quantity=qty,
             distributor=distributor,
