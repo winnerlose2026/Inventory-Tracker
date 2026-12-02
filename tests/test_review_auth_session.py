@@ -148,11 +148,14 @@ def test_old_failures_are_pruned(client):
     assert list(st["ips"]) == ["203.0.113.7"]
 
 
-def test_global_cap_backs_off_every_login(client, monkeypatch):
+def test_global_cap_slows_failures_but_never_blocks_a_correct_login(client, monkeypatch):
+    # PR27 review (f-e5c15f95): the global cap used to refuse even correct
+    # credentials from every IP -- a lockout anyone could renew.
     monkeypatch.setattr(app_mod, "_LOGIN_GLOBAL_MAX", 5)
-    for i in range(5):
+    monkeypatch.setattr(app_mod, "_login_sleep", lambda s: None)
+    for i in range(4):
         assert _bad_login(client, "192.0.2.%d" % i).status_code == 200
-    # a fresh IP, even with the right password, waits out the backoff
+    assert _bad_login(client, "192.0.2.4").status_code == 429   # over the cap
     r = client.post("/login", data={"username": "jd", "password": "pw1"},
                     headers={"CF-Connecting-IP": "192.0.2.200"})
-    assert r.status_code == 429
+    assert r.status_code == 302

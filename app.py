@@ -341,15 +341,22 @@ def api_auth_check():
 #   * per client IP: _LOGIN_MAX_FAILS failures inside _LOGIN_WINDOW_S locks
 #     that IP until the oldest failure ages out;
 #   * globally: once failures from ALL IPs inside the window reach
-#     _LOGIN_GLOBAL_MAX, every login waits an exponential backoff after the
-#     latest failure (2 s, 4 s, ... capped at _LOGIN_GLOBAL_MAX_WAIT_S), which
-#     blunts a guesser that rotates IPs without locking anyone out for long.
+#     _LOGIN_GLOBAL_MAX, a FAILED attempt is slowed (a short sleep, capped at
+#     _LOGIN_GLOBAL_FAIL_SLEEP_S) and answered 429, and a feed_health issue
+#     (login-global-backoff) is raised for a person to look at. The global
+#     cap NEVER refuses correct credentials: credentials are checked first,
+#     and a correct login is held only by its own IP's lock. (It used to be
+#     checked before the password, so any anonymous client could keep every
+#     user, from every IP, locked out.)
+# Each attempt's check + record runs in one locked section.
 # ---------------------------------------------------------------------------
 _LOGIN_THROTTLE_FILE = "login_throttle.json"
 _LOGIN_WINDOW_S = 900          # 15-minute sliding window
 _LOGIN_MAX_FAILS = 8           # lock an IP after this many failures
 _LOGIN_GLOBAL_MAX = 40         # all IPs together, inside the window
 _LOGIN_GLOBAL_MAX_WAIT_S = 300
+_LOGIN_GLOBAL_FAIL_SLEEP_S = 2.0   # slowdown per failed attempt while over the cap
+_LOGIN_GLOBAL_ISSUE = "login-global-backoff"
 _LOGIN_MAX_IPS = 2000          # most IPs tracked at once (oldest dropped)
 
 
@@ -414,7 +421,7 @@ def _throttle_update(fn):
             if len(ips) > _LOGIN_MAX_IPS:
                 ips = dict(sorted(ips.items(), key=lambda kv: max(kv[1]))
                            [-_LOGIN_MAX_IPS:])
-            st = {"ips": ips}
+            st = {"ips": ips, "global_alert": bool(st.get("global_alert"))}
             out, changed = fn(st, now)
             if changed:
                 _it._write_json(path, st)
@@ -424,32 +431,89 @@ def _throttle_update(fn):
         return None
 
 
+def _ip_wait(st, ip, now) -> float:
+    mine = st["ips"].get(ip) or []
+    if len(mine) >= _LOGIN_MAX_FAILS:
+        return max(0.0, min(mine) + _LOGIN_WINDOW_S - now)
+    return 0.0
+
+
+def _global_backoff(st, now) -> float:
+    """Seconds of global backoff still running (0 = under the cap)."""
+    all_fails = [t for ts in st["ips"].values() for t in ts]
+    excess = len(all_fails) - _LOGIN_GLOBAL_MAX
+    if excess < 0:
+        return 0.0
+    backoff = min(2.0 ** min(excess + 1, 20), _LOGIN_GLOBAL_MAX_WAIT_S)
+    return max(0.0, max(all_fails) + backoff - now)
+
+
 def _login_wait_s(ip: str) -> float:
-    """Seconds this IP must still wait (0 = may try)."""
-    def _check(st, now):
-        ips = st["ips"]
-        mine = ips.get(ip) or []
-        wait = 0.0
-        if len(mine) >= _LOGIN_MAX_FAILS:
-            wait = max(wait, min(mine) + _LOGIN_WINDOW_S - now)
-        all_fails = [t for ts in ips.values() for t in ts]
-        excess = len(all_fails) - _LOGIN_GLOBAL_MAX
-        if excess >= 0:
-            backoff = min(2.0 ** min(excess + 1, 20), _LOGIN_GLOBAL_MAX_WAIT_S)
-            wait = max(wait, max(all_fails) + backoff - now)
-        return max(0.0, wait), False
-    return _throttle_update(_check) or 0.0
+    """Seconds this IP must still wait because of ITS OWN failures (0 = may
+    try). The global cap is not part of this: it never blocks a login."""
+    return _throttle_update(lambda st, now: (_ip_wait(st, ip, now), False)) or 0.0
 
 
 def _login_locked(ip: str) -> bool:
     return _login_wait_s(ip) > 0
 
 
-def _login_record_fail(ip: str) -> None:
-    def _add(st, now):
+def _login_success(ip: str) -> bool:
+    """Correct credentials from ``ip``: in one locked section, refuse only
+    when this IP is itself locked; otherwise clear its failures. Returns
+    True when the login may proceed."""
+    def _ok(st, now):
+        if _ip_wait(st, ip, now) > 0:
+            return False, False
+        return True, st["ips"].pop(ip, None) is not None
+    out = _throttle_update(_ok)
+    return True if out is None else bool(out)
+
+
+def _login_failure(ip: str) -> dict:
+    """A failed attempt from ``ip``: in one locked section, check this IP's
+    lock and the global backoff and record the failure. Returns
+    {"ip_locked": bool, "global_wait": float, "alert": "raise"|"clear"|None}."""
+    def _fail(st, now):
+        res = {"ip_locked": _ip_wait(st, ip, now) > 0, "global_wait": 0.0,
+               "alert": None}
+        if res["ip_locked"]:
+            return res, False            # already locked: nothing to add
         st["ips"].setdefault(ip, []).append(now)
-        return None, True
-    _throttle_update(_add)
+        res["global_wait"] = _global_backoff(st, now)
+        over = res["global_wait"] > 0
+        if over and not st["global_alert"]:
+            res["alert"], st["global_alert"] = "raise", True
+        elif not over and st["global_alert"]:
+            res["alert"], st["global_alert"] = "clear", False
+        return res, True
+    return _throttle_update(_fail) or {"ip_locked": False, "global_wait": 0.0,
+                                       "alert": None}
+
+
+def _login_global_alert(action) -> None:
+    try:
+        from core import feed_health as _fh
+        if action == "raise":
+            _fh.raise_issue(
+                _LOGIN_GLOBAL_ISSUE,
+                f"{_LOGIN_GLOBAL_MAX}+ failed logins from all IPs in the last "
+                f"{_LOGIN_WINDOW_S // 60} min -- someone may be guessing the "
+                f"shared password. Failed attempts are being slowed; correct "
+                f"logins still work.", "warn")
+        elif action == "clear":
+            _fh.clear_issue(_LOGIN_GLOBAL_ISSUE)
+    except Exception as exc:  # noqa: BLE001
+        _log_exc(exc, "login global alert")
+
+
+def _login_sleep(seconds: float) -> None:
+    import time as _t
+    _t.sleep(seconds)
+
+
+def _login_record_fail(ip: str) -> None:
+    _login_failure(ip)
 
 
 def _login_clear(ip: str) -> None:
@@ -474,12 +538,7 @@ def login():
 
     if request.method == "POST":
         ip = _client_ip()
-        if _login_locked(ip):
-            return render_template(
-                "login.html",
-                error="Too many failed attempts. Please wait a few minutes and try again.",
-                next_url=next_url,
-            ), 429
+        _too_many = "Too many failed attempts. Please wait a few minutes and try again."
         username = (request.form.get("username") or "").strip()
         password = request.form.get("password") or ""
         # Allowed users come from INVENTORY_USERNAMES (comma-separated) with
@@ -495,7 +554,10 @@ def login():
                 and username.lower() in allowed \
                 and secrets.compare_digest(password.encode("utf-8"),
                                            expected_pass.encode("utf-8")):
-            _login_clear(ip)
+            # Correct credentials: only this IP's own lock can hold them.
+            if not _login_success(ip):
+                return render_template("login.html", error=_too_many,
+                                       next_url=next_url), 429
             session.permanent = True
             # Preserve the casing the user typed so the header chip reads
             # "Jay" / "JD" the way they signed in, not the env-var spelling.
@@ -504,7 +566,18 @@ def login():
             # password change (or removal from the allowlist) ends it.
             session["pwv"] = password_version()
             return redirect(next_url)
-        _login_record_fail(ip)
+        fail = _login_failure(ip)
+        if fail.get("alert"):
+            _login_global_alert(fail["alert"])
+        if fail.get("ip_locked"):
+            return render_template("login.html", error=_too_many,
+                                   next_url=next_url), 429
+        if fail.get("global_wait", 0) > 0:
+            # Over the global cap: slow this FAILED attempt down (bounded, so
+            # it cannot tie a worker thread up for long) and answer 429.
+            _login_sleep(min(fail["global_wait"], _LOGIN_GLOBAL_FAIL_SLEEP_S))
+            return render_template("login.html", error=_too_many,
+                                   next_url=next_url), 429
         error = "Invalid username or password."
 
     return render_template("login.html", error=error, next_url=next_url)
