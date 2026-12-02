@@ -1219,15 +1219,41 @@ def _hold_implausible_counts(events: list, inv: dict, report: dict) -> list:
 REPORT_HELD_TEXT = "report held: "
 
 
+def _fallback_dedupe_key(evt, key: str) -> str:
+    """Idempotency key for a plain restock / usage event with no source
+    message id: a hash of its subject, date, SKU, quantity and kind. Without
+    one, an id-less event (an ingest-events caller that omits the id) was
+    added / subtracted again on every re-post. "" when the event carries
+    neither a subject nor a date -- then nothing distinguishes two genuine
+    identical movements, and it is applied as before."""
+    import hashlib
+    subject = (getattr(evt, "source_subject", "") or "").strip()
+    when = (getattr(evt, "source_received_at", "") or ""
+            or getattr(evt, "count_date", "") or "").strip()
+    if not subject and not when:
+        return ""
+    try:
+        qty = f"{float(evt.item.quantity or 0):.4f}"
+    except (TypeError, ValueError):
+        qty = str(evt.item.quantity)
+    blob = "|".join((evt.event_type, key, subject, when, qty))
+    return "auto:" + hashlib.sha1(blob.encode("utf-8")).hexdigest()[:20]
+
+
 def _already_applied_from_message(usage: list, key: str, evt, now: str) -> bool:
     """Is there a live ledger row for this (source message, SKU, event type)
     from an EARLIER apply? Rows written in this same apply (timestamp == now)
     don't count -- one message may legitimately carry two lines for a SKU."""
     mid = getattr(evt, "source_message_id", "") or ""
-    if not mid:
-        return False       # no key: behaves as before
+    fallback = "" if mid else _fallback_dedupe_key(evt, key)
+    if not mid and not fallback:
+        return False       # nothing to key on (no id, subject or date)
     for row in usage:
-        if row.get("source_message_id") != mid or row.get("item_key") != key:
+        if row.get("item_key") != key:
+            continue
+        if mid and row.get("source_message_id") != mid:
+            continue
+        if not mid and row.get("dedupe_key") != fallback:
             continue
         if row.get("event_type") != evt.event_type:
             continue
@@ -1587,6 +1613,11 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
     if _src_mid:
         entry["source_message_id"] = _src_mid
         entry["event_type"] = evt.event_type
+    elif evt.event_type in ("restock", "usage") and not po_num:
+        _fk = _fallback_dedupe_key(evt, key)
+        if _fk:
+            entry["dedupe_key"] = _fk
+            entry["event_type"] = evt.event_type
     # Tag with PO number/revision so a later revision of the same PO can
     # locate and reverse this entry (see _reverse_po_entries).
     po_num = getattr(evt, "po_number", "")
