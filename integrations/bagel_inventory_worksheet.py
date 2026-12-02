@@ -232,12 +232,35 @@ def parse_worksheet_xlsx(xlsx_bytes: bytes, *, distributor: str,
     cs_cols = [c for c, name in enumerate(header) if name == "cs oh"]
     raw_labels = {c: (date_row[c] if c < len(date_row) else None) for c in cs_cols}
     years = [d.year for d in (_parse_date_label(v) for v in raw_labels.values()) if d]
-    ref_year = max(years) if years else date.today().year
+    # With no dated label to anchor on, start yearless labels in LAST year
+    # when the sheet spans New Year (Dec then Jan); the left-to-right roll
+    # below then moves January into the current year.
+    ref_year = min(years) if years else date.today().year
+    if not years:
+        _first = next((_parse_date_label(raw_labels[c], ref_year)
+                       for c in sorted(cs_cols)
+                       if _parse_date_label(raw_labels[c], ref_year)), None)
+        _today = date.today()
+        if _first is not None and _first > _today:
+            ref_year -= 1
     pairs = []  # (date_or_None, position_idx, cs_col, wk_col, label)
-    for c in cs_cols:
+    prev = None
+    for c in sorted(cs_cols):
         wk_col = c + 1 if (c + 1) < len(header) and header[c + 1] in _USE_HEADERS else None
         label = str(raw_labels[c]).strip() if raw_labels[c] is not None else ""
-        pairs.append((_parse_date_label(raw_labels[c], ref_year), c, c, wk_col, label))
+        d = _parse_date_label(raw_labels[c], ref_year)
+        if (d is not None and _parse_date_label(raw_labels[c]) is None
+                and prev is not None and d < prev):
+            # A yearless label that would fall before the week to its left
+            # crossed New Year ("12/28" then "1/4"): weeks run left to right,
+            # so roll it into the next year instead of letting December win.
+            try:
+                d = d.replace(year=d.year + 1)
+            except ValueError:
+                d = None
+        if d is not None:
+            prev = d
+        pairs.append((d, c, c, wk_col, label))
 
     if not pairs:
         return ws_out

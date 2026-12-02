@@ -290,7 +290,17 @@ def api_hidden_skus():
 @inventory_bp.route("/api/inventory/<path:name>", methods=["DELETE"])
 @with_data_lock
 def api_remove(name):
-    return _answer(remove_item(name))
+    res = remove_item(name)
+    if isinstance(res, dict) and res.get("ok"):
+        # A deliberate removal: mark it with a pre-* snapshot so the
+        # watchdog's shrink baseline starts again from here instead of
+        # flagging the smaller inventory as a loss for a week.
+        try:
+            from integrations import backups
+            backups.make_snapshot("pre-remove-item", record_feed=False)
+        except Exception:  # noqa: BLE001 -- the removal already succeeded
+            pass
+    return _answer(res)
 
 
 def _request_id(d: dict):

@@ -14,11 +14,18 @@ from blueprints.pos import _date_le
 
 
 @pytest.fixture
-def utc_server(monkeypatch):
-    monkeypatch.setenv("TZ", "UTC")
+def utc_server():
+    # Restore TZ by hand: never monkeypatch.undo() (it would also undo
+    # conftest's data-dir isolation before its teardown runs).
+    import os
+    saved = os.environ.get("TZ")
+    os.environ["TZ"] = "UTC"
     time.tzset()
     yield
-    monkeypatch.undo()
+    if saved is None:
+        os.environ.pop("TZ", None)
+    else:
+        os.environ["TZ"] = saved
     time.tzset()
 
 

@@ -31,13 +31,21 @@ KEY = "plain bagel 4oz [usf - manassas]"
 
 
 @pytest.fixture
-def server_tz(monkeypatch):
-    """Run with the server clock zone set to ``zone`` (Render runs in UTC)."""
+def server_tz():
+    """Run with the server clock zone set to ``zone`` (Render runs in UTC).
+
+    Saves and restores TZ by hand: never monkeypatch.undo(), which would also
+    undo conftest's data-dir isolation before its teardown runs."""
+    import os
+    saved = os.environ.get("TZ")
     def _set(zone):
-        monkeypatch.setenv("TZ", zone)
+        os.environ["TZ"] = zone
         time.tzset()
     yield _set
-    monkeypatch.undo()
+    if saved is None:
+        os.environ.pop("TZ", None)
+    else:
+        os.environ["TZ"] = saved
     time.tzset()
 
 

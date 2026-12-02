@@ -357,9 +357,10 @@ def api_auth_check():
 #   * per client IP: _LOGIN_MAX_FAILS failures inside _LOGIN_WINDOW_S locks
 #     that IP until the oldest failure ages out;
 #   * globally: once failures from ALL IPs inside the window reach
-#     _LOGIN_GLOBAL_MAX, a FAILED attempt is slowed (a short sleep, capped at
-#     _LOGIN_GLOBAL_FAIL_SLEEP_S) and answered 429, and a feed_health issue
-#     (login-global-backoff) is raised for a person to look at. The global
+#     _LOGIN_GLOBAL_MAX, a FAILED attempt is answered 429 at once (never a
+#     sleep in the request thread) and a feed_health issue
+#     (login-global-backoff) is raised -- refreshed hourly while it lasts --
+#     for a person to look at. The global
 #     cap NEVER refuses correct credentials: credentials are checked first,
 #     and a correct login is held only by its own IP's lock. (It used to be
 #     checked before the password, so any anonymous client could keep every
@@ -371,7 +372,6 @@ _LOGIN_WINDOW_S = 900          # 15-minute sliding window
 _LOGIN_MAX_FAILS = 8           # lock an IP after this many failures
 _LOGIN_GLOBAL_MAX = 40         # all IPs together, inside the window
 _LOGIN_GLOBAL_MAX_WAIT_S = 300
-_LOGIN_GLOBAL_FAIL_SLEEP_S = 2.0   # slowdown per failed attempt while over the cap
 _LOGIN_GLOBAL_ISSUE = "login-global-backoff"
 _LOGIN_MAX_IPS = 2000          # most IPs tracked at once (oldest dropped)
 
@@ -437,7 +437,8 @@ def _throttle_update(fn):
             if len(ips) > _LOGIN_MAX_IPS:
                 ips = dict(sorted(ips.items(), key=lambda kv: max(kv[1]))
                            [-_LOGIN_MAX_IPS:])
-            st = {"ips": ips, "global_alert": bool(st.get("global_alert"))}
+            st = {"ips": ips, "global_alert": bool(st.get("global_alert")),
+                  "global_alert_at": float(st.get("global_alert_at") or 0)}
             out, changed = fn(st, now)
             if changed:
                 _it._write_json(path, st)
@@ -498,10 +499,16 @@ def _login_failure(ip: str) -> dict:
         st["ips"].setdefault(ip, []).append(now)
         res["global_wait"] = _global_backoff(st, now)
         over = res["global_wait"] > 0
-        if over and not st["global_alert"]:
+        if over and (not st["global_alert"]
+                     or now - float(st.get("global_alert_at") or 0) >= 3600):
+            # Raise on the first crossing and refresh it at most hourly while
+            # guessing continues, so the issue's last_seen keeps moving and the
+            # 1-day expiry can't silence an attack that is still running.
             res["alert"], st["global_alert"] = "raise", True
+            st["global_alert_at"] = now
         elif not over and st["global_alert"]:
             res["alert"], st["global_alert"] = "clear", False
+            st["global_alert_at"] = 0
         return res, True
     return _throttle_update(_fail) or {"ip_locked": False, "global_wait": 0.0,
                                        "alert": None}
@@ -521,11 +528,6 @@ def _login_global_alert(action) -> None:
             _fh.clear_issue(_LOGIN_GLOBAL_ISSUE)
     except Exception as exc:  # noqa: BLE001
         _log_exc(exc, "login global alert")
-
-
-def _login_sleep(seconds: float) -> None:
-    import time as _t
-    _t.sleep(seconds)
 
 
 def _login_record_fail(ip: str) -> None:
@@ -589,9 +591,9 @@ def login():
             return render_template("login.html", error=_too_many,
                                    next_url=next_url), 429
         if fail.get("global_wait", 0) > 0:
-            # Over the global cap: slow this FAILED attempt down (bounded, so
-            # it cannot tie a worker thread up for long) and answer 429.
-            _login_sleep(min(fail["global_wait"], _LOGIN_GLOBAL_FAIL_SLEEP_S))
+            # Over the global cap: answer this FAILED attempt 429 at once.
+            # Never sleep in the request thread -- with 8 gthreads, a few
+            # failures a second from rotating IPs would stall every user.
             return render_template("login.html", error=_too_many,
                                    next_url=next_url), 429
         error = "Invalid username or password."

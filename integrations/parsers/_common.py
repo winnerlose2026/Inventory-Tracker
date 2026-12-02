@@ -282,7 +282,8 @@ def normalize_to_cases(qty: float, source_unit: str,
     u = (source_unit or "").strip().lower()
     if u in ("cs", "case", "cases", "ca"):
         return qty, "cs"
-    if u in ("each", "ea", "eaches", "unit", "units", ""):
+    if u in ("each", "ea", "eaches", "unit", "units", "pc", "pcs", "piece",
+             "pieces", ""):
         if case_size and case_size > 0:
             # Round to 2 decimals — fractional cases are valid (we'll
             # render them as e.g. 2.4 cs in the UI). Inventory writes

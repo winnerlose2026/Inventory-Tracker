@@ -24,18 +24,40 @@ def _login(c, ip, pw):
 
 
 def test_correct_login_works_from_any_ip_during_global_backoff(client, monkeypatch):
-    slept = []
-    monkeypatch.setattr(app_mod, "_login_sleep", slept.append)
+    import time as _time
+    def _no_sleep(s):
+        raise AssertionError("login must never sleep in the request thread")
+    monkeypatch.setattr(_time, "sleep", _no_sleep)
     for i in range(10):
         _login(client, "198.51.100.%d" % i, "bad")
-    assert slept and max(slept) <= app_mod._LOGIN_GLOBAL_FAIL_SLEEP_S
     assert app_mod._LOGIN_GLOBAL_ISSUE in feed_health.snapshot()["issues"]
     for i in range(3):
         assert _login(client, "203.0.113.%d" % i, "pw1").status_code == 302
-    # a failure from a fresh IP is slowed and refused while over the cap
-    n = len(slept)
+    # a failure from a fresh IP is refused at once while over the cap
     assert _login(client, "203.0.113.50", "bad").status_code == 429
-    assert len(slept) == n + 1
+
+
+def test_global_alert_is_refreshed_hourly_while_guessing_continues(client, monkeypatch):
+    raised = []
+    monkeypatch.setattr(app_mod, "_login_global_alert", raised.append)
+    clock = [1_000_000.0]
+    import time as _time
+    monkeypatch.setattr(_time, "time", lambda: clock[0])
+    def burst():
+        for i in range(6):
+            _login(client, "198.51.%d.%d" % (int(clock[0]) % 250, i), "bad")
+    burst()
+    assert raised.count("raise") == 1
+    # Guessing continues every 5 minutes, so the 15-minute window never
+    # drops under the cap: no second raise inside the hour ...
+    for _ in range(11):
+        clock[0] += 300
+        burst()
+    assert raised.count("raise") == 1 and "clear" not in raised
+    # ... and once an hour has passed it is refreshed (last_seen moves on).
+    clock[0] += 300
+    burst()
+    assert raised.count("raise") == 2
 
 
 def test_own_ip_lock_still_holds_correct_credentials(client, monkeypatch):
@@ -47,7 +69,6 @@ def test_own_ip_lock_still_holds_correct_credentials(client, monkeypatch):
 
 
 def test_global_alert_clears_once_back_under_the_cap(client, monkeypatch):
-    monkeypatch.setattr(app_mod, "_login_sleep", lambda s: None)
     for i in range(6):
         _login(client, "198.51.100.%d" % i, "bad")
     assert app_mod._LOGIN_GLOBAL_ISSUE in feed_health.snapshot()["issues"]
