@@ -7,7 +7,8 @@ same from outside). All times UTC.
   job                     when                      endpoint
   forecast-burn           05:05 daily               POST /api/forecast/decrement-daily
                                                     (today, plus any of the last 7
-                                                    days that has no burn at all)
+                                                    days, per warehouse with no
+                                                    burn rows for that day)
   graph-renew             09:00 and 21:00           POST /api/graph/subscriptions/renew
                           + hourly :35 while a renew failure is open
   production-scan         23:30 daily               POST /api/production/scan
@@ -17,7 +18,8 @@ same from outside). All times UTC.
   watchdog                hourly at :40             POST /api/watchdog/run
   scheduler (heartbeat)   every 5 minutes           (writes feed health directly)
   catch-up                once, ~90 s after start   re-runs a job whose last
-                                                    success is older than its period
+                                                    success predates its most
+                                                    recent scheduled fire time
 
 Every run is recorded in core.feed_health under the job's name (ok / detail),
 so "it stopped" and "it runs but fails" both reach /api/feeds/health and the
