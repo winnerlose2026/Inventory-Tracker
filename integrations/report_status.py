@@ -27,7 +27,6 @@ import os as _os
 import pathlib as _pathlib
 import re as _re
 import time as _time
-import urllib.error as _uerr
 import urllib.parse as _url
 import urllib.request as _ureq
 from html.parser import HTMLParser as _HTMLParser
@@ -120,20 +119,36 @@ def _graph_get(token: str, url: str) -> dict:
         return _json.loads(resp.read().decode("utf-8"))
 
 
+MAX_PAGES = 5
+
+
 def _rep_messages(token: str, mailbox: str, rep_email: str, since_iso: str,
-                  top: int = 10) -> list:
+                  top: int = 10, max_pages: int = MAX_PAGES) -> list:
     """All messages from ``rep_email`` in ``mailbox`` since ``since_iso``,
-    each with body + attachment metadata, in a single Graph call (no inbox
-    paging). Returns the raw message dicts."""
+    newest first, each with body + attachment metadata. Follows
+    @odata.nextLink for up to ``max_pages`` pages: a rep who sent more than
+    ``top`` messages in the window used to have the rest -- in no particular
+    order, so possibly the report itself -- silently left out.
+
+    Graph requires a $orderby property to lead the $filter, hence
+    receivedDateTime first."""
     q = {
         "$select": "id,subject,from,receivedDateTime,hasAttachments,body",
         "$expand": "attachments($select=name,contentType,isInline,size)",
         "$top": str(top),
-        "$filter": (f"from/emailAddress/address eq '{rep_email}' "
-                    f"and receivedDateTime ge {since_iso}"),
+        "$orderby": "receivedDateTime desc",
+        "$filter": (f"receivedDateTime ge {since_iso} "
+                    f"and from/emailAddress/address eq '{rep_email}'"),
     }
     url = f"{GRAPH_BASE}/users/{_url.quote(mailbox)}/messages?{_url.urlencode(q)}"
-    return _graph_get(token, url).get("value", []) or []
+    out: list = []
+    for _ in range(max(1, max_pages)):
+        page = _graph_get(token, url) or {}
+        out.extend(page.get("value") or [])
+        url = page.get("@odata.nextLink") or ""
+        if not url.startswith(GRAPH_BASE + "/"):
+            break                      # no more pages (or not a Graph URL)
+    return out
 
 
 _WS_RE = _re.compile(r"\s+")
@@ -419,7 +434,11 @@ def _fmt_et(iso_z: str) -> str:
              .replace(tzinfo=_dt.timezone.utc))
     except Exception:  # noqa: BLE001
         return iso_z or ""
-    et = d - _dt.timedelta(hours=4)  # approx US Eastern (EDT)
+    try:
+        from zoneinfo import ZoneInfo
+        et = d.astimezone(ZoneInfo("America/New_York"))  # EST or EDT
+    except Exception:  # noqa: BLE001 -- no tz database: fall back to EST
+        et = d - _dt.timedelta(hours=5)
     try:
         return et.strftime("%a %b %-d, %-I:%M %p ET")
     except Exception:  # noqa: BLE001
