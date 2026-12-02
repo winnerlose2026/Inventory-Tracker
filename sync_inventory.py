@@ -416,37 +416,9 @@ from integrations.po_revision import is_newer as _po_doc_is_newer  # noqa: E402
 from integrations.po_revision import parse_dt as _po_parse_dt  # noqa: E402
 from integrations.po_revision import (  # noqa: E402
     is_internal_sender as _po_sender_is_internal,
+    rev_int as _po_rev_num,
+    _addr as _po_sender_addr,
 )
-
-# USF occasionally re-issues a PO with the literal revision token
-# "REPRINT" (an entire copy of the latest state, not a numbered rev).
-# In USF's workflow REPRINT is ALWAYS newer than any numbered revision
-# that preceded it -- so we sort it after every integer. Same treatment
-# for any other non-numeric token we might see in the future.
-_REPRINT_REV_SENTINEL = 10_000_000
-
-
-def _po_rev_int(s) -> int:
-    """Coerce a PO revision string to an int suitable for ordering.
-
-    Integer strings ('0000002', '2', '17') round-trip to their int.
-    Non-numeric tokens (USF's 'REPRINT', any other free-form revision
-    label) sort AFTER any plausible numeric revision via a fixed
-    sentinel. Missing / empty strings are treated as rev 0 (older than
-    everything) so an unrevised PO doesn't accidentally outrank a real
-    revision.
-    """
-    if not s:
-        return 0
-    raw = str(s).strip()
-    if not raw:
-        return 0
-    try:
-        return int(raw.lstrip("0") or "0")
-    except (ValueError, TypeError):
-        # Non-numeric token (REPRINT etc.) — treat as latest.
-        return _REPRINT_REV_SENTINEL
-
 
 # Usage rows tagged with a po_number that are NOT a booked receipt. (An
 # `on_order_absorbed` row IS still the record that the PO was processed, so a
@@ -487,7 +459,7 @@ def _highest_applied_rev(usage: list, po_number: str) -> tuple:
             best_rev = entry.get("po_revision")
             best_received = entry.get("source_received_at") or ""
             best_sender = entry.get("source_sender") or ""
-        rev_int = _po_rev_int(entry.get("po_revision"))
+        rev_int = _po_rev_num(entry.get("po_revision"))
         if rev_int > highest:
             highest = rev_int
         indices.append(idx)
@@ -910,6 +882,25 @@ def _same_content(a: dict, b: dict) -> bool:
     return all(abs(a[k] - b[k]) < 1e-6 for k in a)
 
 
+def _gain_allowed(new_rev, new_received, new_sender,
+                  stored_rev, stored_received, stored_sender) -> bool:
+    """May a copy that carries lines nothing booked has re-apply the PO?
+
+    Only when it is the SAME document as the booking (same revision token,
+    and the same instant or the same send window -- two stamps of one email
+    differ by seconds to minutes), or a newer one. An older copy's extra lines
+    are lines a later revision removed, not lines the parser newly learned."""
+    if not _po_doc_is_newer(stored_rev, stored_received, new_rev, new_received,
+                            stored_sender, new_sender):
+        return True                      # incoming is same-or-newer
+    if str(new_rev or "").strip() != str(stored_rev or "").strip():
+        return False
+    a, b = _po_parse_dt(new_received), _po_parse_dt(stored_received)
+    if a is not None and b is not None and a == b:
+        return True
+    return _same_send_window(new_received, stored_received)
+
+
 def _skus_in_group(grp) -> set:
     return {((e.item.variety or "").strip().lower(),
              (e.item.warehouse or "").strip().lower()) for e in grp}
@@ -935,13 +926,21 @@ def _remove_on_order_by_po(po_number: str, new_rev: str, inv: dict,
         same_po = [p for p in pending if p.get("po_number") == po_number]
         if not same_po:
             continue
+        # drop_same_rev (a parser-gain re-apply) also drops the rows of the
+        # SAME document so they can be re-booked whole -- but never a row
+        # from a NEWER document than the incoming copy.
         removed = [p for p in same_po
-                   if drop_same_rev
-                   or _po_doc_is_newer(new_rev, new_received,
+                   if _po_doc_is_newer(new_rev, new_received,
                                        p.get("po_revision") or "",
                                        p.get("source_received_at") or "",
                                        new_sender,
-                                       p.get("source_sender") or "")]
+                                       p.get("source_sender") or "")
+                   or (drop_same_rev
+                       and not _po_doc_is_newer(p.get("po_revision") or "",
+                                                p.get("source_received_at") or "",
+                                                new_rev, new_received,
+                                                p.get("source_sender") or "",
+                                                new_sender))]
         if not removed:
             continue
         removed_ids = {id(p) for p in removed}
@@ -1805,6 +1804,28 @@ def _apply_events(events: list,
         # `_usfoods_po_to_events` sum split lines first, where the line
         # position still tells them apart. Max-per-SKU here booked that PO
         # at 152 cs before that.
+        # Sender guard, batch-wide. `is_newer` only protects a vendor copy
+        # from being OUTRANKED by an internal forward; it says nothing when
+        # the forward is picked first and the vendor copy is older by date,
+        # so a forward (jd@ re-sending the 176 cs REPRINT at 20:00) and
+        # Foley's 19:05 correction (168 cs) both survived to the max-qty
+        # collapse below and 176 won. A forward never carries information
+        # the vendor's own copy lacks: when the batch has any vendor-sent
+        # copy of this PO, drop the internal ones before choosing.
+        _vendor_copy = any(
+            _po_sender_addr(getattr(_e, "source_sender", "") or "")
+            and not _po_sender_is_internal(getattr(_e, "source_sender", "") or "")
+            for _e in grp)
+        if _vendor_copy:
+            _internal = [_e for _e in grp
+                         if _po_sender_is_internal(getattr(_e, "source_sender", "") or "")]
+            if _internal:
+                grp = [_e for _e in grp if _e not in _internal]
+                report.setdefault("dedup_dropped", []).append(
+                    f"PO {po_num}: dropped {len(_internal)} line(s) from an "
+                    f"internal forward; the distributor's own copy is in the "
+                    f"same batch.")
+
         newest_rev, newest_received, newest_sender = None, "", ""
         _seen_doc = False
         for _evt in grp:
@@ -1832,7 +1853,7 @@ def _apply_events(events: list,
                 f"{newest_rev or '(none)'} @ {newest_received or 'no date'})."
             )
 
-        best: dict[tuple, "EmailEvent"] = {}
+        best: dict[tuple, object] = {}
         for _evt in grp:
             sku_key = (
                 (_evt.item.variety or "").strip().lower(),
@@ -1858,8 +1879,7 @@ def _apply_events(events: list,
         new_rev = getattr(grp[0], "po_revision", "") or ""
         new_received = getattr(grp[0], "source_received_at", "") or ""
         new_sender = getattr(grp[0], "source_sender", "") or ""
-        new_rev_int = _po_rev_int(new_rev)
-        (existing_rev_int, active_idx, active_rev, active_received,
+        (_existing_rev_num, active_idx, active_rev, active_received,
          active_sender) = _highest_applied_rev(usage, po_num)
         # Ordering is by the source email's received time. USF amends a PO
         # without bumping the number (re-sending it "REVISED"/"REPRINT") and
@@ -1917,6 +1937,26 @@ def _apply_events(events: list,
         if gained and _po_sender_is_internal(new_sender) and _stored_sender \
                 and not _po_sender_is_internal(_stored_sender):
             gained = set()
+        # ...and NOT for an OLDER document. A superseded copy "gains" every
+        # line the newer revision removed (505876B2: rev 0000006 @17:03 had
+        # WW Everything, Foley's rev 0000003 @18:20 dropped it); treating that
+        # as a parser gain bypassed the not-newer skip, dropped the newer
+        # pending rows and re-booked the stale document. A parser gain is a
+        # re-read of the SAME document (or a newer one, which supersedes
+        # anyway).
+        if gained:
+            _stored_rev = pend_rev if pend_rev is not None else active_rev
+            _stored_received = (pend_received if pend_rev is not None
+                                else active_received)
+            if not _gain_allowed(new_rev, new_received, new_sender,
+                                 _stored_rev, _stored_received, _stored_sender):
+                report.setdefault("reparse_gain_refused", []).append(
+                    f"PO {po_num} rev {new_rev or '(none)'} "
+                    f"({new_received or 'no date'}): carries "
+                    f"{len(gained)} line(s) not booked, but it is an older "
+                    f"copy than the booked rev {_stored_rev or '(none)'} "
+                    f"({_stored_received or 'no date'}) - not re-applied.")
+                gained = set()
         if gained:
             report.setdefault("reparse_gained_skus", []).append(
                 f"PO {po_num}: re-applied, parse now resolves "
@@ -2041,8 +2081,10 @@ def _apply_events(events: list,
             _reverse_po_entries(po_num, new_rev, active_idx, inv, usage, now,
                                 report, dry_run)
             report["po_revisions_superseded"].append(
-                f"PO {po_num}: rev {existing_rev_int} superseded by rev "
-                f"{new_rev_int} ({len(active_idx)} line(s) reversed)."
+                f"PO {po_num}: rev {active_rev or '(none)'} "
+                f"({active_received or 'no date'}) superseded by rev "
+                f"{new_rev or '(none)'} ({new_received or 'no date'}) "
+                f"({len(active_idx)} line(s) reversed)."
             )
 
         # Operator-entered ship / arrival dates live on the pending rows that
