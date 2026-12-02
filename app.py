@@ -49,18 +49,66 @@ app.register_blueprint(insights_bp)
 app.register_blueprint(ops_bp)
 
 # Session config — 30-day signed cookies. SECRET_KEY should come from Render's
-# environment (otherwise sessions reset on every redeploy when the random
-# fallback regenerates).
-from core.auth import derive_secret_key  # noqa: E402
-app.config["SECRET_KEY"], _SECRET_KEY_SOURCE = derive_secret_key()
-if _SECRET_KEY_SOURCE not in ("FLASK_SECRET_KEY", "SECRET_KEY"):
-    import sys as _sys
-    print("[auth] WARNING: FLASK_SECRET_KEY is not set; the session key is %s. "
-          "Set FLASK_SECRET_KEY in the Render dashboard (changing it signs "
-          "everyone out once)." % ("random per process"
-                                   if _SECRET_KEY_SOURCE == "random"
-                                   else "derived from another variable"),
-          file=_sys.stderr)
+# environment (FLASK_SECRET_KEY). Without it the key is a random one generated
+# once in <DATA_DIR>/.session_key (core/auth.py) -- resolved lazily, on the
+# first session use, because DATA_DIR is only final once the app is running
+# (and tests repoint it per test). It is NEVER derived from a shared
+# credential: a key derived from INVENTORY_API_TOKEN / INVENTORY_PASSWORD let
+# anyone holding either forge a session cookie for any user.
+from flask.sessions import SecureCookieSessionInterface  # noqa: E402
+from core.auth import (  # noqa: E402
+    env_secret_key, load_or_create_session_key, note_secret_key_fallback,
+    session_key_path,
+)
+
+_ENV_SECRET = env_secret_key()
+_SECRET_KEY_SOURCE = _ENV_SECRET[1] if _ENV_SECRET else "file"
+_FILE_KEYS: dict = {}          # str(key path) -> key (one read per path)
+_KEY_WARNED = {"done": False}
+
+
+def _file_session_key() -> str:
+    """The data-dir session key for the current DATA_DIR (cached); a random
+    per-process key if the file is unusable."""
+    global _SECRET_KEY_SOURCE
+    path = session_key_path()
+    k = str(path)
+    key = _FILE_KEYS.get(k)
+    if key is None:
+        try:
+            key = load_or_create_session_key(path)
+        except Exception:  # noqa: BLE001
+            key = secrets.token_hex(32)
+            _SECRET_KEY_SOURCE = "random"
+        _FILE_KEYS[k] = key
+    if not _KEY_WARNED["done"]:
+        _KEY_WARNED["done"] = True
+        if not app.testing:
+            note_secret_key_fallback(_SECRET_KEY_SOURCE)
+    return key
+
+
+class _DataDirKeySessionInterface(SecureCookieSessionInterface):
+    """Signs sessions with the data-dir key when no SECRET_KEY is configured."""
+
+    def open_session(self, app_, request_):
+        # No cookie: an empty session, without creating or reading the key
+        # (so /healthz and other cookieless requests touch no data).
+        if not request_.cookies.get(self.get_cookie_name(app_)):
+            return self.session_class()
+        return super().open_session(app_, request_)
+
+    def get_signing_serializer(self, app_):
+        if not app_.config.get("SECRET_KEY") or app_.config.get("_SESSION_KEY_FROM_FILE"):
+            app_.config["SECRET_KEY"] = _file_session_key()
+            app_.config["_SESSION_KEY_FROM_FILE"] = True
+        return super().get_signing_serializer(app_)
+
+
+if _ENV_SECRET:
+    app.config["SECRET_KEY"] = _ENV_SECRET[0]
+else:
+    app.session_interface = _DataDirKeySessionInterface()
 # Largest request body accepted (ingest payloads with attachments run a few
 # MB). Without a cap one oversized POST could exhaust the worker's memory.
 app.config["MAX_CONTENT_LENGTH"] = int(
@@ -101,12 +149,46 @@ def _origin_allowed(origin: str) -> bool:
 def _apply_cors(response):
     origin = request.headers.get("Origin", "")
     if _origin_allowed(origin):
-        response.headers["Access-Control-Allow-Origin"] = origin
-        response.headers["Vary"] = "Origin"
-        response.headers["Access-Control-Allow-Credentials"] = "true"
+        if origin in _allowed_origins():
+            # An origin the operator listed by name: reflect it, cookies OK.
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Vary"] = "Origin"
+            response.headers["Access-Control-Allow-Credentials"] = "true"
+        else:
+            # Allowed only through "*": any site may read with a key it
+            # holds, but never with the visitor's login cookie. Reflecting
+            # the Origin with Allow-Credentials let any web page make
+            # signed-in requests on a logged-in user's behalf.
+            response.headers["Access-Control-Allow-Origin"] = "*"
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
         response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Inventory-Token"
         response.headers["Access-Control-Max-Age"] = "600"
+    return response
+
+
+# Content-Security-Policy for HTML pages (index, login). JSON API responses
+# don't get it: a CSP does nothing for JSON and the Shopify widget's CORS
+# reads must not be affected. Fonts come from Google Fonts. cdn.jsdelivr.net
+# is listed only while templates/index.html still loads Chart.js from it;
+# drop it once Chart.js is served from /static/vendor/.
+CONTENT_SECURITY_POLICY = "; ".join([
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' data: blob:",
+    "connect-src 'self'",
+    "frame-ancestors 'self' https://*.myshopify.com https://admin.shopify.com",
+    "base-uri 'self'",
+    "form-action 'self'",
+])
+
+
+@app.after_request
+def _apply_csp(response):
+    if (response.mimetype == "text/html"
+            and "Content-Security-Policy" not in response.headers):
+        response.headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
     return response
 
 
@@ -241,42 +323,140 @@ def api_auth_check():
             "authorized": True,
             "user": None,
             "auth_type": "token",
+            "scopes": ["full"],
         })
+    ident = token_identity()
+    if ident:
+        # A named, limited key (INVENTORY_API_TOKENS): valid, but not full
+        # access. The Shopify widget uses this to accept a read key.
+        return jsonify({"required": True, "authorized": False,
+                        "auth_type": "token", "token_valid": True,
+                        "scopes": sorted(ident[1])})
     return jsonify({"required": True, "authorized": False})
 
 
 # ---------------------------------------------------------------------------
-# Login throttling: in-memory per-IP failed-attempt lockout (per gunicorn
-# worker; enough to blunt password brute force on a small internal tool).
+# Login throttling. Failed attempts are kept in <DATA_DIR>/login_throttle.json
+# under data_lock, so both gunicorn workers (and a restart) see the same
+# counts, and old entries are pruned on every write:
+#   * per client IP: _LOGIN_MAX_FAILS failures inside _LOGIN_WINDOW_S locks
+#     that IP until the oldest failure ages out;
+#   * globally: once failures from ALL IPs inside the window reach
+#     _LOGIN_GLOBAL_MAX, every login waits an exponential backoff after the
+#     latest failure (2 s, 4 s, ... capped at _LOGIN_GLOBAL_MAX_WAIT_S), which
+#     blunts a guesser that rotates IPs without locking anyone out for long.
 # ---------------------------------------------------------------------------
-_LOGIN_FAILS: dict = {}        # ip -> [monotonic timestamps of recent failures]
+_LOGIN_THROTTLE_FILE = "login_throttle.json"
 _LOGIN_WINDOW_S = 900          # 15-minute sliding window
-_LOGIN_MAX_FAILS = 8           # lock after this many failures within the window
+_LOGIN_MAX_FAILS = 8           # lock an IP after this many failures
+_LOGIN_GLOBAL_MAX = 40         # all IPs together, inside the window
+_LOGIN_GLOBAL_MAX_WAIT_S = 300
+_LOGIN_MAX_IPS = 2000          # most IPs tracked at once (oldest dropped)
 
 
 def _client_ip() -> str:
-    # The LAST entry is the one Render's edge appended; the first is whatever
-    # the client chose to send, so keying the lockout on it let a caller
-    # rotate the header and never lock.
+    """The client's IP as Render sees it.
+
+    Render sits behind Cloudflare. Cloudflare sets CF-Connecting-IP (and
+    True-Client-IP) to the address it accepted the connection from,
+    overwriting anything the client sent, so those win. X-Forwarded-For
+    arrives as "<client>, <cloudflare edge>" -- or "<spoofed...>, <client>,
+    <edge>" when the client sent its own header -- so the client is the
+    entry just left of the trusted proxy hops (TRUSTED_PROXY_HOPS, default
+    1). The old code keyed on the LAST entry: the Cloudflare edge, shared by
+    every user behind that edge, so one guesser could lock them all out."""
+    import ipaddress
+
+    def _ip(v):
+        v = (v or "").strip()
+        try:
+            return str(ipaddress.ip_address(v))
+        except ValueError:
+            return ""
+    for hdr in ("CF-Connecting-IP", "True-Client-IP"):
+        got = _ip(request.headers.get(hdr))
+        if got:
+            return got
     fwd = request.headers.get("X-Forwarded-For", "")
-    if fwd:
-        parts = [p.strip() for p in fwd.split(",") if p.strip()]
-        if parts:
-            return parts[-1]
+    parts = [p.strip() for p in fwd.split(",") if p.strip()]
+    if parts:
+        try:
+            hops = max(0, int(os.environ.get("TRUSTED_PROXY_HOPS") or 1))
+        except ValueError:
+            hops = 1
+        idx = len(parts) - 1 - hops
+        got = _ip(parts[idx] if idx >= 0 else parts[0])
+        if got:
+            return got
     return request.remote_addr or "?"
 
 
-def _login_locked(ip: str) -> bool:
+def _throttle_update(fn):
+    """Load -> prune -> fn(state, now) -> save, under data_lock. Returns
+    fn's result. A throttle file that cannot be read starts empty; one that
+    cannot be written never blocks a login."""
     import time as _t
-    now = _t.monotonic()
-    fails = [t for t in _LOGIN_FAILS.get(ip, []) if now - t < _LOGIN_WINDOW_S]
-    _LOGIN_FAILS[ip] = fails
-    return len(fails) >= _LOGIN_MAX_FAILS
+    import inventory_tracker as _it
+    now = _t.time()
+    path = _it.DATA_DIR / _LOGIN_THROTTLE_FILE
+    try:
+        with _it.data_lock():
+            try:
+                st = _it._read_json(path, {})
+            except Exception:  # noqa: BLE001
+                st = {}
+            if not isinstance(st, dict):
+                st = {}
+            ips = st.get("ips") if isinstance(st.get("ips"), dict) else {}
+            ips = {ip: [t for t in ts if isinstance(t, (int, float))
+                        and now - t < _LOGIN_WINDOW_S]
+                   for ip, ts in ips.items() if isinstance(ts, list)}
+            ips = {ip: ts for ip, ts in ips.items() if ts}
+            if len(ips) > _LOGIN_MAX_IPS:
+                ips = dict(sorted(ips.items(), key=lambda kv: max(kv[1]))
+                           [-_LOGIN_MAX_IPS:])
+            st = {"ips": ips}
+            out, changed = fn(st, now)
+            if changed:
+                _it._write_json(path, st)
+            return out
+    except Exception as exc:  # noqa: BLE001
+        _log_exc(exc, "login throttle")
+        return None
+
+
+def _login_wait_s(ip: str) -> float:
+    """Seconds this IP must still wait (0 = may try)."""
+    def _check(st, now):
+        ips = st["ips"]
+        mine = ips.get(ip) or []
+        wait = 0.0
+        if len(mine) >= _LOGIN_MAX_FAILS:
+            wait = max(wait, min(mine) + _LOGIN_WINDOW_S - now)
+        all_fails = [t for ts in ips.values() for t in ts]
+        excess = len(all_fails) - _LOGIN_GLOBAL_MAX
+        if excess >= 0:
+            backoff = min(2.0 ** min(excess + 1, 20), _LOGIN_GLOBAL_MAX_WAIT_S)
+            wait = max(wait, max(all_fails) + backoff - now)
+        return max(0.0, wait), False
+    return _throttle_update(_check) or 0.0
+
+
+def _login_locked(ip: str) -> bool:
+    return _login_wait_s(ip) > 0
 
 
 def _login_record_fail(ip: str) -> None:
-    import time as _t
-    _LOGIN_FAILS.setdefault(ip, []).append(_t.monotonic())
+    def _add(st, now):
+        st["ips"].setdefault(ip, []).append(now)
+        return None, True
+    _throttle_update(_add)
+
+
+def _login_clear(ip: str) -> None:
+    def _clear(st, now):
+        return None, st["ips"].pop(ip, None) is not None
+    _throttle_update(_clear)
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -316,7 +496,7 @@ def login():
                 and username.lower() in allowed \
                 and secrets.compare_digest(password.encode("utf-8"),
                                            expected_pass.encode("utf-8")):
-            _LOGIN_FAILS.pop(ip, None)
+            _login_clear(ip)
             session.permanent = True
             # Preserve the casing the user typed so the header chip reads
             # "Jay" / "JD" the way they signed in, not the env-var spelling.

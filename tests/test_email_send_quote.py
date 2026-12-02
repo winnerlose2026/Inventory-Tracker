@@ -66,6 +66,9 @@ def _client(tmp_path, monkeypatch):
                       json.loads(req.data.decode()) if req.data else None))
         if req.full_url.endswith("/createReply"):
             return _Resp(json.dumps(DRAFT).encode())
+        if req.get_method() == "GET":      # token callers: who sent the original
+            return _Resp(json.dumps({"from": {"emailAddress": {
+                "address": "MFiltidor@chefswarehouse.com"}}}).encode())
         return _Resp()
     monkeypatch.setattr("urllib.request.urlopen", urlopen)
     from app import app
@@ -86,7 +89,7 @@ def test_quote_original_keeps_thread(tmp_path, monkeypatch):
     b = _patch_body(calls)
     assert b["contentType"] == "HTML"
     assert b["content"].index("ships 11/27") < b["content"].index("May I have the ETA")
-    assert [c[0] for c in calls] == ["POST", "PATCH", "POST"]
+    assert [c[0] for c in calls] == ["GET", "POST", "PATCH", "POST"]
 
 
 def test_without_flag_body_is_replaced_as_before(tmp_path, monkeypatch):

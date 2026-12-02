@@ -90,15 +90,26 @@ services:
       # logged-in user (as before).
       - key: INVENTORY_ADMINS
         sync: false
-      # Signs the login cookie. If unset the app derives a stable key from
-      # INVENTORY_API_TOKEN and logs a warning; set it once and leave it
+      # Signs the login cookie. If unset the app generates a random key once
+      # in data/.session_key (persistent disk), logs a warning and raises the
+      # "session-key-not-set" health issue; set it once and leave it
       # (changing it signs everyone out).
       - key: FLASK_SECRET_KEY
         sync: false
-      # Uncomment (value "on") once everyone has signed in again after the
-      # release that introduced it: sessions issued before then stop working.
+      # --- BEGIN auth review env vars (fix/review-auth) --------------------
+      # Default "on": sessions issued before password-versioned sessions
+      # stop working. "off" keeps them (the allowlist still applies).
       # - key: SESSION_REQUIRE_PWV
-      #   value: "on"
+      #   value: "off"
+      # Addresses allowed to send Daily Production sheets (comma-separated).
+      # Default: gabo@, isaiah@, jd@hhbagels.com.
+      # - key: PRODUCTION_SENDERS
+      #   value: "gabo@hhbagels.com,isaiah@hhbagels.com,jd@hhbagels.com"
+      # Proxy hops Render appends to X-Forwarded-For (Cloudflare edge = 1);
+      # only used when CF-Connecting-IP / True-Client-IP are absent.
+      # - key: TRUSTED_PROXY_HOPS
+      #   value: "1"
+      # --- END auth review env vars ----------------------------------------
       # --- Alerts ----------------------------------------------------------
       # Where the watchdog's email goes (default jd@hhbagels.com; must be in
       # EMAIL_SEND_ALLOWED_DOMAINS). ALERTS_ENABLED=off silences it.

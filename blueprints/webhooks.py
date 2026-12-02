@@ -8,11 +8,15 @@
   (SCAN_ON_NOTIFY, default on).
 - /api/graph/subscriptions            GET = list local state, POST = create one
   per mailbox in MS365_USER.
+- POST /webhooks/graph/lifecycle       Graph lifecycle notifications
+  (lifecycleNotificationUrl; open, clientState-checked like the notification
+  route).
 - POST /api/graph/subscriptions/renew  PATCH each sub (~68h); a daily Render cron
   calls this.
 """
 from flask import Blueprint, jsonify, make_response, request
 
+from core.auth import is_admin
 from core.errors import _log_exc, _safe_err
 
 webhooks_bp = Blueprint("webhooks", __name__)
@@ -27,6 +31,27 @@ _VALIDATION_TOKEN_CHARS = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-.~+/=: ")
 
 
+def _validation_handshake():
+    """The Graph validation echo (``?validationToken=...`` -> the token as
+    text/plain), or None when this is not a handshake."""
+    validation_token = request.args.get("validationToken")
+    if not validation_token:
+        return None
+    import re as _re_vt
+    if not _re_vt.fullmatch(r"[A-Za-z0-9_\-.~+/=: ]{1,4096}", validation_token):
+        return make_response("invalid validation token", 400)
+    # Rebuild from a fixed character allowlist so no request-derived value is
+    # ever reflected verbatim (CodeQL py/reflective-xss); the fullmatch above
+    # already guarantees this equals the original token. html.escape is a
+    # recognized sanitizer and a no-op on the validated charset.
+    import html as _html_vt
+    safe_token = _html_vt.escape(
+        "".join(c for c in validation_token if c in _VALIDATION_TOKEN_CHARS))
+    resp = make_response(safe_token, 200)
+    resp.headers["Content-Type"] = "text/plain"
+    return resp
+
+
 @webhooks_bp.route("/webhooks/graph/notifications", methods=["POST"])
 def graph_webhook_notifications():
     """Microsoft Graph -> us. Either a validation handshake or a real
@@ -39,21 +64,9 @@ def graph_webhook_notifications():
       - A regular notification POST returns 2xx within 10 seconds, or
         Graph backs off and eventually disables the subscription.
     """
-    validation_token = request.args.get("validationToken")
-    if validation_token:
-        import re as _re_vt
-        if not _re_vt.fullmatch(r"[A-Za-z0-9_\-.~+/=: ]{1,4096}", validation_token):
-            return make_response("invalid validation token", 400)
-        # Rebuild from a fixed character allowlist so no request-derived value is
-        # ever reflected verbatim (CodeQL py/reflective-xss); the fullmatch above
-        # already guarantees this equals the original token. html.escape is a
-        # recognized sanitizer and a no-op on the validated charset.
-        import html as _html_vt
-        safe_token = _html_vt.escape(
-            "".join(c for c in validation_token if c in _VALIDATION_TOKEN_CHARS))
-        resp = make_response(safe_token, 200)
-        resp.headers["Content-Type"] = "text/plain"
-        return resp
+    handshake = _validation_handshake()
+    if handshake is not None:
+        return handshake
 
     try:
         payload = request.get_json(force=True, silent=True) or {}
@@ -80,6 +93,46 @@ def graph_webhook_notifications():
         return jsonify({"ok": False, "error": "internal error (webhook)"}), 202
 
     return jsonify({"ok": True, "accepted": len(payload.get("value") or [])}), 202
+
+
+@webhooks_bp.route("/webhooks/graph/lifecycle", methods=["POST"])
+def graph_lifecycle_notifications():
+    """Microsoft Graph lifecycle notifications (lifecycleNotificationUrl):
+    reauthorizationRequired / subscriptionRemoved / missed. Same contract as
+    the notification route -- validation echo, clientState check, 202 fast --
+    and open like it, outside /api/ (Graph cannot send our token; the
+    clientState is the authentication). The work is done by
+    integrations.graph_subscriptions.handle_lifecycle_notification in the
+    background, when that function exists."""
+    handshake = _validation_handshake()
+    if handshake is not None:
+        return handshake
+    payload = request.get_json(force=True, silent=True)
+    if not isinstance(payload, dict):
+        payload = {}
+    try:
+        from integrations import graph_subscriptions as gs
+        if not gs.valid_notification_batch(payload):
+            return jsonify({"ok": False,
+                            "error": "no notification carried a valid clientState"}), 202
+        handler = getattr(gs, "handle_lifecycle_notification", None)
+        if handler is None:
+            return jsonify({"ok": True, "accepted": 0,
+                            "note": "lifecycle handler not available"}), 202
+        import threading
+        threading.Thread(target=_process_lifecycle, args=(handler, payload),
+                         name="graph-lifecycle", daemon=True).start()
+    except Exception as exc:  # noqa: BLE001 -- never 500 to Graph
+        _log_exc(exc, "lifecycle webhook")
+        return jsonify({"ok": False, "error": "internal error (lifecycle)"}), 202
+    return jsonify({"ok": True, "accepted": len(payload.get("value") or [])}), 202
+
+
+def _process_lifecycle(handler, payload: dict) -> None:
+    try:
+        handler(payload)
+    except Exception as exc:  # noqa: BLE001
+        _log_exc(exc, "lifecycle worker")
 
 
 def _process_notifications(payload: dict) -> None:
@@ -282,8 +335,11 @@ def _trailing_fire() -> str:
 @webhooks_bp.route("/api/graph/subscriptions", methods=["GET", "POST"])
 def api_graph_subscriptions():
     """GET = list locally-tracked subscriptions.
-    POST = create a subscription per mailbox in MS365_USER.
+    POST = create a subscription per mailbox in MS365_USER (admin only: each
+    call registers new Graph subscriptions on the tenant).
     """
+    if request.method == "POST" and not is_admin():
+        return jsonify({"ok": False, "error": "admin only"}), 403
     try:
         from integrations.graph_subscriptions import (
             create_subscriptions, list_subscriptions,
