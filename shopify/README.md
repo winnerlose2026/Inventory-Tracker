@@ -30,7 +30,8 @@ Set environment variables from `.env.example`:
   ```
   ALLOWED_ORIGINS=https://your-store.myshopify.com,https://your-store.com
   ```
-  Leave unset in local dev. Set to `*` only for quick testing.
+  Leave unset in local dev. Set to `*` only for quick testing (with `*` the
+  backend sends `Access-Control-Allow-Origin: *` and never allows cookies).
 - `INVENTORY_API_TOKEN` — the backend's master key. **Every `/api/*`
   request needs a login session or a key, reads included**: without one the
   backend answers `401` to `GET /api/distributors` and `GET /api/report`
@@ -72,14 +73,15 @@ size (60 = 5 dozen) and weekly usage populated.
    set `REFRESH_MS` to auto-refresh the page (e.g. `60000` for every
    minute).
 7. Save the page. Preview it from the admin.
-8. On the rendered page, click **Set admin key** in the widget header and
+8. On the rendered page, click **Set view key** in the widget header and
    paste the **read-only** key from `INVENTORY_API_TOKENS` (step 1). The
    tables load once a key is set; without one every request is refused.
    The key is stored in that browser only (`localStorage`). **Never paste
    the master `INVENTORY_API_TOKEN` into a storefront page**: anything
    running on the storefront domain (theme code, apps, a browser extension)
    can read `localStorage`, and that key can change and delete stock data.
-   Use, Restock and Sync are done in the Inventory Tracker itself, signed in.
+   Use, Restock and Sync are done in the Inventory Tracker itself, signed in;
+   the widget is read-only and refuses a full-access key.
 
 Alternative: paste the widget into a custom **theme section**
 (`sections/bagel-inventory.liquid`) and drop it onto any template in the
@@ -103,10 +105,10 @@ widget renders on failure.
   Shopify domain's `localStorage`, which every script on that domain can
   read. The master `INVENTORY_API_TOKEN` (and any `full` key) must never
   be pasted into a storefront page, a theme file or a Liquid template.
-  With a `read` key the widget's Use / Restock / Sync buttons answer
-  `403`; make those changes in the app.
+  The widget has no Use / Restock / Sync buttons (a `read` key would get
+  `403` anyway); make those changes in the app.
 - Rotate a widget key by changing its entry in `INVENTORY_API_TOKENS` on
-  the backend; "Clear admin key" only clears one browser.
+  the backend; "Clear view key" only clears one browser.
 - Set `ALLOWED_ORIGINS` to the exact storefront origins, never `*`.
 - Optional defence in depth: put the page behind Shopify's password or a
   staff-only template so the widget is not on a public URL at all.

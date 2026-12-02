@@ -18,7 +18,6 @@ def client(monkeypatch):
     monkeypatch.delenv("INVENTORY_ADMINS", raising=False)
     monkeypatch.delenv("SESSION_REQUIRE_PWV", raising=False)
     app_mod.app.config["TESTING"] = True
-    app_mod._LOGIN_FAILS.clear()
     return app_mod.app.test_client()
 
 
@@ -33,22 +32,32 @@ def test_secret_key_prefers_the_env_var(monkeypatch):
     assert auth.derive_secret_key() == ("abc", "FLASK_SECRET_KEY")
 
 
-def test_secret_key_falls_back_to_a_stable_hash_of_the_api_token(monkeypatch):
+def test_secret_key_falls_back_to_a_generated_key_on_the_data_disk(monkeypatch, tmp_path):
+    # Never derived from INVENTORY_API_TOKEN / INVENTORY_PASSWORD (anyone
+    # holding either could forge a session): a random key kept in DATA_DIR.
+    import inventory_tracker as it
+    monkeypatch.setattr(it, "DATA_DIR", tmp_path)
     monkeypatch.delenv("FLASK_SECRET_KEY", raising=False)
     monkeypatch.delenv("SECRET_KEY", raising=False)
     monkeypatch.setenv("INVENTORY_API_TOKEN", "tok")
     k1, src = auth.derive_secret_key()
     k2, _ = auth.derive_secret_key()
-    assert k1 == k2 and len(k1) == 64 and "tok" not in k1
-    assert src == "derived:INVENTORY_API_TOKEN"
+    assert k1 == k2 and len(k1) == 64 and src == "file"
+    assert (tmp_path / ".session_key").read_text().strip() == k1
+    import hashlib
+    assert k1 != hashlib.sha256(b"inventory-tracker-session-key:tok").hexdigest()
     monkeypatch.setenv("INVENTORY_API_TOKEN", "other")
-    assert auth.derive_secret_key()[0] != k1
+    assert auth.derive_secret_key()[0] == k1        # independent of the token
 
 
-def test_secret_key_never_raises_with_nothing_set(monkeypatch):
+def test_secret_key_never_raises_with_nothing_set(monkeypatch, tmp_path):
+    import inventory_tracker as it
     for n in ("FLASK_SECRET_KEY", "SECRET_KEY", "INVENTORY_API_TOKEN",
               "INVENTORY_PASSWORD"):
         monkeypatch.delenv(n, raising=False)
+    blocker = tmp_path / "not-a-dir"
+    blocker.write_text("x")
+    monkeypatch.setattr(it, "DATA_DIR", blocker)      # unusable data dir
     key, src = auth.derive_secret_key()
     assert key and src == "random"
 
@@ -75,11 +84,14 @@ def test_user_removed_from_allowlist_is_signed_out(client, monkeypatch):
     assert client.get("/api/warehouses").status_code == 401
 
 
-def test_legacy_session_without_pwv_keeps_working_until_flag_is_on(client, monkeypatch):
+def test_legacy_session_without_pwv_is_refused_unless_flag_is_off(client, monkeypatch):
     with client.session_transaction() as s:
-        s["user"] = "JD"                       # issued before this release
+        s["user"] = "JD"                       # issued before pwv existed
+    assert client.get("/api/warehouses").status_code == 401   # default: on
+    monkeypatch.setenv("SESSION_REQUIRE_PWV", "off")
     assert client.get("/api/warehouses").status_code == 200
-    monkeypatch.setenv("SESSION_REQUIRE_PWV", "on")
+    # ...but even then the allowlist applies.
+    monkeypatch.setenv("INVENTORY_USERNAMES", "jay")
     assert client.get("/api/warehouses").status_code == 401
 
 
