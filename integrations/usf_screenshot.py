@@ -76,8 +76,19 @@ PARSER_SOURCE = "usf-screenshot-ocr"
 # logos are 15-29 KB; the screens are 320-560 KB).
 MIN_SCREEN_IMAGE_BYTES = 40_000
 
-# Rows a real Houston screen carries (13 SKUs). Fewer means the picture was
-# cropped or under-read -- don't half-count the warehouse.
+# The USF item #s a warehouse's buyer screen carries. EVERY one must be read:
+# a screen missing a row was cropped or under-read, and booking the rest
+# half-counts the warehouse. (MIN_ROWS=10 used to let 3 of 13 vanish.) Edit
+# this list when USF adds or drops a SKU at the DC (e.g. when the October
+# Pumpernickel LTO, 1055066, leaves the screen).
+SCREENSHOT_ITEMS_BY_WAREHOUSE: dict[str, frozenset] = {
+    "Houston, TX": frozenset({
+        "1055010", "1055061", "1055064", "1055066", "1055074", "1137644",
+        "1198923", "1528283", "2954526", "6950804", "7095637", "7309056",
+        "7928199"}),
+}
+
+# Fallback floor for a warehouse with no expected-SKU list above.
 MIN_ROWS = 10
 
 
@@ -326,7 +337,15 @@ def validate_table(table: ScreenTable, warehouse: str) -> tuple:
             continue
         seen.add(r.usf_item_no)
         ok_rows.append(r)
-    if len(table.rows) < MIN_ROWS:
+    expected = SCREENSHOT_ITEMS_BY_WAREHOUSE.get(warehouse)
+    if expected:
+        missing = sorted(expected - {r.usf_item_no for r in table.rows})
+        if missing:
+            warnings.append(
+                f"only {len(table.rows)} item rows read; missing USF item #s "
+                f"{', '.join(missing)} for {warehouse} -- picture cropped or "
+                "under-read")
+    elif len(table.rows) < MIN_ROWS:
         warnings.append(f"only {len(table.rows)} item rows read (expected "
                         f">= {MIN_ROWS}) -- picture cropped or under-read")
     return ok_rows, warnings
@@ -336,11 +355,15 @@ def validate_table(table: ScreenTable, warehouse: str) -> tuple:
 # Typed usage lines
 # ---------------------------------------------------------------------------
 
-# "1055010 – 5 cases a week", "1055010 - 5 cs/wk", "1055010: 5.5 cases per week"
+# "1055010 – 5 cases a week", "1055010 - 5 cs/wk", "1055010: 5.5 cases per
+# week", "1055010 – 5 cases", "7095637 - 22 cs weekly", "2954526 5 cases a week".
+# After the cases word: nothing, or a weekly qualifier -- "22 cases on order"
+# is not a usage rate.
 _USAGE_LINE = re.compile(
-    r"^\W*(\d{7})\s*[-–—:=]+\s*(\d+(?:\.\d+)?)\s*"
-    r"(?:cases?|cs)\b[^\n]*?\b(?:a|per|/)?\s*(?:week|wk)\b",
+    r"^\W*(\d{7})\s*[-–—:=]*\s*(\d+(?:\.\d+)?)\s*(?:cases?|cs)\b"
+    r"(?:\s*(?:a|per|/|each)?\s*(?:week|wk)s?\b|\s*weekly\b)?\W*$",
     re.IGNORECASE)
+_ITEM_LEAD = re.compile(r"^\W*(\d{7})\b")
 
 # Where a reply's own text ends and the quoted thread begins.
 _QUOTE_MARKERS = re.compile(
@@ -372,6 +395,18 @@ def parse_usage_lines(text: str) -> tuple:
             continue
         usage[item] = qty
     return usage, unknown
+
+
+def unparsed_usage_lines(text: str) -> list:
+    """Lines of the reply that START with a known USF item # but are not a
+    readable usage line -- reported, never silently dropped."""
+    out = []
+    for line in strip_quoted(text).splitlines():
+        t = line.strip()
+        lead = _ITEM_LEAD.match(t)
+        if lead and lead.group(1) in USF_ITEM_NO_TO_MFG and not _USAGE_LINE.match(t):
+            out.append(t)
+    return out
 
 
 # ---------------------------------------------------------------------------

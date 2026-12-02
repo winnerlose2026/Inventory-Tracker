@@ -161,8 +161,17 @@ def _drop_duplicate_varieties(grid_events: list, errors: list, where: str) -> li
 
 
 # --- header role detection (fuzzy; headers aren't contract-fixed) -----------
+# Words that make an "on hand" heading coverage or money, not a case count:
+# "Weeks On Hand", "Days On Hand", "On Hand Value", "On Hand $", "Cost".
+_NOT_QTY = ("order", "usage", "week", "day", "value", "$", "cost", "amount",
+            "price", "dollar")
+# Exact case-count headings: preferred over a fuzzy match elsewhere on the row.
+_QTY_EXACT = ("stock", "cases on hand", "on hand quantity", "on hand",
+              "qty on hand", "current on hand", "on-hand", "cs oh")
+
+
 def _is_qty(h: str) -> bool:
-    if "order" in h or "usage" in h or "weekly" in h:
+    if any(w in h for w in _NOT_QTY):
         return False
     return ("on hand" in h or "on-hand" in h or "qoh" in h or "cs oh" in h
             or "cases on hand" in h or "cs_qty" in h or "cs qty" in h
@@ -208,7 +217,9 @@ def _find_header(rows: list) -> Optional[tuple]:
         for j, h in enumerate(hnorms):
             if not h:
                 continue
-            if "quantity" not in roles and _is_qty(h):
+            if _is_qty(h) and ("quantity" not in roles or (
+                    h.strip() in _QTY_EXACT
+                    and roles["_qtyhdr"].strip() not in _QTY_EXACT)):
                 roles["quantity"] = j
                 roles["_qtyhdr"] = h
             if "weekly_usage" not in roles and _is_wu(h):

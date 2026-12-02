@@ -73,7 +73,7 @@ def test_multiple_invoices_and_helpers():
 # money and quantity conventions the synthetic doc above can't express.
 # --------------------------------------------------------------------------
 from pathlib import Path  # noqa: E402
-from integrations.edi_810 import summarize, _money  # noqa: E402
+from integrations.edi_810 import summarize, _money, _money_n2  # noqa: E402
 
 FIX = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "cheney"
 INVOICE = FIX / "CheneyInvoices_9100257242_20260803012916_301220260803-012919-470.EDI"
@@ -81,14 +81,16 @@ CREDIT = FIX / "CheneyInvoices_9800024285_20260803012916_300620260803-012919-238
 
 
 def test_money_implied_vs_explicit_decimals():
-    # No decimal point -> X12 implied 2 decimals (Cheney's TDS and SAC05).
-    assert _money("167619") == 1676.19
-    assert _money("700") == 7.00
-    assert _money("8934") == 89.34
-    # An explicit decimal point is authoritative (Cheney's TXI and CTP07).
+    # N2 fields (Cheney's TDS and SAC05): no decimal point -> implied 2 decimals.
+    assert _money_n2("167619") == 1676.19
+    assert _money_n2("700") == 7.00
+    assert _money_n2("8934") == 89.34
+    assert _money_n2("-450") == -4.50
+    assert _money_n2("1696.00") == 1696.00
+    # R fields (TXI, CTP07, IT104) are face value: "30" is $30, not $0.30.
     assert _money("6.24") == 6.24
     assert _money("1696.00") == 1696.00
-    assert _money("-450") == -4.50
+    assert _money("30") == 30.0
     assert _money("") is None and _money("x") is None
     print("ok: implied-decimal money rule (no '.' -> /100, '.' -> face value)")
 
@@ -233,7 +235,8 @@ def test_all_seven_real_invoices_reconcile():
 
 def test_money_tolerates_commas_and_trailing_sign():
     assert _money("1,676.19") == 1676.19
-    assert _money("9449-") == -94.49          # X12 trailing sign
+    assert _money_n2("9449-") == -94.49       # X12 trailing sign (N2)
+    assert _money("94.49-") == -94.49
     assert _money("$1,676.19") == 1676.19
     assert _money("1E3") is None              # not a number we should guess at
     assert _money("12x34") is None

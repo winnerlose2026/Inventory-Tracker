@@ -37,22 +37,24 @@ from datetime import datetime
 
 try:  # package import
     from .cheney_inventory_report import (
-        _variety, resolve_variety, warehouse_from_filename, _clean_code, _build_name,
+        resolve_variety, warehouse_from_filename, _clean_code, _build_name,
         DEFAULT_CASE_SIZE,
     )
     from .cheney_po_parser import CHENEY_CASE_COST
     from .cheney_order_guide import (
         looks_like_order_guide, parse_order_guide, to_on_hand_events)
     from .parsers._common import opt_float, opt_int
+    from .cheney_dcs import warehouse_from_dc_code
 except ImportError:  # standalone (tests / CLI)
     from cheney_inventory_report import (  # type: ignore
-        _variety, resolve_variety, warehouse_from_filename, _clean_code, _build_name,
+        resolve_variety, warehouse_from_filename, _clean_code, _build_name,
         DEFAULT_CASE_SIZE,
     )
     from cheney_po_parser import CHENEY_CASE_COST  # type: ignore
     from cheney_order_guide import (  # type: ignore
         looks_like_order_guide, parse_order_guide, to_on_hand_events)
     from parsers._common import opt_float, opt_int  # type: ignore
+    from cheney_dcs import warehouse_from_dc_code  # type: ignore
 
 DISTRIBUTOR = "Cheney Brothers"
 
@@ -238,7 +240,11 @@ def parse_inventory_csv(csv_text: str, *, filename: str = "cheney_inventory.csv"
         # description is used only when the file has no item column.
         variety, unmapped = resolve_variety(
             "", desc, item_no, has_code_column="item" in roles)
-        warehouse = warehouse_from_filename(wh_raw)
+        # The DC column is usually Cheney's DC code ("05", "3005"), which a
+        # name match never resolves; a DC name ("Ocala") still works.
+        warehouse = ((warehouse_from_dc_code(wh_raw)
+                      if re.fullmatch(r"\s*\d{1,6}\s*", wh_raw or "") else "")
+                     or warehouse_from_filename(wh_raw))
         qty = opt_float(cell(row, "qty"))
         if unmapped:
             errors.append(f"cheney csv: unmapped item # (item={_clean_code(item_no)!r}, desc={desc!r})")

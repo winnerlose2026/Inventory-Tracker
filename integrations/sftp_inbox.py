@@ -39,8 +39,9 @@ Configuration (env vars)
     FTPS_TLS_SERVER_NAME        name the FTPS server's TLS certificate is
                                 issued to (shared cPanel: its own
                                 *.secureserver.net host, not sftp.hhbagels.com).
-                                Set -> the cert name is checked against it.
-                                The cert CHAIN is always verified.
+                                Unset -> the cert name is checked against
+                                the connect host itself. The cert CHAIN and
+                                NAME are always verified.
 
 Despite the variable names mentioning SFTP, the transport is FTPS
 (port 21 with explicit TLS via ``ftplib.FTP_TLS``). cPanel only
@@ -55,6 +56,7 @@ import ftplib
 import io
 import json
 import os
+import posixpath
 import socket
 import ssl
 import sys
@@ -64,7 +66,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Optional
 
 
 DEFAULT_INCOMING = "incoming"
@@ -157,14 +159,15 @@ def _connect(host: str, port: int, user: str, password: str,
     # This used to be fixed with CERT_NONE, which also skipped verifying the
     # CHAIN -- anyone on the path could present any cert and collect the FTP
     # passwords / feed fake files (review 2026-10-22). Now the chain is always
-    # verified against the system CAs (CERT_REQUIRED), and the NAME is checked
-    # whenever FTPS_TLS_SERVER_NAME says which name the server's cert carries
-    # (e.g. the cPanel box's own *.secureserver.net hostname). Unset, only the
-    # name check is skipped.
+    # verified against the system CAs (CERT_REQUIRED) AND the name is always
+    # checked: against FTPS_TLS_SERVER_NAME when set (the cPanel box's own
+    # *.secureserver.net hostname), else against the connect host itself. A
+    # skipped name check accepts ANY CA-signed cert, i.e. still lets a
+    # man-in-the-middle with a cert for his own domain collect the passwords.
     ctx = ssl.create_default_context()
     tls_name = (os.environ.get("FTPS_TLS_SERVER_NAME") or "").strip()
     ctx.verify_mode = ssl.CERT_REQUIRED
-    ctx.check_hostname = bool(tls_name)
+    ctx.check_hostname = True
     ftp = ftplib.FTP_TLS(context=ctx, timeout=timeout)
     ftp.connect(host=host, port=port)
     if tls_name:
@@ -180,6 +183,19 @@ def _connect(host: str, port: int, user: str, password: str,
     return ftp
 
 
+def safe_remote_name(name) -> Optional[str]:
+    """A server-supplied file name, or None when it is not a plain file name.
+
+    Names from MLSD/NLST/SFTP listings are joined into remote paths, local
+    temp paths and URLs. A hostile or broken server could answer
+    "../../x", "a/b" or "..\\x"; only a bare name is accepted."""
+    n = str(name or "")
+    if (not n or n in (".", "..") or "/" in n or "\\" in n or ".." in n
+            or "\x00" in n or posixpath.basename(n) != n):
+        return None
+    return n
+
+
 def _list_incoming(ftp: ftplib.FTP_TLS, incoming_dir: str) -> list[_RemoteFile]:
     # Try MLSD first (returns structured facts); fall back to NLST + MDTM.
     files: list[_RemoteFile] = []
@@ -188,6 +204,10 @@ def _list_incoming(ftp: ftplib.FTP_TLS, incoming_dir: str) -> list[_RemoteFile]:
             if facts.get("type") not in (None, "file"):
                 continue
             if name in (".", ".."):
+                continue
+            if safe_remote_name(name) is None:
+                print(f"[sftp_inbox] skipping unsafe remote name {name!r}",
+                      file=sys.stderr)
                 continue
             size = int(facts.get("size") or 0)
             mtime = str(facts.get("modify") or "")
@@ -208,10 +228,14 @@ def _list_incoming(ftp: ftplib.FTP_TLS, incoming_dir: str) -> list[_RemoteFile]:
         name = full.split("/")[-1]
         if name in (".", ".."):
             continue
+        if safe_remote_name(name) is None:
+            print(f"[sftp_inbox] skipping unsafe remote name {name!r}",
+                  file=sys.stderr)
+            continue
         size = 0
         mtime = ""
         try:
-            ftp.voidcmd(f"TYPE I")
+            ftp.voidcmd("TYPE I")
             size = ftp.size(f"{incoming_dir}/{name}") or 0
         except ftplib.error_perm:
             pass
