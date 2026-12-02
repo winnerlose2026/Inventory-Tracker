@@ -50,7 +50,7 @@ sys.path.insert(0, os.path.dirname(_HERE))     # repo root (integrations)
 
 from integrations.usf_screenshot import (  # noqa: E402
     MIN_SCREEN_IMAGE_BYTES, PARSER_SOURCE, boxes_from_quads, build_events,
-    parse_buyer_screen, parse_usage_lines, validate_table, _clean_int,
+    parse_buyer_screen, parse_usage_lines, unparsed_usage_lines, validate_table, _clean_int,
     _variety,
 )
 
@@ -137,6 +137,9 @@ def process_message(msg: dict, warehouse: str) -> dict:
     if unknown:
         warnings.append(f"usage typed for unmapped USF item #s {sorted(unknown)} "
                         "-- add them to USF_ITEM_NO_TO_MFG")
+    for line in unparsed_usage_lines(msg.get("body_text", "")):
+        warnings.append(f"usage line not understood: {line[:80]!r} -- type it "
+                        "as '<USF item #> - N cases a week'")
     screens = []
     for img in msg.get("images") or []:
         raw = base64.b64decode(img.get("b64") or "")
