@@ -31,8 +31,11 @@ that we do not want to run inside the web dyno.
 
 Safety
 ------
-* Started exactly once from the gunicorn arbiter via the when_ready hook (see
-  gunicorn.conf.py), so the web workers do not each schedule the jobs.
+* Runs in its own process, `python scheduler.py --serve` (run_forever),
+  started exactly once by the gunicorn arbiter's when_ready hook and
+  restarted from pre_fork if it dies (see gunicorn.conf.py). The web workers
+  do not each schedule the jobs, and the arbiter never forks with scheduler
+  threads live.
 * Every target endpoint is idempotent (forecast is idempotent per SKU + UTC
   date; renew is safe to call repeatedly), so even a duplicate fire -- e.g. if
   the service is ever scaled to more than one instance -- is harmless.
@@ -566,3 +569,62 @@ def start_scheduler() -> BackgroundScheduler | None:
         _self_base_url(),
     )
     return sched
+
+
+# ---------------------------------------------------------------------------
+# Dedicated scheduler process (started from gunicorn's arbiter)
+# ---------------------------------------------------------------------------
+SUPERVISE_EVERY_S = 15
+
+
+def _scheduler_alive(sched) -> bool:
+    try:
+        return bool(sched is not None and sched.running)
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def run_forever(parent_pid: int | None = None, *, sleep=None,
+                getppid=os.getppid, max_loops: int | None = None) -> int:
+    """Entry point of the scheduler process (`python scheduler.py --serve`).
+
+    The scheduler used to run as threads inside gunicorn's arbiter, which
+    then forked every web worker with those threads live -- a fork while a
+    job thread holds a lock (logging, a file lock's bookkeeping) can leave
+    the new worker deadlocked. Now the arbiter starts this as its own
+    process (fork + exec, so the arbiter stays single-threaded), and this
+    loop restarts the scheduler if it ever stops and exits when the arbiter
+    is gone. Returns the exit status."""
+    import time as _time
+    sleep = sleep or _time.sleep
+    parent_pid = parent_pid or getppid()
+    global _scheduler
+    sched = start_scheduler()
+    if sched is None:
+        return 0                               # INPROCESS_SCHEDULER=off
+    loops = 0
+    while max_loops is None or loops < max_loops:
+        loops += 1
+        sleep(SUPERVISE_EVERY_S)
+        if getppid() != parent_pid:
+            log.info("gunicorn arbiter %s is gone; scheduler process exiting",
+                     parent_pid)
+            try:
+                sched.shutdown(wait=False)
+            except Exception:  # noqa: BLE001
+                pass
+            return 0
+        if not _scheduler_alive(sched):
+            log.error("scheduler stopped running; starting it again")
+            _record("scheduler", False, "scheduler stopped; restarted")
+            _scheduler = None
+            sched = start_scheduler() or sched
+    return 0
+
+
+if __name__ == "__main__":
+    if "--serve" in sys.argv[1:]:
+        sys.exit(run_forever())
+    print("usage: python scheduler.py --serve   (started by gunicorn.conf.py)",
+          file=sys.stderr)
+    sys.exit(2)

@@ -19,8 +19,8 @@
 #   * Health check path: /healthz (set in the dashboard: Settings -> Health
 #     Check Path). /readyz and /healthz/deep are for people and CI.
 #
-# IN-PROCESS JOBS (scheduler.py, started once by gunicorn's arbiter -- see
-# gunicorn.conf.py). They are NOT Render services; all times UTC:
+# IN-PROCESS JOBS (scheduler.py --serve: one process started by gunicorn's
+# arbiter -- see gunicorn.conf.py). They are NOT Render services; all times UTC:
 #   forecast-burn     05:05 daily   POST /api/forecast/decrement-daily
 #                                   (+ fills missed days in the last 7)
 #   graph-renew       09:00, 21:00  POST /api/graph/subscriptions/renew
