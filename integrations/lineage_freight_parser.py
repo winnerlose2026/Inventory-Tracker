@@ -102,10 +102,15 @@ _DC_PATTERNS: list[tuple[str, str, str]] = [
     ("DAIRLYLAND BEL CANTO",         "Bronx, NY",         "Chefs Warehouse"),
     ("DAIRYLAND",                    "Bronx, NY",         "Chefs Warehouse"),
     ("DAIRLYLAND",                   "Bronx, NY",         "Chefs Warehouse"),
-    ("CHEFS WAREHOUSE",              "Hanover, MD",       "Chefs Warehouse"),
-    ("CHEF WAREHOUSE",               "Hanover, MD",       "Chefs Warehouse"),
-    ("CHEFS' WAREHOUSE",             "Hanover, MD",       "Chefs Warehouse"),
-    ("CHEF'S WAREHOUSE",             "Hanover, MD",       "Chefs Warehouse"),
+    # A plain "CHEFS WAREHOUSE" consignee is any of CW's separate receiving
+    # DCs (Hanover MD, Opa Locka FL, Chicago IL, Bronx NY): the ZIP decides
+    # (_ZIP_TO_DC); Hanover only when no ZIP is readable
+    # (_DIST_FALLBACK_DC). It used to be Hanover always, so Opa Locka
+    # freight was booked to Maryland.
+    ("CHEFS WAREHOUSE",              "",                  "Chefs Warehouse"),
+    ("CHEF WAREHOUSE",               "",                  "Chefs Warehouse"),
+    ("CHEFS' WAREHOUSE",             "",                  "Chefs Warehouse"),
+    ("CHEF'S WAREHOUSE",             "",                  "Chefs Warehouse"),
 
     # Other distributors that ship through Lineage but aren't on our
     # normal inventory-tracked DC list. They get a synthetic dest_dc
@@ -151,6 +156,25 @@ _ZIP_TO_DC: dict[str, tuple[str, str]] = {
 }
 
 
+# A generic consignee whose ZIP isn't readable or isn't in _ZIP_TO_DC.
+_DIST_FALLBACK_DC: dict[str, str] = {
+    "Chefs Warehouse": "Hanover, MD",
+}
+
+_RE_STATE_ZIP = re.compile(r"\b([A-Z]{2}),?\s+(\d{5})(?:-\d{4})?\b")
+
+
+def _zip_dc(lines: list, distributor: str = "") -> str:
+    """The DC a consignee's ZIP names; with ``distributor``, only one of
+    that distributor's DCs."""
+    for ln in lines or []:
+        for m in _RE_STATE_ZIP.finditer(str(ln).upper()):
+            hit = _ZIP_TO_DC.get(m.group(2))
+            if hit and (not distributor or hit[1] == distributor):
+                return hit[0]
+    return ""
+
+
 def _normalise_destination(consignee_name: str, lines: list) -> tuple:
     """Return (dest_dc, distributor). Empty strings when no match."""
     name = (consignee_name or "").upper().strip()
@@ -158,14 +182,10 @@ def _normalise_destination(consignee_name: str, lines: list) -> tuple:
         if pat in name:
             if dc:
                 return dc, dist
-            for ln in lines or []:
-                m = re.search(r"\b([A-Z]{2})\s+(\d{5})\b", ln.upper())
-                if m and m.group(2) in _ZIP_TO_DC:
-                    dc2, _ = _ZIP_TO_DC[m.group(2)]
-                    return dc2, dist
-            return "", dist
+            dc2 = _zip_dc(lines, dist) or _zip_dc(lines)
+            return (dc2 or _DIST_FALLBACK_DC.get(dist, "")), dist
     for ln in lines or []:
-        m = re.search(r"\b([A-Z]{2})\s+(\d{5})\b", ln.upper())
+        m = _RE_STATE_ZIP.search(str(ln).upper())
         if m and m.group(2) in _ZIP_TO_DC:
             return _ZIP_TO_DC[m.group(2)]
     return "", ""
@@ -198,7 +218,8 @@ class FreightInvoice:
     dest_dc: str = ""             # e.g. "Manassas, VA"
     distributor: str = ""         # "US Foods" | "Cheney Brothers" | "Chefs Warehouse"
 
-    po_number: str = ""
+    po_number: str = ""           # the first PO (kept for older readers)
+    po_numbers: list = field(default_factory=list)   # every PO on the truck
     shipper_ref: str = ""
     order_number: str = ""
 
@@ -349,8 +370,12 @@ def parse_freight_pdf(pdf_bytes: bytes,
     m = _RE_SHIPMENT_ID.search(text)
     if m: inv.shipment_id = m.group(1).strip()
 
-    m = _RE_PO.search(text)
-    if m: inv.po_number = m.group(1).strip()
+    # A consolidated truck lists several POs ("PO: 1202942, PO: 1202950");
+    # all of them shipped on it.
+    inv.po_numbers = list(dict.fromkeys(
+        p.strip() for p in _RE_PO.findall(text) if p.strip()))
+    if inv.po_numbers:
+        inv.po_number = inv.po_numbers[0]
     m = _RE_SHIPREF.search(text)
     if m: inv.shipper_ref = m.group(1).strip()
     m = _RE_ORDER_NO.search(text)
