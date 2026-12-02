@@ -1,7 +1,7 @@
 """FTPS verifies the server certificate (review 2026-10-22). CERT_NONE skipped
 the chain as well as the name, so anyone on the path could collect the FTP
 passwords and feed fake files. Now the chain is always verified; the name is
-checked against FTPS_TLS_SERVER_NAME when it is set."""
+checked against FTPS_TLS_SERVER_NAME when it is set, else the connect host."""
 import ssl
 import sys
 
@@ -36,7 +36,9 @@ def test_chain_always_verified_name_only_when_configured(monkeypatch):
     monkeypatch.delenv("FTPS_TLS_SERVER_NAME", raising=False)
     ftp = sftp_inbox._connect("sftp.hhbagels.com", 21, "u", "p")
     assert ftp.context.verify_mode == ssl.CERT_REQUIRED
-    assert ftp.context.check_hostname is False
+    # review 2026-12: the name is ALWAYS checked -- against the host itself
+    # when FTPS_TLS_SERVER_NAME is unset.
+    assert ftp.context.check_hostname is True
     assert ("auth", "sftp.hhbagels.com") in ftp.calls
 
     monkeypatch.setenv("FTPS_TLS_SERVER_NAME", "p3plcpnl0001.prod.phx3.secureserver.net")

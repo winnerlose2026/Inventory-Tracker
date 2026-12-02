@@ -85,3 +85,23 @@ def test_on_hand_count_date_is_sent_time_not_usage_period_end():
 
 def test_dead_ocr_rows_helper_removed():
     assert not hasattr(C, "_ocr_rows")
+
+
+def test_endpoint_ingest_dates_on_hand_by_email_received_time(monkeypatch):
+    import ingest_cheney_stock_from_endpoint as E
+    data = {"ok": True, "facilities": [{"warehouse": "Ocala, FL",
+                                        "count_date": "2026-11-07",
+                                        "received": "2026-11-09T16:51:00Z",
+                                        "image_b64": "aGk="}]}
+    monkeypatch.setattr(E, "_get", lambda base, token, path, timeout=90: data)
+    posted = []
+    monkeypatch.setattr(E, "_post", lambda base, token, payload, timeout=90: (
+        posted.append(payload) or {"reports": [{"status": "ok", "updated": 1}]}))
+    rows = [{"desc": "", "item": it, "stock": 5, "min_score": 1.0, "problem": ""}
+            for it in ITEMS]
+    monkeypatch.setattr(E.ocr, "_ocr_page", lambda png: (rows, ["Item #", "Stock"]))
+    rc = E.main(["--api-token", "t", "--app-url", "https://app", "--commit"])
+    assert rc == 0 and posted
+    evs = posted[0]["events"]
+    assert len(evs) == 12
+    assert all(e["count_date"] == "2026-11-09T16:51:00Z" for e in evs)
