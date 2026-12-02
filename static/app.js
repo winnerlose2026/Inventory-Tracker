@@ -93,7 +93,7 @@ function toast(msg, type = 'success') {
   el.title = 'Click to dismiss';
   el.addEventListener('click', () => el.remove());
   document.getElementById('toast').appendChild(el);
-  setTimeout(() => el.remove(), type === 'error' ? 10000 : 3500);
+  setTimeout(() => el.remove(), (type === 'error' || type === 'warn') ? 10000 : 3500);
 }
 
 // The words to show a person for a thrown error (no "Error: " prefix).
@@ -3166,6 +3166,98 @@ function _poItemsCellEditableHtml(g) {
     </td>`;
 }
 
+// The PO write endpoints answer two "are you sure?" refusals that the
+// operator can settle on the spot rather than see as a failed save:
+//   409 {freight_verified}  the PO is backed by a Lineage freight invoice;
+//                           re-send with override_freight + a reason.
+//   400 {needs_force}       a date looks like a typo (wrong year, arrival
+//                           before ship); re-send with force once confirmed.
+// Reason and confirm use prompt()/confirm(), like onArrivedPoAdjust's
+// freight override. Returns the success body, or null when the operator
+// backed out (already told). Any other refusal is thrown as the ApiError;
+// hooks.onNeedsArrivalDate(body) takes a 400 {needs_arrival_date} instead.
+async function _poWriteWithConfirms(url, body, hooks = {}) {
+  let payload = Object.assign({}, body);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      return await api(url, 'POST', payload);
+    } catch (e) {
+      const b = e && !e.silent && e.body;
+      if (!b || typeof b !== 'object') throw e;
+      if (b.freight_verified && !payload.override_freight) {
+        const reason = _askFreightOverrideReason(b);
+        if (!reason) {
+          toast('Not saved — a freight-verified PO needs a reason to override.', 'info');
+          return null;
+        }
+        payload = Object.assign({}, payload, { override_freight: true, reason });
+        continue;
+      }
+      if (b.needs_force && !payload.force) {
+        if (!confirm(_saveAnywayText(b))) {
+          toast('Not saved — check the date and try again.', 'info');
+          return null;
+        }
+        payload = Object.assign({}, payload, { force: true });
+        continue;
+      }
+      if (b.needs_arrival_date && hooks.onNeedsArrivalDate) {
+        hooks.onNeedsArrivalDate(b);
+        return null;
+      }
+      throw e;
+    }
+  }
+  throw new ApiError('The server kept refusing the save.', 0, null);
+}
+
+function _askFreightOverrideReason(b) {
+  const why = (b && b.error) || 'This PO is verified by a Lineage freight invoice.';
+  const reason = prompt(why + '\n\nWhy are you overriding it? (recorded on the PO)');
+  return (reason && reason.trim()) || '';
+}
+
+// The warnings behind a needs_force refusal, one per line: `warnings` when
+// the server lists them, else its `error`.
+function _poWarningList(b) {
+  const w = (b && Array.isArray(b.warnings)) ? b.warnings.filter(Boolean).map(String) : [];
+  if (w.length) return w;
+  return (b && b.error) ? [String(b.error)] : [];
+}
+
+function _saveAnywayText(b) {
+  const lines = _poWarningList(b).map(w => '• ' + w).join('\n');
+  return 'This date looks unusual:\n\n' + (lines || '• (no detail)') +
+    '\n\nSave anyway?';
+}
+
+// Warnings on a SUCCESSFUL write (e.g. on-hand stopped at 0): the save
+// happened, but the operator has something to reconcile.
+function _toastPoWarnings(warnings) {
+  const w = Array.isArray(warnings) ? warnings.filter(Boolean) : [];
+  if (w.length) toast('Heads up: ' + w.join(' • '), 'warn');
+}
+
+// Point the operator at the Modify-PO arrival date after a set-status
+// refusal: show it, highlight it, focus it.
+function _flagModifyArrivalDate(b) {
+  const grp = document.getElementById('modify-po-arrival-group');
+  if (grp) grp.style.display = '';
+  const el = document.getElementById('modify-po-arrival');
+  if (el) {
+    el.classList.add('field-needs-attention');
+    el.setAttribute('aria-invalid', 'true');
+    el.addEventListener('input', function clear() {
+      el.classList.remove('field-needs-attention');
+      el.removeAttribute('aria-invalid');
+      el.removeEventListener('input', clear);
+    });
+    try { el.focus(); } catch (_) { /* hidden in some layouts */ }
+  }
+  toast(((b && b.error) || 'Marking this PO Arrived needs its arrival date.') +
+    ' Enter the arrival date, then Save.', 'error');
+}
+
 // POST one adjustment and report what actually moved. The response separates
 // on-hand movement from record-only corrections, because "I changed the number
 // and nothing moved" is correct behaviour when a count already superseded the
@@ -3173,19 +3265,16 @@ function _poItemsCellEditableHtml(g) {
 async function _postArrivedAdjust(payload) {
   let r;
   try {
-    // raw: this caller reads `freight_verified` out of a refused reply.
-    r = await api('/api/pos/arrived/adjust', 'POST', payload, { raw: true });
+    // A freight-verified ship date asks for a reason, an implausible date
+    // asks "Save anyway?" -- both answered here and re-sent.
+    r = await _poWriteWithConfirms('/api/pos/arrived/adjust', payload);
   } catch (e) {
     if (e && e.silent) return null;
     toast('Adjust failed: ' + errText(e), 'error');
+    await loadPendingPOs();
     return null;
   }
-  if (!r || !r.ok) {
-    if (r && r.freight_verified) {
-      toast('Ship date is freight-verified — confirm the override to change it', 'error');
-    } else {
-      toast('Adjust failed: ' + ((r && r.error) || 'unknown'), 'error');
-    }
+  if (!r) {                    // operator backed out: put the inputs back
     await loadPendingPOs();
     return null;
   }
@@ -3203,6 +3292,7 @@ async function _postArrivedAdjust(payload) {
     msg += ' — no on-hand change';
   }
   toast(msg);
+  _toastPoWarnings(r.warnings);
   await loadPendingPOs();
   loadDashboard();
   return r;
@@ -3722,6 +3812,8 @@ async function _saveModifyPO() {
   const isCWpo = info.source === 'chefs_warehouse';
   let changed = false;
   let movedMsg = '';
+  const notes = [];
+  const warnings = [];
   try {
     const arrivalEl = document.getElementById('modify-po-arrival');
     const arrivalDate = (!isCWpo && newStatus === 'arrived' && !info.rolled && arrivalEl) ? (arrivalEl.value || '') : '';
@@ -3729,8 +3821,12 @@ async function _saveModifyPO() {
     if ((newStatus || '') !== (info.override || '') || arrivalDate || unrolling) {
       const body = { po_number: po, status: newStatus };
       if (arrivalDate) body.arrival_date = arrivalDate;
-      // api() throws on ok:false, so a refusal lands in the catch below.
-      const sr = await api('/api/pending/set-status', 'POST', body);
+      // A freight / typo-date refusal is settled in place; a missing
+      // arrival date points at the field. Any other refusal lands in the
+      // catch below. null = not saved, modal stays open.
+      const sr = await _poWriteWithConfirms('/api/pending/set-status', body,
+        { onNeedsArrivalDate: _flagModifyArrivalDate });
+      if (!sr) return;
       changed = true;
       const mb = sr && sr.moved_back_on_order;
       if (mb) {
@@ -3738,15 +3834,24 @@ async function _saveModifyPO() {
         movedMsg = ` \u2014 moved back on order (${Number(mb.cs).toFixed(0)} cs` +
           (Number(mb.onhand_removed_cs) ? `, on-hand \u2212${Number(mb.onhand_removed_cs).toFixed(0)} cs)` : ', on-hand unchanged: a count already covers it)');
       } else if (sr && sr.arrival_stamped_lines) {
-        movedMsg = ` \u2014 arrival ${formatDate(sr.arrival_date)} recorded; on-hand updates now`;
+        movedMsg = sr.arrival_confirmed === false
+          ? ` \u2014 expected arrival ${formatDate(sr.arrival_date)} recorded; stays on order until then`
+          : ` \u2014 arrival ${formatDate(sr.arrival_date)} recorded; on-hand updates now`;
       }
+      if (sr && sr.arrival_confirmed === false && sr.note) notes.push(sr.note);
+      if (mb && mb.warnings) warnings.push(...mb.warnings);
     }
     if (!verified && !invArrived && (newShip || '') !== (info.ship_date || '')) {
       const isCW = info.source === 'chefs_warehouse';
-      const r = await api(isCW ? '/api/chefs-warehouse/ship-date' : '/api/on-order/ship-date', 'POST',
+      const r = await _poWriteWithConfirms(isCW ? '/api/chefs-warehouse/ship-date' : '/api/on-order/ship-date',
                 isCW ? { po_number: po, ship_date: newShip || '' }
                      : { po_number: po, ship_date: newShip || null });
-      if (!isCW && r && r.entries_updated === 0) {
+      if (!r) {
+        // Backed out of the ship date; a status saved above still stands.
+        if (changed) { await loadPendingPOs(); loadDashboard(); }
+        return;
+      }
+      if (!isCW && r.entries_updated === 0) {
         toast(`No pending lines for PO ${po} \u2014 ship date unchanged (it may have already arrived; use Reopen).`, 'error');
       } else {
         changed = true;
@@ -3760,6 +3865,8 @@ async function _saveModifyPO() {
     return;
   }
   toast(changed ? `Updated PO ${po}${movedMsg}` : `No changes for PO ${po}`);
+  notes.forEach(n => toast(n.charAt(0).toUpperCase() + n.slice(1), 'info'));
+  _toastPoWarnings(warnings);
   closeModal('modify-po-modal');
   await loadPendingPOs();
   loadDashboard();
