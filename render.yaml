@@ -1,5 +1,6 @@
 # Render Blueprint for the Inventory-Tracker family: the bagel-inventory web
-# service, the 6-hour mailbox-scan cron and the Lineage PO follow-ups cron.
+# service, the 6-hour mailbox-scan cron, the Lineage PO follow-ups cron and
+# the 30-minute external-watchdog cron.
 #
 # WHAT IS DASHBOARD-MANAGED (read this before trusting the file):
 #   * These services were created by hand in the Render dashboard, NOT from
@@ -7,6 +8,9 @@
 #     step by hand; where they differ, the dashboard is what runs.
 #   * Every `sync: false` value (secrets, logins, tokens) lives ONLY in the
 #     dashboard. This file lists the key so nobody forgets it exists.
+#   * Builds install requirements.lock (exact pins, checked against the
+#     ranges in requirements.txt by the test suite). The dashboard Build
+#     Command of each service must say the same.
 #   * Deploys: autoDeploy is OFF. The web service is deployed by the GitHub
 #     Actions deploy job (.github/workflows/ci.yml) through its Deploy Hook
 #     after the tests pass; the workflow then waits for /healthz to report
@@ -15,8 +19,8 @@
 #   * Health check path: /healthz (set in the dashboard: Settings -> Health
 #     Check Path). /readyz and /healthz/deep are for people and CI.
 #
-# IN-PROCESS JOBS (scheduler.py, started once by gunicorn's arbiter -- see
-# gunicorn.conf.py). They are NOT Render services; all times UTC:
+# IN-PROCESS JOBS (scheduler.py --serve: one process started by gunicorn's
+# arbiter -- see gunicorn.conf.py). They are NOT Render services; all times UTC:
 #   forecast-burn     05:05 daily   POST /api/forecast/decrement-daily
 #                                   (+ fills missed days in the last 7)
 #   graph-renew       09:00, 21:00  POST /api/graph/subscriptions/renew
@@ -52,12 +56,18 @@ services:
     plan: starter
     branch: main
     region: virginia
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install -r requirements.lock
     # gunicorn.conf.py holds workers/threads/timeout/bind AND starts the
     # in-process scheduler once via its when_ready hook.
     startCommand: gunicorn -c gunicorn.conf.py app:app
     # Shallow liveness probe (touches no data). Dashboard: Settings -> Health
-    # Check Path must say the same.
+    # Check Path must say the same. Deliberately NOT /readyz: /readyz fails
+    # on data_lock_busy (a scan or backup holding the lock), inventory_empty
+    # and a stale scheduler heartbeat. Render restarts a service whose health
+    # check keeps failing, so a long scan would get the instance killed
+    # mid-write and an empty inventory would restart-loop it -- a restart
+    # fixes none of those. /readyz is watched from outside instead, by the
+    # external-watchdog cron below.
     healthCheckPath: /healthz
     # Deploys come from the CI deploy hook only, after tests pass.
     autoDeploy: false
@@ -90,15 +100,26 @@ services:
       # logged-in user (as before).
       - key: INVENTORY_ADMINS
         sync: false
-      # Signs the login cookie. If unset the app derives a stable key from
-      # INVENTORY_API_TOKEN and logs a warning; set it once and leave it
+      # Signs the login cookie. If unset the app generates a random key once
+      # in data/.session_key (persistent disk), logs a warning and raises the
+      # "session-key-not-set" health issue; set it once and leave it
       # (changing it signs everyone out).
       - key: FLASK_SECRET_KEY
         sync: false
-      # Uncomment (value "on") once everyone has signed in again after the
-      # release that introduced it: sessions issued before then stop working.
+      # --- BEGIN auth review env vars (fix/review-auth) --------------------
+      # Default "on": sessions issued before password-versioned sessions
+      # stop working. "off" keeps them (the allowlist still applies).
       # - key: SESSION_REQUIRE_PWV
-      #   value: "on"
+      #   value: "off"
+      # Addresses allowed to send Daily Production sheets (comma-separated).
+      # Default: gabo@, isaiah@, jd@hhbagels.com.
+      # - key: PRODUCTION_SENDERS
+      #   value: "gabo@hhbagels.com,isaiah@hhbagels.com,jd@hhbagels.com"
+      # Proxy hops Render appends to X-Forwarded-For (Cloudflare edge = 1);
+      # only used when CF-Connecting-IP / True-Client-IP are absent.
+      # - key: TRUSTED_PROXY_HOPS
+      #   value: "1"
+      # --- END auth review env vars ----------------------------------------
       # --- Alerts ----------------------------------------------------------
       # Where the watchdog's email goes (default jd@hhbagels.com; must be in
       # EMAIL_SEND_ALLOWED_DOMAINS). ALERTS_ENABLED=off silences it.
@@ -158,9 +179,10 @@ services:
       # FTPS (Cheney / USF cPanel feed: integrations/sftp_inbox.py, used by
       # scripts/pull_sftp_inbox.py and scripts/sync_cheney_feeds.py wherever
       # they run). The TLS cert CHAIN is always verified against the system
-      # CAs; set this to the name on the server's certificate (GoDaddy shared
-      # hosting: its *.secureserver.net hostname, NOT sftp.hhbagels.com) to
-      # also check the name. Unset = chain-only verification.
+      # CAs, and its name is always checked: against FTPS_TLS_SERVER_NAME
+      # when set (GoDaddy shared hosting: its *.secureserver.net hostname, NOT
+      # sftp.hhbagels.com), else the cert must name the connect host or a host
+      # under FTPS_TLS_ALLOWED_SUFFIXES (default .secureserver.net).
       # - key: FTPS_TLS_SERVER_NAME
       #   value: <the cPanel server's own hostname>
 
@@ -204,7 +226,7 @@ services:
     # Server mode needs only APP_URL + INVENTORY_API_TOKEN; the MS365_* vars
     # are used by local mode alone.
     schedule: "0 */6 * * *"
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install -r requirements.lock
     # Server mode: /api/email/scan lookback 14 d x 200 msgs/mailbox, freight
     # 14 d (see --server-lookback-days / --freight-lookback-days).
     startCommand: python scripts/cowork_graph_scan.py --lookback-hours 24 --lineage-lookback-hours 2160
@@ -238,7 +260,7 @@ services:
     branch: main
     region: virginia
     schedule: "*/10 * * * *"
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install -r requirements.lock
     startCommand: python scripts/cowork_graph_scan.py --production-ocr-only
     envVars:
       - key: APP_URL
@@ -258,10 +280,35 @@ services:
     region: virginia
     # 14:50 and 20:50 UTC, Monday-Friday (9:50 am / 3:50 pm Eastern in winter).
     schedule: "50 14,20 * * 1-5"
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install -r requirements.lock
     startCommand: python scripts/lineage_followups.py
     envVars:
       - key: APP_URL
         sync: false  # https://bagel-inventory.onrender.com
       - key: DELIVERY_API_TOKEN
+        sync: false
+
+  # Off-box watchdog (2026-12-01). The watchdog, heartbeat and backup all run
+  # on the web service's in-process scheduler; if it (or the service) stops,
+  # nothing inside can say so. Every 30 min this GETs /readyz and
+  # /api/feeds/health; on a stale scheduler / watchdog / backup it asks the
+  # app to email ALERT_EMAIL_TO (once a day per problem set) and exits 1, so
+  # Render emails about the failed run even when the app cannot send. NOT
+  # YET CREATED in the dashboard -- create it by hand with these settings.
+  - type: cron
+    name: external-watchdog
+    runtime: python
+    plan: starter
+    branch: main
+    region: virginia
+    schedule: "*/30 * * * *"
+    # Standard library only; nothing to install.
+    buildCommand: "true"
+    startCommand: python scripts/external_watchdog.py
+    envVars:
+      - key: APP_URL
+        sync: false  # https://bagel-inventory.onrender.com
+      - key: INVENTORY_API_TOKEN
+        sync: false  # or a named key with read+send scope
+      - key: ALERT_EMAIL_TO
         sync: false

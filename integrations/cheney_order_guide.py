@@ -53,7 +53,7 @@ try:  # package import
         store_from_account,
     )
     from .cheney_inventory_report import (
-        _variety, _clean_code, _build_name, DEFAULT_CASE_SIZE)
+        resolve_variety, _clean_code, _build_name, DEFAULT_CASE_SIZE)
     from .cheney_po_parser import CHENEY_CASE_COST
     from .parsers._common import opt_float
 except ImportError:  # standalone (tests / CLI)
@@ -62,7 +62,7 @@ except ImportError:  # standalone (tests / CLI)
         store_from_account,
     )
     from cheney_inventory_report import (  # type: ignore
-        _variety, _clean_code, _build_name, DEFAULT_CASE_SIZE)
+        resolve_variety, _clean_code, _build_name, DEFAULT_CASE_SIZE)
     from cheney_po_parser import CHENEY_CASE_COST  # type: ignore
     from parsers._common import opt_float  # type: ignore
 
@@ -212,7 +212,12 @@ def parse_order_guide(csv_text: str, *, filename: str = "OrderGuide.csv"):
             "snapshot_date": snap,
             "account": account,
             "store": meta["store"],
-            "variety": _variety("", brand, item_no),
+            # Only a crosswalked Cheney item # is an H&H item. The brand
+            # column is a third-party label abbreviation ("EGGLANDS",
+            # "PLAINVIL", "ONIONRNG", "SESAMEST", "POPPYS", "RAISINBR") and
+            # used to keyword-match our varieties, booking another vendor's
+            # stock as H&H Egg/Plain/Onion/... Never key on it.
+            "variety": resolve_variety("", "", item_no, has_code_column=True)[0],
         })
 
     meta["row_count"] = len(rows)

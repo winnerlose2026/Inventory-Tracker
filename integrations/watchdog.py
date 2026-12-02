@@ -8,20 +8,26 @@ Runs hourly (scheduler.py -> POST /api/watchdog/run). Each run:
   2. calls the optional checks other modules provide
      (integrations.ingest_health.run_checks, integrations.po_health.run_checks);
   3. runs its own checks and opens / clears issues in core.feed_health;
-  4. at the 07:xx UTC run, checks each SKU's on-hand against
-     last count + receipts since - burns since;
+  4. at the first run at or after 07:00 UTC each day, checks each SKU's
+     on-hand against last count + receipts since - burns since;
   5. emails ONE message listing the issues nobody has been told about yet,
-     and at the 13:xx UTC run a digest when anything is still open.
-     Nothing is sent when everything is green.
+     and at the first run at or after 13:00 UTC each day a digest when
+     anything is still open. Nothing is sent when everything is green.
+
+Only one run at a time (a non-blocking file lock across gunicorn workers):
+a second concurrent call returns {"ok": True, "skipped": "already running"}
+instead of sending the same email twice.
 
 Never raises: a monitoring failure is itself recorded (feed "watchdog").
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import shutil
 import sys
+import threading
 from datetime import datetime, timedelta, timezone
 
 import inventory_tracker as it
@@ -45,6 +51,11 @@ FEED_MAX_AGE_HOURS = {
 # a first deploy is not a wall of red: everything else only goes stale after
 # it has run at least once.
 REQUIRED_FEEDS = ("mailbox-scan", "forecast-burn", "backup")
+# Required once there is something to copy off-site: when the oldest backup
+# snapshot on disk is older than this feed's max age and no off-site copy
+# has ever been confirmed, that is an alert too (it used to stay silent
+# forever if the off-box task was never set up).
+OFFSITE_FEED = "backup-offsite"
 
 FRIENDLY = {
     "mailbox-scan": "The mailbox scan (reads PO and count emails)",
@@ -147,6 +158,44 @@ def _max_age(name: str, now: datetime):
     return limit
 
 
+def _snapshot_rows() -> list:
+    try:
+        from integrations import backups
+        return backups.list_snapshots()
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _required_feeds(now: datetime, rows: list | None = None) -> set:
+    """REQUIRED_FEEDS, plus backup-offsite once the oldest snapshot is older
+    than its allowed age (an off-site copy is overdue by then)."""
+    req = set(REQUIRED_FEEDS)
+    rows = _snapshot_rows() if rows is None else rows
+    limit = FEED_MAX_AGE_HOURS.get(OFFSITE_FEED) or 30
+    oldest = min((_parse(r.get("ts") or "") for r in rows
+                  if _parse(r.get("ts") or "")), default=None)
+    if oldest is not None and now - oldest > timedelta(hours=limit):
+        req.add(OFFSITE_FEED)
+    return req
+
+
+def _offsite_copy_too_old(rec: dict, now: datetime) -> bool:
+    """The last acknowledged off-site copy is of a snapshot older than the
+    allowed age (the task keeps re-sending an old file)."""
+    name = (rec or {}).get("last_name") or ""
+    if not name:
+        return False
+    try:
+        from integrations import backups
+        parsed = backups._parse_name(name)
+    except Exception:  # noqa: BLE001
+        parsed = None
+    if not parsed:
+        return False
+    limit = FEED_MAX_AGE_HOURS.get(OFFSITE_FEED) or 30
+    return now - parsed[0] > timedelta(hours=limit)
+
+
 def feeds_view(now: datetime | None = None) -> dict:
     """The contract the UI banner and the off-box tasks read:
 
@@ -161,7 +210,7 @@ def feeds_view(now: datetime | None = None) -> dict:
     if ms:
         raw["mailbox-scan"] = ms
     feeds = {}
-    for name in sorted(set(raw) | set(REQUIRED_FEEDS)):
+    for name in sorted(set(raw) | _required_feeds(now)):
         rec = raw.get(name)
         limit = _max_age(name, now)
         if rec is None:                      # required, never reported
@@ -173,6 +222,8 @@ def feeds_view(now: datetime | None = None) -> dict:
         stale = False
         if limit is not None:
             stale = last_ok is None or (now - last_ok) > timedelta(hours=limit)
+        if name == OFFSITE_FEED and not stale:
+            stale = _offsite_copy_too_old(rec, now)
         feeds[name] = {
             "ok": bool(rec.get("ok")),
             "last_ok": rec.get("last_ok") or "",
@@ -231,6 +282,7 @@ def _has_issue(view: dict, prefix: str) -> bool:
 
 def _check_feeds(view: dict, now: datetime | None = None) -> None:
     now = now or _utcnow()
+    required = _required_feeds(now)
     stale_keep, fail_keep = set(), set()
     for name, f in view["feeds"].items():
         label = FRIENDLY.get(name, "Feed '%s'" % name)
@@ -251,7 +303,7 @@ def _check_feeds(view: dict, now: datetime | None = None) -> None:
                    ("completed since " + _when(f["last_ok"])) if f["last_ok"]
                    else "completed successfully yet",
                    ("%g" % limit) if limit else "few"),
-                "error" if name in REQUIRED_FEEDS or name == "scheduler" else "warn")
+                "error" if name in required or name == "scheduler" else "warn")
         elif not f["ok"]:
             last_ok = _parse(f["last_ok"])
             if last_ok is not None and (
@@ -330,6 +382,145 @@ def _check_disk() -> None:
             % (round((1 - frac) * 100), du.free // 1048576), "error")
     else:
         feed_health.clear_issue("disk-low")
+
+
+INVENTORY_DROP_FRACTION = 0.20
+INVENTORY_DROP_MIN_QTY = 100.0     # below this a 20 % swing is ordinary
+# The baseline is the high-water mark over the snapshots of the last this-
+# many hours, not just the newest one: backups run at :20 and the watchdog
+# at :40, so the newest snapshot usually already holds the loss.
+INVENTORY_BASELINE_WINDOW_H = 24
+# An open inventory-shrunk issue keeps its baseline (it does not clear just
+# because newer snapshots shrank too) until the inventory recovers, a
+# restore runs (a newer pre-restore snapshot), or this many days pass.
+INVENTORY_SHRINK_HOLD_DAYS = 7
+
+
+def _snap_counts(name: str, cache: dict) -> dict:
+    """{"skus", "total_quantity"} of one snapshot's inventory.json, from its
+    manifest (cached by snapshot name)."""
+    if name in cache:
+        return cache[name]
+    from integrations import backups
+    man = backups.read_manifest(name) or {}
+    base = ((man.get("files") or {}).get("inventory.json")) or {}
+    cache[name] = {"skus": base.get("skus"),
+                   "total_quantity": base.get("total_quantity")}
+    return cache[name]
+
+
+def _inventory_baseline(rows: list, now: datetime, cache: dict) -> dict | None:
+    """High-water SKU count and total cases over the hourly/daily snapshots of
+    the last INVENTORY_BASELINE_WINDOW_H hours (the newest one older than
+    that when there are none). pre-* snapshots are left out, and so is
+    anything before the newest pre-* snapshot: that marks a deliberate
+    change (a restore), after which the old level is no longer the norm.
+    Returns {"skus", "qty", "skus_from", "qty_from", "since_pre"} or None."""
+    def _ts(r):
+        return _parse(r.get("ts") or "")
+    pre = [t for t in (_ts(r) for r in rows
+                       if str(r.get("label") or "").startswith("pre-")) if t]
+    since_pre = max(pre) if pre else None
+    usable = [r for r in rows
+              if not str(r.get("label") or "").startswith("pre-") and _ts(r)
+              and _ts(r) <= now
+              and (since_pre is None or _ts(r) >= since_pre)]
+    if not usable:
+        return None
+    lo = now - timedelta(hours=INVENTORY_BASELINE_WINDOW_H)
+    window = [r for r in usable if _ts(r) >= lo] or [usable[0]]
+    out = {"skus": None, "qty": None, "skus_from": "", "qty_from": "",
+           "since_pre": since_pre.strftime("%Y-%m-%dT%H:%M:%SZ") if since_pre else ""}
+    for r in window:
+        c = _snap_counts(r["name"], cache)
+        if isinstance(c.get("skus"), int) and (out["skus"] is None or c["skus"] > out["skus"]):
+            out["skus"], out["skus_from"] = c["skus"], r["name"]
+        q = c.get("total_quantity")
+        if isinstance(q, (int, float)) and (out["qty"] is None or q > out["qty"]):
+            out["qty"], out["qty_from"] = q, r["name"]
+    for k in list(cache):                   # keep the cache to the window
+        if k not in {r["name"] for r in window}:
+            cache.pop(k, None)
+    return out if out["skus"] is not None else None
+
+
+def _check_inventory_vs_backup(inv: dict, inventory_missing: bool,
+                               state: dict | None = None,
+                               now: datetime | None = None) -> str:
+    """Compare the live inventory with a baseline that predates a loss: the
+    high-water mark of the recent backups' manifests (SKU count and total
+    cases). Only an EXACTLY empty inventory used to alert; then only a drop
+    against the NEWEST snapshot did -- which, taken 20 minutes before the
+    check, usually already held the loss, and the issue cleared an hour
+    later on its own."""
+    now = now or _utcnow()
+    state = {} if state is None else state
+    rows = _snapshot_rows()
+    if inventory_missing:
+        if rows:
+            feed_health.raise_issue(
+                "inventory-missing",
+                "The inventory file is missing, but %d backup snapshot(s) "
+                "exist (newest %s). Restore from a backup."
+                % (len(rows), rows[0]["name"]), "error")
+            return "missing"
+        feed_health.clear_issue("inventory-missing")
+        return "missing, no backups"
+    feed_health.clear_issue("inventory-missing")
+    if not rows:
+        feed_health.clear_issue("inventory-shrunk")
+        state.pop("shrink_baseline", None)
+        return "no backups"
+    cache = state.get("manifest_cache")
+    if not isinstance(cache, dict) or "by_name" not in cache:
+        cache = {"by_name": {}}
+    state["manifest_cache"] = cache
+    base = _inventory_baseline(rows, now, cache["by_name"])
+    held = state.get("shrink_baseline") if isinstance(
+        state.get("shrink_baseline"), dict) else None
+    if held:
+        since = _parse(held.get("since") or "")
+        restored = bool(base and base.get("since_pre") and since
+                        and _parse(base["since_pre"]) and _parse(base["since_pre"]) > since)
+        expired = since is None or now - since > timedelta(days=INVENTORY_SHRINK_HOLD_DAYS)
+        if restored or expired:
+            held = None
+            state.pop("shrink_baseline", None)
+    if base is None and not held:
+        return "backup has no inventory counts"
+    b_skus = (base or {}).get("skus")
+    b_qty = (base or {}).get("qty")
+    ref = (base or {}).get("skus_from") or ""
+    if held:
+        if not isinstance(b_skus, int) or held.get("skus", 0) > b_skus:
+            b_skus, ref = held.get("skus"), held.get("name") or ref
+        hq = held.get("qty")
+        if isinstance(hq, (int, float)) and (not isinstance(b_qty, (int, float)) or hq > b_qty):
+            b_qty = hq
+    skus = len(inv)
+    qty = round(sum(float((v or {}).get("quantity") or 0)
+                    for v in inv.values() if isinstance(v, dict)), 2)
+    problems = []
+    if isinstance(b_skus, int) and b_skus > 0 \
+            and skus < b_skus * (1 - INVENTORY_DROP_FRACTION):
+        problems.append("%d SKUs now vs %d" % (skus, b_skus))
+    if isinstance(b_qty, (int, float)) and b_qty >= INVENTORY_DROP_MIN_QTY \
+            and qty < b_qty * (1 - INVENTORY_DROP_FRACTION):
+        problems.append("%g cases on hand now vs %g" % (qty, b_qty))
+    if problems:
+        if not held:
+            state["shrink_baseline"] = {"skus": b_skus, "qty": b_qty,
+                                        "name": ref, "since": _iso(now)}
+        feed_health.raise_issue(
+            "inventory-shrunk",
+            "The inventory shrank sharply against the backups of the last "
+            "%d hours (%s): %s. If nobody did this on purpose, restore from "
+            "that backup." % (INVENTORY_BASELINE_WINDOW_H, ref,
+                              "; ".join(problems)), "error")
+    else:
+        state.pop("shrink_baseline", None)
+        feed_health.clear_issue("inventory-shrunk")
+    return "; ".join(problems) or "ok"
 
 
 def books_check(inv: dict | None = None, usage: list | None = None) -> list:
@@ -495,9 +686,15 @@ def _notify(now: datetime, digest: bool, send: bool, summary: dict) -> bool:
              if (_parse(state["notified"].get(k) or "") or
                  datetime.min.replace(tzinfo=timezone.utc)) < cutoff}
     today = now.date().isoformat()
-    want_digest = bool(digest and issues and state.get("last_digest") != today)
+    digest_due = bool(digest and state.get("last_digest") != today)
+    want_digest = bool(digest_due and issues)
     summary["new_issues"] = len(fresh)
     summary["open_issues"] = len(issues)
+    if digest_due and not issues:
+        # Nothing to summarise today: the digest is done, so a problem that
+        # shows up this afternoon gets a "new" email, not a "summary".
+        state["last_digest"] = today
+        _save_state(state)
     if not (fresh or want_digest):
         if new and (send and alerts_enabled()):
             feed_health.mark_notified(list(new))     # repeats inside 24 h
@@ -528,25 +725,84 @@ def _notify(now: datetime, digest: bool, send: bool, summary: dict) -> bool:
         state["notified"][k] = stamp
     if want_digest:
         state["last_digest"] = today
+    _save_state(state)
+    return True
+
+
+def _save_state(state: dict) -> None:
     try:
         it._write_json(_state_path(), state)
     except Exception as exc:  # noqa: BLE001
         print("[watchdog] could not save state: %s" % type(exc).__name__,
               file=sys.stderr)
-    return True
 
 
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
+_RUN_THREAD_LOCK = threading.Lock()
+
+
+@contextlib.contextmanager
+def _run_lock():
+    """Non-blocking: yields True when this call may run, False when another
+    run (any thread, any gunicorn worker) is in progress. Two overlapping
+    runs (the hourly job plus a manual "run now") both saw the same issues
+    as un-notified and sent the same email twice, and raced on
+    watchdog_state.json."""
+    if not _RUN_THREAD_LOCK.acquire(blocking=False):
+        yield False
+        return
+    fh = None
+    try:
+        try:
+            import fcntl
+        except ImportError:                 # Windows desktop: one process
+            fcntl = None
+        if fcntl is not None:
+            try:
+                it.DATA_DIR.mkdir(exist_ok=True)
+                fh = open(it.DATA_DIR / ".watchdog.lock", "w")
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                if fh is not None:
+                    fh.close()
+                    fh = None
+                yield False
+                return
+        yield True
+    finally:
+        if fh is not None:
+            fh.close()                      # releases the flock
+        _RUN_THREAD_LOCK.release()
+
+
 def run(now: datetime | None = None, *, books: bool | None = None,
         digest: bool | None = None, send: bool = True) -> dict:
-    """One watchdog pass. `books` / `digest` default to the hour of day
-    (07:xx / 13:xx UTC). Never raises."""
+    """One watchdog pass. `books` / `digest` default to "not done yet today
+    and it is at least 07:00 / 13:00 UTC" -- they used to need a run inside
+    that exact UTC hour, so one missed hourly run skipped the day's check.
+    Never raises. Returns {"ok": True, "skipped": "already running"} while
+    another run is in progress."""
+    with _run_lock() as held:
+        if not held:
+            return {"ok": True, "skipped": "already running",
+                    "at": _iso(now or _utcnow())}
+        return _run_locked(now, books=books, digest=digest, send=send)
+
+
+def _run_locked(now, *, books, digest, send) -> dict:
     now = now or _utcnow()
-    books = (now.hour == BOOKS_HOUR_UTC) if books is None else bool(books)
-    digest = (now.hour == DIGEST_HOUR_UTC) if digest is None else bool(digest)
+    state = _load_state()
+    today = now.date().isoformat()
+    auto_books = books is None
+    if books is None:
+        books = now.hour >= BOOKS_HOUR_UTC and state.get("last_books") != today
+    books = bool(books)
+    if digest is None:
+        digest = now.hour >= DIGEST_HOUR_UTC
+    digest = bool(digest)
     summary = {"ok": True, "at": _iso(now), "hooks": {}, "checks": {},
                "books_checked": books, "digest": digest}
     problems = []
@@ -561,7 +817,8 @@ def run(now: datetime | None = None, *, books: bool | None = None,
             print("[watchdog] %s failed: %s: %s"
                   % (name, type(exc).__name__, exc), file=sys.stderr)
 
-    inv, usage = {}, []
+    inv = {}
+    inventory_missing = not it.INVENTORY_FILE.exists()
     try:
         inv = it.load_inventory()
         feed_health.clear_issue("inventory-unreadable")
@@ -576,6 +833,9 @@ def run(now: datetime | None = None, *, books: bool | None = None,
             "inventory-empty", "The inventory is empty: 0 SKUs on file.", "error")
     else:
         feed_health.clear_issue("inventory-empty")
+    if "inventory" not in problems:
+        _step("inventory_vs_backup", lambda: _check_inventory_vs_backup(
+            inv, inventory_missing, state, now))
 
     _step("unparsed", lambda: _check_unparsed(now))
     _step("scan_po_failures", _check_scan_po_failures)
@@ -586,6 +846,18 @@ def run(now: datetime | None = None, *, books: bool | None = None,
         def _books():
             return "%d mismatch(es)" % _check_books(now, inv, it.load_usage())
         _step("books", _books)
+        if auto_books and "books" not in problems:
+            state["last_books"] = today
+    if state.get("manifest_cache") or state.get("last_books") == today \
+            or "shrink_baseline" in state or "shrink_baseline" in _load_state():
+        # Fresh read: _notify() loads and saves the state on its own.
+        cur = _load_state()
+        for k in ("manifest_cache", "last_books", "shrink_baseline"):
+            if k in state:
+                cur[k] = state[k]
+            elif k == "shrink_baseline":
+                cur.pop(k, None)
+        _save_state(cur)
     # Feeds last, with this run counted: the watchdog is alive if it got here.
     feed_health.record("watchdog", True, "checks running")
     _step("feeds", lambda: _check_feeds(feeds_view(now), now))

@@ -100,9 +100,6 @@ class InventoryWorksheet:
     warnings: list = field(default_factory=list)
 
 
-_NUM_RE = re.compile(r"-?\d+(?:\.\d+)?")
-
-
 _FULL_NUM_RE = re.compile(r"[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?|[-+]?\.\d+")
 
 
@@ -121,11 +118,21 @@ def _to_float(v) -> Optional[float]:
     return float(s.replace(",", ""))
 
 
-def _parse_date_label(label) -> Optional[date]:
-    """Parse a 'M.D.YY' / 'M/D/YYYY' style date label into a date for ordering.
+_MONTHS = {m: i for i, m in enumerate(
+    ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct",
+     "nov", "dec"), start=1)}
 
-    Returns None when the label can't be parsed; callers fall back to column
-    position so an unparseable header never drops data.
+
+def _parse_date_label(label, default_year: Optional[int] = None) -> Optional[date]:
+    """Parse a week's date label into a date for ordering.
+
+    Accepts 'M.D.YY', 'M/D/YYYY', 'M-D-YY', a yearless 'M/D' / 'M.D', and a
+    month name ('June 15', 'Jun 15, 2026', '15 June'). A label with no year
+    takes ``default_year`` (the caller passes the year the sheet's other
+    labels carry); with none it is unparseable.
+
+    Returns None when the label can't be parsed; the caller then picks the
+    rightmost populated pair, never an older dated one.
     """
     if label is None:
         return None
@@ -134,13 +141,37 @@ def _parse_date_label(label) -> Optional[date]:
             return date(label.year, label.month, label.day)
         except (TypeError, ValueError):
             return None
-    parts = re.split(r"[./\-]", str(label).strip())
-    if len(parts) < 3:
+    text = str(label).strip().lower()
+    mo = dy = yr = None
+    iso = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[ t][\d:.]+)?", text)
+    if iso:
+        try:
+            return date(int(iso.group(1)), int(iso.group(2)), int(iso.group(3)))
+        except ValueError:
+            return None
+    m = re.fullmatch(r"(\d{1,2})[./\-](\d{1,2})(?:[./\-](\d{2,4}))?\.?", text)
+    if m:
+        mo, dy = int(m.group(1)), int(m.group(2))
+        yr = int(m.group(3)) if m.group(3) else None
+    else:
+        m = (re.fullmatch(r"([a-z]{3})[a-z]*\.?\s*(\d{1,2})(?:st|nd|rd|th)?"
+                          r"(?:,?\s*(\d{2,4}))?", text)
+             or None)
+        if m and m.group(1) in _MONTHS:
+            mo, dy = _MONTHS[m.group(1)], int(m.group(2))
+            yr = int(m.group(3)) if m.group(3) else None
+        else:
+            m = re.fullmatch(r"(\d{1,2})(?:st|nd|rd|th)?[\s\-]*([a-z]{3})[a-z]*\.?"
+                             r"(?:,?[\s\-]*(\d{2,4}))?", text)
+            if m and m.group(2) in _MONTHS:
+                mo, dy = _MONTHS[m.group(2)], int(m.group(1))
+                yr = int(m.group(3)) if m.group(3) else None
+    if mo is None:
         return None
-    try:
-        mo, dy, yr = (int(p) for p in parts[:3])
-    except ValueError:
-        return None
+    if yr is None:
+        if default_year is None:
+            return None
+        yr = default_year
     if yr < 100:
         yr += 2000
     try:
@@ -196,15 +227,40 @@ def parse_worksheet_xlsx(xlsx_bytes: bytes, *, distributor: str,
     col_usf = header.index("usf #") if "usf #" in header else None
 
     # Build the (CS OH, WKLY USE) column pairs, with each pair's date label.
+    # A yearless label ("6/15", "June 15") takes the year the sheet's other
+    # labels carry, else the current year.
+    cs_cols = [c for c, name in enumerate(header) if name == "cs oh"]
+    raw_labels = {c: (date_row[c] if c < len(date_row) else None) for c in cs_cols}
+    years = [d.year for d in (_parse_date_label(v) for v in raw_labels.values()) if d]
+    # With no dated label to anchor on, start yearless labels in LAST year
+    # when the sheet spans New Year (Dec then Jan); the left-to-right roll
+    # below then moves January into the current year.
+    ref_year = min(years) if years else date.today().year
+    if not years:
+        _first = next((_parse_date_label(raw_labels[c], ref_year)
+                       for c in sorted(cs_cols)
+                       if _parse_date_label(raw_labels[c], ref_year)), None)
+        _today = date.today()
+        if _first is not None and _first > _today:
+            ref_year -= 1
     pairs = []  # (date_or_None, position_idx, cs_col, wk_col, label)
-    for c, name in enumerate(header):
-        if name == "cs oh":
-            wk_col = c + 1 if (c + 1) < len(header) and header[c + 1] in _USE_HEADERS else None
-            label = ""
-            if c < len(date_row) and date_row[c] is not None:
-                label = str(date_row[c]).strip()
-            pairs.append((_parse_date_label(date_row[c] if c < len(date_row) else None),
-                          c, c, wk_col, label))
+    prev = None
+    for c in sorted(cs_cols):
+        wk_col = c + 1 if (c + 1) < len(header) and header[c + 1] in _USE_HEADERS else None
+        label = str(raw_labels[c]).strip() if raw_labels[c] is not None else ""
+        d = _parse_date_label(raw_labels[c], ref_year)
+        if (d is not None and _parse_date_label(raw_labels[c]) is None
+                and prev is not None and d < prev):
+            # A yearless label that would fall before the week to its left
+            # crossed New Year ("12/28" then "1/4"): weeks run left to right,
+            # so roll it into the next year instead of letting December win.
+            try:
+                d = d.replace(year=d.year + 1)
+            except ValueError:
+                d = None
+        if d is not None:
+            prev = d
+        pairs.append((d, c, c, wk_col, label))
 
     if not pairs:
         return ws_out
@@ -218,12 +274,30 @@ def parse_worksheet_xlsx(xlsx_bytes: bytes, *, distributor: str,
         return False
 
     # Choose the active pair: the latest-dated pair that actually has CS OH
-    # data. Fall back to column order when dates are missing/unparseable.
+    # data. If ANY populated pair's label can't be parsed as a date, dates
+    # can't order the pairs, so take the rightmost populated pair (the rep
+    # adds each week to the right). The old sort ranked an unparseable label
+    # BELOW every dated one, so this week's "6/15" lost to last week's
+    # "6.8.26" and the stale count was re-applied.
     candidates = [p for p in pairs if _pair_has_data(p[2])]
     if not candidates:
         candidates = pairs  # nothing populated yet; still report the lines
-    candidates.sort(key=lambda p: (p[0] is not None, p[0] or date.min, p[1]))
-    active = candidates[-1]
+    rightmost = max(candidates, key=lambda p: p[1])
+    # A yearless label ("6/15", "12/28") can only be guessed into a year, and
+    # around New Year any guess can misorder the weeks. Dates order the
+    # columns only when EVERY populated label carries its own year; otherwise
+    # take the rightmost populated pair (the rep adds each week to the right).
+    def _has_year(c):
+        return _parse_date_label(raw_labels.get(c)) is not None
+    if any(p[0] is None or not _has_year(p[2]) for p in candidates):
+        active = rightmost
+    else:
+        active = max(candidates, key=lambda p: (p[0], p[1]))
+    if active is not rightmost:
+        ws_out.warnings.append(
+            f"read the {active[4] or '(undated)'!r} CS OH column, not the "
+            f"rightmost filled one ({rightmost[4] or '(undated)'!r}) -- its "
+            "date label is later; check the sheet's week headings")
     _, _, cs_col, wk_col, label = active
     ws_out.snapshot_label = label
     if wk_col is None:
@@ -266,6 +340,23 @@ def parse_worksheet_xlsx(xlsx_bytes: bytes, *, distributor: str,
             cases_on_hand=cs_oh,
             weekly_usage=wkly,
         ))
+
+    # One worksheet lists each variety once. Two rows resolving to the same
+    # variety (a second pack, a mis-keyed MFG #) cannot both be the count:
+    # drop them all and say so rather than let the last row win.
+    seen: dict = {}
+    for ln in ws_out.lines:
+        if ln.variety:
+            seen.setdefault(ln.variety, []).append(ln)
+    dupes = {v for v, ls in seen.items() if len(ls) > 1}
+    for v in sorted(dupes):
+        ws_out.warnings.append(
+            f"duplicate variety {v!r} ({len(seen[v])} rows: MFG "
+            + ", ".join(ln.mfg_code for ln in seen[v])
+            + ", CS OH " + str([ln.cases_on_hand for ln in seen[v]])
+            + ") -- none applied, the previous count stands")
+    if dupes:
+        ws_out.lines = [ln for ln in ws_out.lines if ln.variety not in dupes]
 
     return ws_out
 

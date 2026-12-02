@@ -40,9 +40,20 @@ def test_all_folders_listed_and_excluded_folders_skipped(monkeypatch):
 def test_explicit_folder_and_off_switch_scan_one_folder(monkeypatch):
     msgs = [_m("a", "inbox-id", 11), _m("c", "sentitems-id", 33)]
     monkeypatch.setenv("MS365_FOLDER", "Distributors")
+    monkeypatch.setattr(ES, "_FOLDER_ID_CACHE", {})
     g = FakeGraph(msgs)
-    scan_with(monkeypatch, g)
-    assert any("/mailFolders/Distributors/messages?" in u for u in g.calls)
+    inner = g.__call__
+
+    def with_folder_lookup(url, token, accept="application/json"):
+        # A display name is resolved to its folder id first: Graph 404s on
+        # /mailFolders/Distributors (review 2026-12-01, email #10).
+        if urlparse(url).path.endswith("/mailFolders") and "displayName" in url:
+            g.calls.append(url)
+            return b'{"value": [{"id": "distributors-folder-id"}]}', {}
+        return inner(url, token, accept)
+    scan_with(monkeypatch, with_folder_lookup)
+    assert any("/mailFolders/distributors-folder-id/messages?" in u for u in g.calls)
+    assert not any("/mailFolders/Distributors/messages" in u for u in g.calls)
     assert not any(u.split("?")[0].endswith("/mailFolders/sentitems") for u in g.calls)
 
     monkeypatch.setenv("MS365_FOLDER", "Inbox")

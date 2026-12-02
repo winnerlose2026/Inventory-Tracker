@@ -111,26 +111,111 @@ def _deep_merge(base: dict, over: dict) -> dict:
     return out
 
 
+_ISSUE_UNREADABLE = "planning-config:unreadable"
+_ISSUE_DAYS = "planning-config:production-days"
+
+
+def _issue(key: str, message: str | None) -> None:
+    """Open (message) or clear (None) a feed-health issue. Never raises."""
+    try:
+        from core import feed_health
+        if message is None:
+            feed_health.clear_issue(key)
+        else:
+            feed_health.raise_issue(key, message, "warn")
+    except Exception:  # noqa: BLE001 -- config loading must never fail on this
+        pass
+
+
 def load_planning_config() -> dict:
-    """DEFAULTS deep-merged with the optional on-disk override. Fail-safe."""
+    """DEFAULTS deep-merged with the optional on-disk override. Fail-safe:
+    an override that cannot be parsed falls back to DEFAULTS, and so does a
+    production_days list with no recognisable day -- each raises a
+    feed-health issue (once per file version) instead of failing silently."""
     path = _override_path()
     try:
         st = path.stat()
         key = (str(path), st.st_mtime_ns, st.st_size)
     except OSError:
+        if _CACHE["key"] != ("missing", str(path)):
+            _CACHE["key"], _CACHE["data"] = ("missing", str(path)), None
+            _issue(_ISSUE_UNREADABLE, None)
+            _issue(_ISSUE_DAYS, None)
         return _copy(DEFAULTS)
     if _CACHE["key"] == key and _CACHE["data"] is not None:
         return _copy(_CACHE["data"])
     cfg = _copy(DEFAULTS)
     try:
         over = json.loads(path.read_text())
-        if isinstance(over, dict):
-            cfg = _deep_merge(cfg, over)
-    except Exception:  # noqa: BLE001 -- never let a bad override break callers
+        if not isinstance(over, dict):
+            raise ValueError("top level is not a JSON object")
+        cfg = _deep_merge(cfg, over)
+        _issue(_ISSUE_UNREADABLE, None)
+    except Exception as exc:  # noqa: BLE001 -- never let a bad override break callers
         cfg = _copy(DEFAULTS)
+        _issue(_ISSUE_UNREADABLE,
+               "%s could not be read (%s), so the planner is using its "
+               "built-in defaults. Fix the file." % (path.name, type(exc).__name__))
+    raw_days = (cfg.get("capacity") or {}).get("production_days")
+    days, bad = parse_production_days(raw_days)
+    if raw_days is not None and (bad or not days):
+        if not days:
+            days = list(range(5))
+        if not isinstance(cfg.get("capacity"), dict):
+            cfg["capacity"] = _copy(DEFAULTS["capacity"])
+        cfg["capacity"]["production_days"] = [_DAY_NAMES[i] for i in days]
+        _issue(_ISSUE_DAYS,
+               "%s: capacity.production_days has day name(s) the planner "
+               "does not know (%s); using %s." % (
+                   path.name, ", ".join(map(str, bad)) or "empty list",
+                   ", ".join(_DAY_NAMES[i] for i in days)))
+    else:
+        _issue(_ISSUE_DAYS, None)
     _CACHE["key"] = key
     _CACHE["data"] = _copy(cfg)
     return _copy(cfg)
+
+
+_DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+_DAY_ALIASES = {
+    0: ("m", "mo", "mon", "monday"),
+    1: ("t", "tu", "tue", "tues", "tuesday"),
+    2: ("w", "we", "wed", "weds", "wednesday"),
+    3: ("th", "thu", "thur", "thurs", "thursday", "r"),
+    4: ("f", "fr", "fri", "friday"),
+    5: ("sa", "sat", "saturday"),
+    6: ("su", "sun", "sunday"),
+}
+_DAY_LOOKUP = {a: i for i, names in _DAY_ALIASES.items() for a in names}
+
+
+def parse_production_days(raw) -> tuple:
+    """(sorted weekday indexes Mon=0, [entries not understood]). Accepts full
+    names, the usual abbreviations (M/T/W/Th/F/Sa/Su, Tue, Thu, Thurs ...)
+    in any case, and integers 0-6."""
+    if raw is None:
+        return [], []
+    if isinstance(raw, str):
+        raw = [x for x in raw.replace(",", " ").split() if x]
+    if not isinstance(raw, (list, tuple)):
+        return [], [raw]
+    days, bad = set(), []
+    for x in raw:
+        if isinstance(x, bool):
+            bad.append(x)
+            continue
+        if isinstance(x, int):
+            if 0 <= x <= 6:
+                days.add(x)
+            else:
+                bad.append(x)
+            continue
+        tok = str(x).strip().lower().rstrip(".")
+        if tok in _DAY_LOOKUP:
+            days.add(_DAY_LOOKUP[tok])
+        else:
+            bad.append(x)
+    return sorted(days), bad
 
 
 def is_top4(variety: str) -> bool:
@@ -180,10 +265,11 @@ def daily_capacity_cs(cfg: dict | None = None) -> float:
 def production_weekdays(cfg: dict | None = None) -> list:
     """Production days as weekday indexes (Mon=0)."""
     cfg = cfg if cfg is not None else load_planning_config()
-    names = [str(x)[:3].lower() for x in ((cfg.get("capacity") or {}).get("production_days")
-                                         or ["Mon", "Tue", "Wed", "Thu", "Fri"])]
-    order = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
-    return [order.index(n) for n in names if n in order]
+    days, _bad = parse_production_days(
+        (cfg.get("capacity") or {}).get("production_days"))
+    # Never empty: an empty list sent daily_schedule() looking for a
+    # production day forever (OverflowError -> HTTP 500).
+    return days or [0, 1, 2, 3, 4]
 
 
 def weekly_capacity_cs(cfg: dict | None = None) -> float:

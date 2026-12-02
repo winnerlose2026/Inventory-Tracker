@@ -427,6 +427,24 @@ def _read_members(fileobj_or_path) -> dict:
     return out
 
 
+def read_manifest(name: str):
+    """The MANIFEST.json of one snapshot (a dict), or None. Streams the
+    archive and keeps only the manifest in memory."""
+    path = resolve(name)
+    if path is None:
+        return None
+    try:
+        with tarfile.open(name=str(path), mode="r:gz") as tar:
+            for m in tar:
+                if m.name == MANIFEST and m.isfile() and m.size <= 4 * 1024 * 1024:
+                    fh = tar.extractfile(m)
+                    doc = json.loads(fh.read().decode("utf-8")) if fh else None
+                    return doc if isinstance(doc, dict) else None
+    except (OSError, tarfile.TarError, ValueError, EOFError):
+        return None
+    return None
+
+
 def read_snapshot(name: str) -> dict:
     path = resolve(name)
     if path is None:

@@ -233,11 +233,19 @@ def suggest_absorb(row: dict, inv: dict, trk, now: datetime):
         due = _aware(row.get("arrival_date") or row.get("eta"), wh)
     if due is None or due > now:
         return None
-    lines, count_ats = [], set()
+    # One entry per SKU: a PO can carry two lines for one SKU (Riviera Beach
+    # 014511649940 Poppy 48 + 32), and the SKU's counted / projected figures
+    # are per SKU, so adding them once per LINE doubled both.
+    by_key: dict = {}
+    count_ats = set()
     for ln in row.get("lines") or []:
         if ln.get("arrived") or ln.get("absorbed") or not ln.get("item_key"):
             continue
-        item = (inv or {}).get(ln["item_key"])
+        key = ln["item_key"]
+        if key in by_key:
+            by_key[key]["receipt"] += float(ln.get("qty") or 0)
+            continue
+        item = (inv or {}).get(key)
         if item is None:
             return None
         count_at = item.get("last_count_at") or ""
@@ -248,10 +256,11 @@ def suggest_absorb(row: dict, inv: dict, trk, now: datetime):
                 or chk.get("count_at") != count_at or chk.get("projected") is None):
             return None
         count_ats.add(count_at)
-        lines.append({"item_key": ln["item_key"], "variety": ln.get("variety") or "",
-                      "receipt": float(ln.get("qty") or 0),
-                      "counted": float(item.get("last_count_qty") or 0),
-                      "projected_without": float(chk.get("projected") or 0)})
+        by_key[key] = {"item_key": key, "variety": ln.get("variety") or "",
+                       "receipt": float(ln.get("qty") or 0),
+                       "counted": float(item.get("last_count_qty") or 0),
+                       "projected_without": float(chk.get("projected") or 0)}
+    lines = list(by_key.values())
     if not lines or len(count_ats) != 1:
         return None
     receipt = sum(l["receipt"] for l in lines)
@@ -365,6 +374,18 @@ def _is_tracked_distributor(*texts) -> bool:
     return any(d in blob for d in TRACKED_DISTRIBUTORS)
 
 
+def _dist_family(text) -> str:
+    """"chefs" / "cheney" / "usf" / "" for a distributor name or address."""
+    blob = str(text or "").lower()
+    if "chef" in blob:
+        return "chefs"
+    if "cheney" in blob:
+        return "cheney"
+    if "us foods" in blob or "usf" in blob:
+        return "usf"
+    return ""
+
+
 def _recent(raw, now: datetime, days: int) -> bool:
     dt = _parse(str(raw or "")[:25]) or _parse(str(raw or "")[:10])
     return dt is not None and now - dt <= timedelta(days=days)
@@ -378,24 +399,33 @@ def untracked_pos(now: datetime) -> dict:
     emailed PO that failed to parse leaves no other trace."""
     import inventory_tracker as it
     from core.util import _norm_po_key
-    known = {_norm_po_key(r.get("po_number") or "") for r in _ledger()}
+    known_dist = {_norm_po_key(r.get("po_number") or ""): (r.get("distributor") or "")
+                  for r in _ledger()}
+    known = set(known_dist)
     try:
         known |= {_norm_po_key(k) for k in (it.load_canceled_pos() or {})}
     except Exception:  # noqa: BLE001
         pass
     out: dict = {}
 
-    def _add(po, where):
+    def _add(po, where, dist=""):
         key = _norm_po_key(po)
         if not key or key in known or not any(ch.isdigit() for ch in key):
             return
         # Lineage splits one all-digit PO across trucks and bills the extra
-        # truck as <PO>A / <PO>B (1202942A was 1202942, JD 2026-12-01). Letter
-        # endings are part of US Foods PO numbers, so only an all-digit base
-        # that the ledger knows counts.
+        # truck as <PO>A / <PO>B (1202942A was 1202942, JD 2026-12-01). But a
+        # letter ending is also part of US Foods PO numbers, and their base
+        # can be all digits (7135734C), so the suffix only counts as a split
+        # truck when the base PO is a Chefs Warehouse / Cheney one (all-digit
+        # numbering) -- or, when the ledger does not say whose the base is,
+        # the document naming the suffix (freight invoice, Lineage request,
+        # production sheet) is Chefs Warehouse's / Cheney's.
         if (len(key) > 1 and key[-1].isalpha() and key[:-1].isdigit()
                 and key[:-1] in known):
-            return
+            base_fam = _dist_family(known_dist.get(key[:-1]))
+            fam = base_fam or _dist_family(dist)
+            if fam in ("chefs", "cheney"):
+                return
         out.setdefault(key, {"po_number": str(po).strip(), "seen": []})["seen"].append(where)
 
     try:
@@ -408,7 +438,8 @@ def untracked_pos(now: datetime) -> dict:
             _add(u.get("po_number"),
                  f"sent to Lineage {str(u.get('request_sent') or '')[:10]} "
                  f"({u.get('subject') or 'Quote and Schedule'}; "
-                 f"{u.get('quantity') or '?'} to {u.get('address') or '?'})")
+                 f"{u.get('quantity') or '?'} to {u.get('address') or '?'})",
+                 dist=u.get("address") or "")
     try:
         invoices = it.load_freight_invoices() or []
     except Exception:  # noqa: BLE001
@@ -420,7 +451,8 @@ def untracked_pos(now: datetime) -> dict:
             _add(f.get("po_number"),
                  f"Lineage freight invoice {f.get('invoice_number') or '?'} "
                  f"shipped {str(f.get('ship_date') or '')[:10] or '?'} to "
-                 f"{f.get('dest_dc') or f.get('consignee_name') or '?'}")
+                 f"{f.get('dest_dc') or f.get('consignee_name') or '?'}",
+                 dist=f"{f.get('distributor') or ''} {f.get('consignee_name') or ''}")
     try:
         production = it._read_json(it.PRODUCTION_FILE, [])       # read-only
     except Exception:  # noqa: BLE001
@@ -433,7 +465,8 @@ def untracked_pos(now: datetime) -> dict:
                 and _recent(r.get("production_date"), now, UNTRACKED_LOOKBACK_DAYS)):
             _add(r.get("po_number"),
                  f"Daily Production {str(r.get('production_date') or '')[:10]} "
-                 f"({r.get('total_cases') or '?'} cs for {r.get('warehouse') or '?'})")
+                 f"({r.get('total_cases') or '?'} cs for {r.get('warehouse') or '?'})",
+                 dist=r.get("distributor") or "")
     return out
 
 

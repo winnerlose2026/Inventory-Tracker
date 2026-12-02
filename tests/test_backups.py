@@ -140,12 +140,19 @@ def test_endpoints_list_download_and_auth(client, monkeypatch):
 def test_non_admin_login_cannot_touch_backups(client, monkeypatch):
     _seed()
     monkeypatch.setenv("INVENTORY_ADMINS", "jd")
+    # Sessions must be on the allowlist and carry the password fingerprint
+    # (SESSION_REQUIRE_PWV is on by default).
+    monkeypatch.setenv("INVENTORY_USERNAMES", "jd,jay")
+    monkeypatch.setenv("INVENTORY_PASSWORD", "pw")
+    from core.auth import password_version
     with client.session_transaction() as s:
         s["user"] = "jay"
+        s["pwv"] = password_version()
     assert client.get("/api/admin/backups").status_code == 403
     assert client.post("/api/admin/backup/run", json={}).status_code == 403
     with client.session_transaction() as s:
         s["user"] = "JD"
+        s["pwv"] = password_version()
     assert client.get("/api/admin/backups").status_code == 200
 
 

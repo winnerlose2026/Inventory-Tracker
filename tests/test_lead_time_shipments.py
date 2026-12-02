@@ -123,21 +123,27 @@ def test_lead_times_cache_follows_planning_config_and_cancels(monkeypatch, tmp_p
     _AGG_CACHE.pop("lead-times", None)
 
 
-def test_lead_times_apply_writes_an_audit_row(monkeypatch):
+def test_lead_times_apply_audits_through_rederive_once(monkeypatch):
+    """The audit row per moved PO is written by rederive_estimated_arrivals
+    (tagged lead-times-apply when run by hand); the route used to write a
+    second, duplicate set (2026-12 review)."""
     import blueprints.freight as F
     from app import app
-    rows = []
-    monkeypatch.setattr(F, "rederive_estimated_arrivals", lambda dry_run: {
-        "dry_run": dry_run, "pos_changed": 1, "rows_changed": 1, "changes": [{
+    rows, calls = [], []
+
+    def fake(dry_run, audit_source="rederive-estimated-arrivals", model=None):
+        calls.append((dry_run, audit_source))
+        return {"dry_run": dry_run, "pos_changed": 1, "rows_changed": 1, "changes": [{
             "po_number": "1220439", "where": "cw", "warehouse": "Bronx, NY",
             "ship_date": "2026-10-24", "old_arrival": "2026-10-27",
-            "new_arrival": "2026-10-31", "transit_days": 7, "basis": "7-day default"}]})
+            "new_arrival": "2026-10-31", "transit_days": 7, "basis": "7-day default"}]}
+    monkeypatch.setattr(F, "rederive_estimated_arrivals", fake)
     monkeypatch.setattr(it, "append_inventory_audit", lambda r: rows.extend(r))
     monkeypatch.setenv("INVENTORY_API_TOKEN", "tok")
     c = app.test_client()
     h = {"X-Inventory-Token": "tok"}
     assert c.post("/api/freight/lead-times/apply", json={}, headers=h).get_json()["dry_run"]
-    assert rows == []                               # dry run by default
     out = c.post("/api/freight/lead-times/apply", json={"dry_run": False}, headers=h).get_json()
-    assert out["ok"] and rows and rows[0]["source"] == "lead-times-apply"
-    assert (rows[0]["old_arrival"], rows[0]["new_arrival"]) == ("2026-10-27", "2026-10-31")
+    assert out["ok"]
+    assert calls == [(True, "lead-times-apply"), (False, "lead-times-apply")]
+    assert rows == []          # nothing written by the route itself

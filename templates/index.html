@@ -216,6 +216,9 @@
   .toast-msg.success { border-left: 3px solid var(--green); }
   .toast-msg.error { border-left: 3px solid var(--red); }
   .toast-msg { cursor: pointer; }
+  .toast-msg.info { border-left: 3px solid var(--accent); }
+  .toast-msg.warn { border-left: 3px solid var(--yellow); background: #FFF9E8; color: #5A3F00; font-weight: 500; max-width: 420px; }
+  .field-needs-attention { outline: 2px solid var(--red); outline-offset: 1px; background: #FFF4F1; }
   .toast-msg.error { background: #FFF4F1; border-color: rgba(236,80,57,.45); color: #7A1E10; font-weight: 500; max-width: 420px; }
 
   /* Health strip (top of every tab) + per-tab load status */
@@ -888,7 +891,9 @@
 </style>
 </head>
 <body>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<!-- Chart.js 4.4.0, vendored from the npm package (dist/chart.umd.js) so the
+     page loads no third-party script; tests pin its sha256. -->
+<script src="{{ url_for('static', filename='vendor/chart.umd.min.js') }}"></script>
 <div class="app">
 
   <!-- Sidebar -->
@@ -1877,7 +1882,7 @@
       <div class="form-group full" id="modify-po-arrival-group" style="display:none">
         <label>Arrival date</label>
         <input id="modify-po-arrival" type="date" onclick="try{this.showPicker()}catch(e){}">
-        <div style="font-size:11px;color:var(--muted);margin-top:4px">The day the truck actually landed. On-hand gets the cases unless a count taken on/after that day already includes them. Leave blank to only change the label.</div>
+        <div style="font-size:11px;color:var(--muted);margin-top:4px">The day the truck actually landed. On-hand gets the cases unless a count taken on/after that day already includes them. Required while the PO still has cases on order; a future date is recorded as the expected arrival and the PO stays on order until then.</div>
       </div>
       <div class="form-group full">
         <label>Ship Date</label>

@@ -292,11 +292,15 @@ def test_books_mismatch_raises_a_capped_issue_at_the_morning_run(sent):
     _books_fixture(98)
     rows = watchdog.books_check()
     assert rows[0]["expected"] == 154 and rows[0]["gap"] == -56
-    res = watchdog.run(NOW)                   # 15:40 -- not the books run
-    assert "books:plain" not in res["issues"]
+    # Books run once a day at the first run at/after 07:00 UTC (it used to
+    # need a run inside the 07:xx hour exactly).
+    res = watchdog.run(datetime(2026, 11, 12, 6, 40, tzinfo=timezone.utc))
+    assert "books:plain" not in res["issues"] and not res["books_checked"]
     res = watchdog.run(datetime(2026, 11, 12, 7, 40, tzinfo=timezone.utc))
     assert "books:plain" in res["issues"] and res["books_checked"]
     assert "Plain shows 98 cs" in sent[-1][1]
+    res = watchdog.run(datetime(2026, 11, 12, 8, 40, tzinfo=timezone.utc))
+    assert not res["books_checked"]                     # once a day
 
 
 def test_watchdog_endpoint(client, sent):

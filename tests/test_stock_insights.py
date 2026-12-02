@@ -14,10 +14,18 @@ def _ts(days_ago, hour=16):
     return (NOW - timedelta(days=days_ago)).replace(hour=hour, minute=0).isoformat()
 
 
+def _ts_aware(days_ago, hour=16):
+    """The same wall-clock moment as _ts (server-local, what the audit rows
+    carry), as an aware stamp. It used to be _ts(...) + "Z": 14:00 UTC is
+    23:00 in Tokyo, after the 16:00 audit row, so the count was never found
+    and these tests failed under TZ=Asia/Tokyo."""
+    return datetime.fromisoformat(_ts(days_ago, hour)).astimezone().isoformat()
+
+
 def _item(**kw):
     base = {"name": "Plain Bagel 4oz [USF - La Mirada]", "warehouse": "La Mirada, CA",
             "distributor": "US Foods", "category": "bagels", "quantity": 255.0,
-            "weekly_usage": 52.0, "last_count_at": _ts(4, 14) + "Z",
+            "weekly_usage": 52.0, "last_count_at": _ts_aware(4, 14),
             "last_count_qty": 285.0, "on_order": []}
     base.update(kw)
     return base

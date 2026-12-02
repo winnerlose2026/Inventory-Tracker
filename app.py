@@ -49,18 +49,82 @@ app.register_blueprint(insights_bp)
 app.register_blueprint(ops_bp)
 
 # Session config — 30-day signed cookies. SECRET_KEY should come from Render's
-# environment (otherwise sessions reset on every redeploy when the random
-# fallback regenerates).
-from core.auth import derive_secret_key  # noqa: E402
-app.config["SECRET_KEY"], _SECRET_KEY_SOURCE = derive_secret_key()
-if _SECRET_KEY_SOURCE not in ("FLASK_SECRET_KEY", "SECRET_KEY"):
-    import sys as _sys
-    print("[auth] WARNING: FLASK_SECRET_KEY is not set; the session key is %s. "
-          "Set FLASK_SECRET_KEY in the Render dashboard (changing it signs "
-          "everyone out once)." % ("random per process"
-                                   if _SECRET_KEY_SOURCE == "random"
-                                   else "derived from another variable"),
-          file=_sys.stderr)
+# environment (FLASK_SECRET_KEY). Without it the key is a random one generated
+# once in <DATA_DIR>/.session_key (core/auth.py) -- resolved lazily, on the
+# first session use, because DATA_DIR is only final once the app is running
+# (and tests repoint it per test). It is NEVER derived from a shared
+# credential: a key derived from INVENTORY_API_TOKEN / INVENTORY_PASSWORD let
+# anyone holding either forge a session cookie for any user.
+from flask.sessions import SecureCookieSessionInterface  # noqa: E402
+from core.auth import (  # noqa: E402
+    env_secret_key, load_or_create_session_key, note_secret_key_fallback,
+    session_key_path,
+)
+
+_ENV_SECRET = env_secret_key()
+_SECRET_KEY_SOURCE = _ENV_SECRET[1] if _ENV_SECRET else "file"
+_FILE_KEYS: dict = {}          # str(key path) -> key (one read per path)
+_KEY_WARNED = {"done": False}
+
+
+def _file_session_key() -> str:
+    """The data-dir session key for the current DATA_DIR (cached); a random
+    per-process key if the file is unusable."""
+    global _SECRET_KEY_SOURCE
+    path = session_key_path()
+    k = str(path)
+    key = _FILE_KEYS.get(k)
+    if key is None:
+        try:
+            key = load_or_create_session_key(path)
+        except Exception:  # noqa: BLE001
+            key = secrets.token_hex(32)
+            _SECRET_KEY_SOURCE = "random"
+        _FILE_KEYS[k] = key
+    if not _KEY_WARNED["done"]:
+        _KEY_WARNED["done"] = True
+        if not app.testing:
+            note_secret_key_fallback(_SECRET_KEY_SOURCE)
+    return key
+
+
+class _DataDirKeySessionInterface(SecureCookieSessionInterface):
+    """Signs sessions with the data-dir key when no SECRET_KEY is configured."""
+
+    def open_session(self, app_, request_):
+        # No cookie: an empty session, without creating or reading the key
+        # (so /healthz and other cookieless requests touch no data).
+        if not request_.cookies.get(self.get_cookie_name(app_)):
+            return self.session_class()
+        return super().open_session(app_, request_)
+
+    def get_signing_serializer(self, app_):
+        if not app_.config.get("SECRET_KEY") or app_.config.get("_SESSION_KEY_FROM_FILE"):
+            app_.config["SECRET_KEY"] = _file_session_key()
+            app_.config["_SESSION_KEY_FROM_FILE"] = True
+        return super().get_signing_serializer(app_)
+
+
+if _ENV_SECRET:
+    app.config["SECRET_KEY"] = _ENV_SECRET[0]
+else:
+    app.session_interface = _DataDirKeySessionInterface()
+
+_SECRET_ISSUE_CLEARED = {"done": False}
+
+
+@app.before_request
+def _clear_session_key_issue_once():
+    """With FLASK_SECRET_KEY set, close a session-key-not-set issue left by a
+    process that ran without it -- once, at the first request (not at
+    import, which runs before tests and tools repoint DATA_DIR)."""
+    if _SECRET_ISSUE_CLEARED["done"]:
+        return None
+    _SECRET_ISSUE_CLEARED["done"] = True
+    if _ENV_SECRET:
+        from core.auth import clear_secret_key_issue
+        clear_secret_key_issue()
+    return None
 # Largest request body accepted (ingest payloads with attachments run a few
 # MB). Without a cap one oversized POST could exhaust the worker's memory.
 app.config["MAX_CONTENT_LENGTH"] = int(
@@ -101,12 +165,45 @@ def _origin_allowed(origin: str) -> bool:
 def _apply_cors(response):
     origin = request.headers.get("Origin", "")
     if _origin_allowed(origin):
-        response.headers["Access-Control-Allow-Origin"] = origin
-        response.headers["Vary"] = "Origin"
-        response.headers["Access-Control-Allow-Credentials"] = "true"
+        if origin in _allowed_origins():
+            # An origin the operator listed by name: reflect it, cookies OK.
+            response.headers["Access-Control-Allow-Origin"] = origin
+            response.headers["Vary"] = "Origin"
+            response.headers["Access-Control-Allow-Credentials"] = "true"
+        else:
+            # Allowed only through "*": any site may read with a key it
+            # holds, but never with the visitor's login cookie. Reflecting
+            # the Origin with Allow-Credentials let any web page make
+            # signed-in requests on a logged-in user's behalf.
+            response.headers["Access-Control-Allow-Origin"] = "*"
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
         response.headers["Access-Control-Allow-Headers"] = "Content-Type, X-Inventory-Token"
         response.headers["Access-Control-Max-Age"] = "600"
+    return response
+
+
+# Content-Security-Policy for HTML pages (index, login). JSON API responses
+# don't get it: a CSP does nothing for JSON and the Shopify widget's CORS
+# reads must not be affected. Fonts come from Google Fonts; Chart.js is
+# served from /static/vendor/, so no third-party script host is allowed.
+CONTENT_SECURITY_POLICY = "; ".join([
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' data: blob:",
+    "connect-src 'self'",
+    "frame-ancestors 'self' https://*.myshopify.com https://admin.shopify.com",
+    "base-uri 'self'",
+    "form-action 'self'",
+])
+
+
+@app.after_request
+def _apply_csp(response):
+    if (response.mimetype == "text/html"
+            and "Content-Security-Policy" not in response.headers):
+        response.headers["Content-Security-Policy"] = CONTENT_SECURITY_POLICY
     return response
 
 
@@ -241,42 +338,208 @@ def api_auth_check():
             "authorized": True,
             "user": None,
             "auth_type": "token",
+            "scopes": ["full"],
         })
+    ident = token_identity()
+    if ident:
+        # A named, limited key (INVENTORY_API_TOKENS): valid, but not full
+        # access. The Shopify widget uses this to accept a read key.
+        return jsonify({"required": True, "authorized": False,
+                        "auth_type": "token", "token_valid": True,
+                        "scopes": sorted(ident[1])})
     return jsonify({"required": True, "authorized": False})
 
 
 # ---------------------------------------------------------------------------
-# Login throttling: in-memory per-IP failed-attempt lockout (per gunicorn
-# worker; enough to blunt password brute force on a small internal tool).
+# Login throttling. Failed attempts are kept in <DATA_DIR>/login_throttle.json
+# under data_lock, so both gunicorn workers (and a restart) see the same
+# counts, and old entries are pruned on every write:
+#   * per client IP: _LOGIN_MAX_FAILS failures inside _LOGIN_WINDOW_S locks
+#     that IP until the oldest failure ages out;
+#   * globally: once failures from ALL IPs inside the window reach
+#     _LOGIN_GLOBAL_MAX, a FAILED attempt is answered 429 at once (never a
+#     sleep in the request thread) and a feed_health issue
+#     (login-global-backoff) is raised -- refreshed hourly while it lasts --
+#     for a person to look at. The global
+#     cap NEVER refuses correct credentials: credentials are checked first,
+#     and a correct login is held only by its own IP's lock. (It used to be
+#     checked before the password, so any anonymous client could keep every
+#     user, from every IP, locked out.)
+# Each attempt's check + record runs in one locked section.
 # ---------------------------------------------------------------------------
-_LOGIN_FAILS: dict = {}        # ip -> [monotonic timestamps of recent failures]
+_LOGIN_THROTTLE_FILE = "login_throttle.json"
 _LOGIN_WINDOW_S = 900          # 15-minute sliding window
-_LOGIN_MAX_FAILS = 8           # lock after this many failures within the window
+_LOGIN_MAX_FAILS = 8           # lock an IP after this many failures
+_LOGIN_GLOBAL_MAX = 40         # all IPs together, inside the window
+_LOGIN_GLOBAL_MAX_WAIT_S = 300
+_LOGIN_GLOBAL_ISSUE = "login-global-backoff"
+_LOGIN_MAX_IPS = 2000          # most IPs tracked at once (oldest dropped)
 
 
 def _client_ip() -> str:
-    # The LAST entry is the one Render's edge appended; the first is whatever
-    # the client chose to send, so keying the lockout on it let a caller
-    # rotate the header and never lock.
+    """The client's IP as Render sees it.
+
+    Render sits behind Cloudflare. Cloudflare sets CF-Connecting-IP (and
+    True-Client-IP) to the address it accepted the connection from,
+    overwriting anything the client sent, so those win. X-Forwarded-For
+    arrives as "<client>, <cloudflare edge>" -- or "<spoofed...>, <client>,
+    <edge>" when the client sent its own header -- so the client is the
+    entry just left of the trusted proxy hops (TRUSTED_PROXY_HOPS, default
+    1). The old code keyed on the LAST entry: the Cloudflare edge, shared by
+    every user behind that edge, so one guesser could lock them all out."""
+    import ipaddress
+
+    def _ip(v):
+        v = (v or "").strip()
+        try:
+            return str(ipaddress.ip_address(v))
+        except ValueError:
+            return ""
+    for hdr in ("CF-Connecting-IP", "True-Client-IP"):
+        got = _ip(request.headers.get(hdr))
+        if got:
+            return got
     fwd = request.headers.get("X-Forwarded-For", "")
-    if fwd:
-        parts = [p.strip() for p in fwd.split(",") if p.strip()]
-        if parts:
-            return parts[-1]
+    parts = [p.strip() for p in fwd.split(",") if p.strip()]
+    if parts:
+        try:
+            hops = max(0, int(os.environ.get("TRUSTED_PROXY_HOPS") or 1))
+        except ValueError:
+            hops = 1
+        idx = len(parts) - 1 - hops
+        got = _ip(parts[idx] if idx >= 0 else parts[0])
+        if got:
+            return got
     return request.remote_addr or "?"
 
 
-def _login_locked(ip: str) -> bool:
+def _throttle_update(fn):
+    """Load -> prune -> fn(state, now) -> save, under data_lock. Returns
+    fn's result. A throttle file that cannot be read starts empty; one that
+    cannot be written never blocks a login."""
     import time as _t
-    now = _t.monotonic()
-    fails = [t for t in _LOGIN_FAILS.get(ip, []) if now - t < _LOGIN_WINDOW_S]
-    _LOGIN_FAILS[ip] = fails
-    return len(fails) >= _LOGIN_MAX_FAILS
+    import inventory_tracker as _it
+    now = _t.time()
+    path = _it.DATA_DIR / _LOGIN_THROTTLE_FILE
+    try:
+        with _it.data_lock():
+            try:
+                st = _it._read_json(path, {})
+            except Exception:  # noqa: BLE001
+                st = {}
+            if not isinstance(st, dict):
+                st = {}
+            ips = st.get("ips") if isinstance(st.get("ips"), dict) else {}
+            ips = {ip: [t for t in ts if isinstance(t, (int, float))
+                        and now - t < _LOGIN_WINDOW_S]
+                   for ip, ts in ips.items() if isinstance(ts, list)}
+            ips = {ip: ts for ip, ts in ips.items() if ts}
+            if len(ips) > _LOGIN_MAX_IPS:
+                ips = dict(sorted(ips.items(), key=lambda kv: max(kv[1]))
+                           [-_LOGIN_MAX_IPS:])
+            st = {"ips": ips, "global_alert": bool(st.get("global_alert")),
+                  "global_alert_at": float(st.get("global_alert_at") or 0)}
+            out, changed = fn(st, now)
+            if changed:
+                _it._write_json(path, st)
+            return out
+    except Exception as exc:  # noqa: BLE001
+        _log_exc(exc, "login throttle")
+        return None
+
+
+def _ip_wait(st, ip, now) -> float:
+    mine = st["ips"].get(ip) or []
+    if len(mine) >= _LOGIN_MAX_FAILS:
+        return max(0.0, min(mine) + _LOGIN_WINDOW_S - now)
+    return 0.0
+
+
+def _global_backoff(st, now) -> float:
+    """Seconds of global backoff still running (0 = under the cap)."""
+    all_fails = [t for ts in st["ips"].values() for t in ts]
+    excess = len(all_fails) - _LOGIN_GLOBAL_MAX
+    if excess < 0:
+        return 0.0
+    backoff = min(2.0 ** min(excess + 1, 20), _LOGIN_GLOBAL_MAX_WAIT_S)
+    return max(0.0, max(all_fails) + backoff - now)
+
+
+def _login_wait_s(ip: str) -> float:
+    """Seconds this IP must still wait because of ITS OWN failures (0 = may
+    try). The global cap is not part of this: it never blocks a login."""
+    return _throttle_update(lambda st, now: (_ip_wait(st, ip, now), False)) or 0.0
+
+
+def _login_locked(ip: str) -> bool:
+    return _login_wait_s(ip) > 0
+
+
+def _login_success(ip: str) -> bool:
+    """Correct credentials from ``ip``: in one locked section, refuse only
+    when this IP is itself locked; otherwise clear its failures. Returns
+    True when the login may proceed."""
+    def _ok(st, now):
+        if _ip_wait(st, ip, now) > 0:
+            return False, False
+        return True, st["ips"].pop(ip, None) is not None
+    out = _throttle_update(_ok)
+    return True if out is None else bool(out)
+
+
+def _login_failure(ip: str) -> dict:
+    """A failed attempt from ``ip``: in one locked section, check this IP's
+    lock and the global backoff and record the failure. Returns
+    {"ip_locked": bool, "global_wait": float, "alert": "raise"|"clear"|None}."""
+    def _fail(st, now):
+        res = {"ip_locked": _ip_wait(st, ip, now) > 0, "global_wait": 0.0,
+               "alert": None}
+        if res["ip_locked"]:
+            return res, False            # already locked: nothing to add
+        st["ips"].setdefault(ip, []).append(now)
+        res["global_wait"] = _global_backoff(st, now)
+        over = res["global_wait"] > 0
+        if over and (not st["global_alert"]
+                     or now - float(st.get("global_alert_at") or 0) >= 3600):
+            # Raise on the first crossing and refresh it at most hourly while
+            # guessing continues, so the issue's last_seen keeps moving and the
+            # 1-day expiry can't silence an attack that is still running.
+            res["alert"], st["global_alert"] = "raise", True
+            st["global_alert_at"] = now
+        elif not over and st["global_alert"]:
+            res["alert"], st["global_alert"] = "clear", False
+            st["global_alert_at"] = 0
+        return res, True
+    return _throttle_update(_fail) or {"ip_locked": False, "global_wait": 0.0,
+                                       "alert": None}
+
+
+def _login_global_alert(action) -> None:
+    try:
+        from core import feed_health as _fh
+        if action == "raise":
+            _fh.raise_issue(
+                _LOGIN_GLOBAL_ISSUE,
+                f"{_LOGIN_GLOBAL_MAX}+ failed logins from all IPs in the last "
+                f"{_LOGIN_WINDOW_S // 60} min -- someone may be guessing the "
+                f"shared password. Failed attempts are refused (429) but NOT "
+                f"slowed -- only the per-IP lock limits the guess rate, so "
+                f"consider rotating INVENTORY_PASSWORD. Correct logins still "
+                f"work.", "warn")
+        elif action == "clear":
+            _fh.clear_issue(_LOGIN_GLOBAL_ISSUE)
+    except Exception as exc:  # noqa: BLE001
+        _log_exc(exc, "login global alert")
 
 
 def _login_record_fail(ip: str) -> None:
-    import time as _t
-    _LOGIN_FAILS.setdefault(ip, []).append(_t.monotonic())
+    _login_failure(ip)
+
+
+def _login_clear(ip: str) -> None:
+    def _clear(st, now):
+        return None, st["ips"].pop(ip, None) is not None
+    _throttle_update(_clear)
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -295,12 +558,7 @@ def login():
 
     if request.method == "POST":
         ip = _client_ip()
-        if _login_locked(ip):
-            return render_template(
-                "login.html",
-                error="Too many failed attempts. Please wait a few minutes and try again.",
-                next_url=next_url,
-            ), 429
+        _too_many = "Too many failed attempts. Please wait a few minutes and try again."
         username = (request.form.get("username") or "").strip()
         password = request.form.get("password") or ""
         # Allowed users come from INVENTORY_USERNAMES (comma-separated) with
@@ -316,7 +574,10 @@ def login():
                 and username.lower() in allowed \
                 and secrets.compare_digest(password.encode("utf-8"),
                                            expected_pass.encode("utf-8")):
-            _LOGIN_FAILS.pop(ip, None)
+            # Correct credentials: only this IP's own lock can hold them.
+            if not _login_success(ip):
+                return render_template("login.html", error=_too_many,
+                                       next_url=next_url), 429
             session.permanent = True
             # Preserve the casing the user typed so the header chip reads
             # "Jay" / "JD" the way they signed in, not the env-var spelling.
@@ -325,7 +586,18 @@ def login():
             # password change (or removal from the allowlist) ends it.
             session["pwv"] = password_version()
             return redirect(next_url)
-        _login_record_fail(ip)
+        fail = _login_failure(ip)
+        if fail.get("alert"):
+            _login_global_alert(fail["alert"])
+        if fail.get("ip_locked"):
+            return render_template("login.html", error=_too_many,
+                                   next_url=next_url), 429
+        if fail.get("global_wait", 0) > 0:
+            # Over the global cap: answer this FAILED attempt 429 at once.
+            # Never sleep in the request thread -- with 8 gthreads, a few
+            # failures a second from rotating IPs would stall every user.
+            return render_template("login.html", error=_too_many,
+                                   next_url=next_url), 429
         error = "Invalid username or password."
 
     return render_template("login.html", error=error, next_url=next_url)

@@ -93,6 +93,7 @@ REPO = HERE.parent
 sys.path.insert(0, str(REPO))
 
 from integrations.email_scanner import (  # noqa: E402
+    _msg_event_candidate,
     _usfoods_po_to_events,
     _cheney_po_to_events,
     _chefs_warehouse_po_to_record,
@@ -163,12 +164,14 @@ def _classify(sender: str, subject: str) -> str | None:
     # Lineage Freight TMS — sender domain check first (the noreply
     # address from BluJay Solutions), then fall back to a subject
     # match in case Lineage migrates to a different relay later.
+    # Lineage Freight TMS: by sender domain ONLY. A subject match from any
+    # sender ("LINEAGE FREIGHT" + "BILLABLE INVOICE") let anyone get a PDF
+    # parsed into the freight ledger; a relay migration shows up instead as
+    # a "Lineage-looking subject from unknown sender" line in the run log
+    # (see _lineage_subject_from_unknown_sender).
     for d in LINEAGE_DOMAINS:
         if dom == d or dom.endswith("." + d):
             return "Lineage Freight"
-    subj_u = (subject or "").upper()
-    if "LINEAGE FREIGHT" in subj_u and "BILLABLE INVOICE" in subj_u:
-        return "Lineage Freight"
     # Known inventory-worksheet reps may email from any address; honor the
     # explicit rep map so their weekly worksheets qualify even if the domain
     # isn't one of the distributor domains above.
@@ -179,6 +182,14 @@ def _classify(sender: str, subject: str) -> str | None:
     # accept those automatically — the original PDF is the source of truth
     # and will arrive in the original distributor message too.
     return None
+
+
+def _lineage_subject_from_unknown_sender(sender: str, subject: str) -> bool:
+    """A Lineage invoice subject from a sender outside LINEAGE_DOMAINS --
+    not ingested, but logged so a new relay domain is noticed."""
+    subj_u = (subject or "").upper()
+    return ("LINEAGE FREIGHT" in subj_u and "BILLABLE INVOICE" in subj_u
+            and _classify(sender, subject) is None)
 
 
 # ---------------------------------------------------------------------------
@@ -246,34 +257,114 @@ def _graph_get_bytes(token: str, path: str, *, verbose: bool = False) -> bytes:
 # mailbox scan
 # ---------------------------------------------------------------------------
 
+# Well-known folders the scan leaves out, as on the server
+# (email_scanner._EXCLUDED_WELL_KNOWN_FOLDERS). The first three must resolve
+# or the scan falls back to the Inbox only: reading our own Sent Items would
+# re-apply JD's outgoing CSVs / forwarded POs.
+EXCLUDED_FOLDERS = ("sentitems", "drafts", "deleteditems", "junkemail", "outbox")
+REQUIRED_EXCLUDED_FOLDERS = ("sentitems", "drafts", "deleteditems")
+
+# Listing pages per mailbox (x $top=100). Hitting it with a nextLink left
+# means older mail in the window was never looked at -- reported, not silent.
+MAX_LIST_PAGES = 10
+
+
+class _Listing(list):
+    """Messages from one listing, plus whether the page cap cut it short and
+    whether the folder exclusion fell back to Inbox-only."""
+    truncated = False
+    inbox_only = False
+
+
+def _excluded_folder_ids(token: str, mailbox: str, *,
+                         verbose: bool = False) -> set[str]:
+    """Ids of the excluded well-known folders (and their subfolders, 3 deep).
+    Raises if a REQUIRED folder can't be resolved."""
+    user = urllib.parse.quote(mailbox)
+    out: set[str] = set()
+
+    def _children(fid: str, depth: int) -> set[str]:
+        if depth >= 3:
+            return set()
+        page = _graph_get(token, f"/users/{user}/mailFolders/"
+                          f"{urllib.parse.quote(fid)}/childFolders"
+                          "?$select=id,childFolderCount&$top=200", verbose=verbose)
+        ids: set[str] = set()
+        for c in page.get("value") or []:
+            if c.get("id"):
+                ids.add(c["id"])
+                if int(c.get("childFolderCount") or 0) > 0:
+                    ids |= _children(c["id"], depth + 1)
+        return ids
+
+    for name in EXCLUDED_FOLDERS:
+        try:
+            f = _graph_get(token, f"/users/{user}/mailFolders/{name}"
+                           "?$select=id,childFolderCount", verbose=verbose)
+            ids = {f["id"]}
+            if int(f.get("childFolderCount") or 0) > 0:
+                ids |= _children(f["id"], 0)
+        except Exception:
+            if name in REQUIRED_EXCLUDED_FOLDERS:
+                raise
+            continue
+        out |= ids
+    return out
+
+
 def _list_recent_messages(token: str, mailbox: str, since_dt: datetime,
                           *, verbose: bool = False) -> list[dict]:
-    """Return list of recent messages with attachments for one mailbox.
+    """Recent candidate messages for one mailbox, newest first.
 
-    Graph rejects (`hasAttachments eq true and receivedDateTime ge X`) +
-    `$orderby receivedDateTime` as `InefficientFilter`. We work around that
-    by filtering on receivedDateTime alone (Graph returns most-recent-first
-    by default) and screening `hasAttachments` client-side. That keeps the
-    result set bounded by the lookback window and avoids the Graph hint.
+    Every folder except Sent Items / Drafts / Deleted Items / Junk / Outbox
+    (excluded by parentFolderId, as the server scan does). If those folders
+    can't be identified, the Inbox only.
+
+    Pre-qualified by SENDER like the server (_msg_event_candidate / a tracked
+    distributor) -- NOT by hasAttachments, which dropped body-pasted reports
+    (Zebulon's weekly table arrives with only an inline signature image).
+
+    Filtered on receivedDateTime with a matching $orderby (Graph rejects
+    hasAttachments in the filter alongside it). Returns a _Listing whose
+    ``truncated`` is set when MAX_LIST_PAGES ran out with a nextLink left.
     """
     since_iso = since_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
     qs = urllib.parse.urlencode({
-        "$select": ("id,subject,from,toRecipients,receivedDateTime,"
-                    "sentDateTime,hasAttachments,internetMessageId"),
+        "$select": ("id,subject,from,toRecipients,ccRecipients,receivedDateTime,"
+                    "sentDateTime,hasAttachments,internetMessageId,parentFolderId"),
         "$filter": f"receivedDateTime ge {since_iso}",
+        "$orderby": "receivedDateTime desc",
         "$top": "100",
     })
-    out: list[dict] = []
-    next_url = (f"/users/{urllib.parse.quote(mailbox)}/messages?{qs}")
+    out = _Listing()
+    user = urllib.parse.quote(mailbox)
+    try:
+        excluded = _excluded_folder_ids(token, mailbox, verbose=verbose)
+        next_url: str | None = f"/users/{user}/messages?{qs}"
+    except Exception as exc:
+        print(f"WARNING: {mailbox}: could not identify Sent/Drafts/Deleted "
+              f"folders ({str(exc)[:160]}); scanning the Inbox only",
+              file=sys.stderr)
+        excluded = set()
+        out.inbox_only = True
+        next_url = f"/users/{user}/mailFolders/inbox/messages?{qs}"
     pages = 0
-    while next_url and pages < 5:
+    while next_url and pages < MAX_LIST_PAGES:
         pages += 1
         page = _graph_get(token, next_url, verbose=verbose)
         for m in page.get("value") or []:
-            if m.get("hasAttachments"):
-                out.append(m)
+            if excluded and m.get("parentFolderId") in excluded:
+                continue
+            sender = ((m.get("from") or {}).get("emailAddress") or {}).get("address") or ""
+            if not (_classify(sender, m.get("subject") or "")
+                    or _msg_event_candidate(m)
+                    or _lineage_subject_from_unknown_sender(
+                        sender, m.get("subject") or "")):
+                continue
+            out.append(m)
         nxt = page.get("@odata.nextLink")
         next_url = nxt if nxt else None
+    out.truncated = bool(next_url)
     return out
 
 
@@ -941,6 +1032,8 @@ def run(argv: list[str] | None = None) -> int:
     # error, carry on, and exit 0 ("nothing new") -- a dead mailbox read as a
     # quiet day.
     mailbox_failures: list[str] = []
+    # Mailboxes whose listing hit MAX_LIST_PAGES with mail left in the window.
+    truncated_mailboxes: list[str] = []
     # --lineage-lookback-hours was parsed and never used: render.yaml passes
     # 2160 believing a 90-day Lineage sweep runs, but every invoice older
     # than --lookback-hours was skipped (and never back-filled). List the
@@ -951,10 +1044,19 @@ def run(argv: list[str] | None = None) -> int:
     for mb in mailboxes:
         try:
             msgs = _list_recent_messages(token, mb, since, verbose=args.verbose)
+            if getattr(msgs, "truncated", False):
+                truncated_mailboxes.append(mb)
+            msgs = list(msgs)
             if lineage_since is not None:
                 seen_mids = {m.get("id") for m in msgs}
                 extra = _list_recent_messages(token, mb, lineage_since,
                                               verbose=args.verbose)
+                if getattr(extra, "truncated", False):
+                    # Best-effort backfill over a long window: say so, but
+                    # the primary window above is what must be complete.
+                    print(f"WARNING: {mb}: Lineage back-sweep stopped at "
+                          f"{MAX_LIST_PAGES} pages; older invoices not read",
+                          file=sys.stderr)
                 for m in extra:
                     if m.get("id") in seen_mids:
                         continue
@@ -979,7 +1081,12 @@ def run(argv: list[str] | None = None) -> int:
             dist = _classify(sender, m.get("subject") or "")
             if dist:
                 by_dist[dist] = by_dist.get(dist, 0) + 1
-        diag = (f"{mb}: {len(msgs)} msgs with attachments"
+            elif _lineage_subject_from_unknown_sender(sender, m.get("subject") or ""):
+                print(f"WARNING: {mb}: Lineage-looking invoice from unknown "
+                      f"sender {sender!r} NOT ingested -- add the domain to "
+                      "LINEAGE_DOMAINS if Lineage moved relays",
+                      file=sys.stderr)
+        diag = (f"{mb}: {len(msgs)} candidate msgs"
                 + (f"; matched: " + ", ".join(f"{d}={n}" for d, n in by_dist.items())
                    if by_dist else "; matched: 0 (no tracked senders)"))
         print(diag, file=sys.stderr)
@@ -1009,9 +1116,16 @@ def run(argv: list[str] | None = None) -> int:
                 # time (email_scanner._trusted_sent_time).
                 "received": _plausible_sent(m.get("sentDateTime") or "",
                                             m.get("receivedDateTime") or ""),
+                "has_attachments": bool(m.get("hasAttachments", True)),
             })
 
+    if truncated_mailboxes:
+        print(f"ERROR: scan truncated: {', '.join(truncated_mailboxes)} stopped "
+              f"at the {MAX_LIST_PAGES}-page listing cap with older mail in the "
+              "window unread -- shorten --lookback-hours", file=sys.stderr)
     if not qualifying:
+        if truncated_mailboxes:
+            return 1
         if mailbox_failures:
             print(f"ERROR: could not list {len(mailbox_failures)} mailbox(es): "
                   f"{', '.join(mailbox_failures)} -- nothing was read from them",
@@ -1031,6 +1145,11 @@ def run(argv: list[str] | None = None) -> int:
     # five cron runs, and both Chicago DCs for months: the run still exited 0
     # and read "OK" because the only trace was a line in `errors`.
     blocked_pos: list[str] = []
+    # Graph message ids that did NOT process cleanly (an attachment list /
+    # download / body fetch failed, a parse raised, or a PO was dropped
+    # whole). They stay out of the seen-state so the next run retries them;
+    # only the rest is marked seen.
+    failed_ids: set[str] = set()
     msgs_parsed = 0
 
     XLSX_CTYPE = ("application/vnd.openxmlformats-officedocument"
@@ -1041,11 +1160,14 @@ def run(argv: list[str] | None = None) -> int:
         )
         received_iso = q.get("received", "")
         events_before = len(events_out)
+        has_atts = q.get("has_attachments", True)
         try:
-            atts = _list_message_attachments(token, mb, mid, verbose=args.verbose)
+            atts = (_list_message_attachments(token, mb, mid, verbose=args.verbose)
+                    if has_atts else [])
         except Exception as exc:
             msg = _redact(str(exc), secrets_to_redact)
             error_strs.append(f"{mid[:12]}.. [list-att]: {msg}")
+            failed_ids.add(mid)
             continue
 
         # Lineage Freight attachments are .zip files containing one or
@@ -1070,6 +1192,7 @@ def run(argv: list[str] | None = None) -> int:
             except Exception as exc:
                 msg = _redact(str(exc), secrets_to_redact)
                 error_strs.append(f"{mid[:12]}.. [fetch-att]: {msg}")
+                failed_ids.add(mid)
                 continue
             try:
                 if is_xlsx:
@@ -1105,6 +1228,7 @@ def run(argv: list[str] | None = None) -> int:
                         error_strs.append(f"{mid[:12]}.. [{dist}]: {er}")
                     if errors and not events:
                         blocked_pos.append(f"{dist} | {subject} | {errors[0]}")
+                        failed_ids.add(mid)
                 elif dist == "Cheney Brothers":
                     events, errors = _cheney_po_to_events(
                         pdf_bytes, dist, mid, subject,
@@ -1115,6 +1239,7 @@ def run(argv: list[str] | None = None) -> int:
                         error_strs.append(f"{mid[:12]}.. [{dist}]: {er}")
                     if errors and not events:
                         blocked_pos.append(f"{dist} | {subject} | {errors[0]}")
+                        failed_ids.add(mid)
                 elif dist == "Chefs Warehouse":
                     record, errors = _chefs_warehouse_po_to_record(
                         pdf_bytes, mid, subject)
@@ -1150,6 +1275,7 @@ def run(argv: list[str] | None = None) -> int:
                         except Exception as exc:
                             error_strs.append(
                                 f"{mid[:12]}.. [Lineage/{fname}]: parse failed: {exc}")
+                            failed_ids.add(mid)
                             continue
                         if inv is None:
                             error_strs.append(
@@ -1162,6 +1288,7 @@ def run(argv: list[str] | None = None) -> int:
             except Exception as exc:
                 msg = _redact(str(exc), secrets_to_redact)
                 error_strs.append(f"{mid[:12]}.. [parse]: {msg}")
+                failed_ids.add(mid)
                 continue
         # US Foods inventory & usage report pasted into the message body
         # (Zebulon): no PDF/xlsx attachment carries it. When the attachments
@@ -1176,6 +1303,7 @@ def run(argv: list[str] | None = None) -> int:
                 error_strs.append(
                     f"{mid[:12]}.. [body-fetch]: "
                     f"{_redact(str(exc), secrets_to_redact)}")
+                failed_ids.add(mid)
             if html_body or text_body:
                 b_events, b_errs = _usfoods_inventory_report_to_events(
                     html_body, text_body, sender, mid, subject)
@@ -1188,17 +1316,23 @@ def run(argv: list[str] | None = None) -> int:
         # onto on_hand / usage_rate events produced for THIS message, so the
         # apply path records last_count_at as the true count date rather than
         # the ingest time -- matching the server-side scan's behavior.
+        # source_received_at too: the apply path dates a count by it when
+        # count_date is empty, and refuses a count that has neither.
         if received_iso:
             for _d in events_out[events_before:]:
-                if (_d.get("event_type") in ("on_hand", "usage_rate")
-                        and not _d.get("count_date")):
-                    _d["count_date"] = received_iso
+                if _d.get("event_type") in ("on_hand", "usage_rate"):
+                    if not _d.get("count_date"):
+                        _d["count_date"] = received_iso
+                    if not _d.get("source_received_at"):
+                        _d["source_received_at"] = received_iso
 
         if any_pdf or len(events_out) > events_before:
             msgs_parsed += 1
-        else:
+        elif has_atts:
             error_strs.append(
                 f"{mid[:12]}.. [{dist}]: no PDF/xlsx/zip attachment found")
+        # (No attachments and no pasted report: rep chatter on the thread --
+        # nothing to read, nothing to report.)
 
     # ---- POST events (USF + Cheney) to /api/email/ingest-events
     rep0: dict = {}
@@ -1293,7 +1427,8 @@ def run(argv: list[str] | None = None) -> int:
     # ---- update seen-IDs only on real success (skip on dry-run)
     if not args.dry_run and rep_status in ("ok", "not_configured"):
         try:
-            _write_seen_state(state_path, [q["id"] for q in qualifying])
+            _write_seen_state(state_path, [q["id"] for q in qualifying
+                                           if q["id"] not in failed_ids])
         except OSError as exc:
             _vlog(args.verbose, f"failed to update seen-state: {exc}")
 
@@ -1347,8 +1482,9 @@ def run(argv: list[str] | None = None) -> int:
     # the order is real, it is sitting in the inbox, and on_order will stay
     # wrong until someone adds the DC or item code. Fail the run so it is
     # visible outside the log tail. Everything successfully parsed has already
-    # been applied by this point, and the apply path is idempotent, so failing
-    # here loses nothing and the next run re-processes safely.
+    # been applied by this point; the dropped PO's message was kept OUT of the
+    # seen-state (failed_ids), so the next run re-reads it, and the apply path
+    # is idempotent for the rest.
     if blocked_pos:
         print(
             f"PO DROPPED: {len(blocked_pos)} purchase order(s) parsed but "
@@ -1364,7 +1500,8 @@ def run(argv: list[str] | None = None) -> int:
     fetch_failures = [e for e in error_strs
                       if "[list-att]" in e or "[fetch-att]" in e
                       or "[body-fetch]" in e]
-    if mailbox_failures or fetch_failures or rep_status not in ("ok", "partial"):
+    if (mailbox_failures or fetch_failures or truncated_mailboxes
+            or rep_status not in ("ok", "partial")):
         if mailbox_failures:
             print(f"ERROR: could not list mailbox(es): "
                   f"{', '.join(mailbox_failures)}", file=sys.stderr)

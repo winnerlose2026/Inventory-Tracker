@@ -155,18 +155,27 @@ def test_forecast_failure_is_recorded(http):
     assert _feeds()["forecast-burn"]["ok"] is False
 
 
+def _ok_at(feed, dt):
+    rec = feed_health._load()
+    ts = dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    rec["feeds"][feed] = {"ok": True, "last_ok": ts, "last_attempt": ts,
+                          "detail": ""}
+    feed_health._save(rec)
+
+
 def test_catch_up_runs_only_what_is_overdue(monkeypatch):
+    """Fixed clock (the old version used the real time and asserted a 25-h
+    rule; catch-up now keys off each job's last scheduled fire time)."""
     ran = []
     monkeypatch.setattr(scheduler, "_CATCH_UP", tuple(
-        (feed, (lambda f=feed: ran.append(f)), hours, even)
-        for feed, _fn, hours, even in scheduler._CATCH_UP))
+        (feed, (lambda f=feed: ran.append(f)), fires, even)
+        for feed, _fn, fires, even in scheduler._CATCH_UP))
+    monkeypatch.setattr(scheduler, "_started_at", None)
+    now = datetime(2026, 11, 12, 12, 0, tzinfo=timezone.utc)
     # first deploy: only the two required jobs
-    assert scheduler._catch_up() == ["backup", "forecast-burn"]
-    now = datetime.now(timezone.utc)
-    feed_health.record("backup", True)
-    feed_health.record("forecast-burn", True)
-    feed_health.record("graph-renew", True)
-    feed_health.record("production-scan", True)
+    assert scheduler._catch_up(now) == ["backup", "forecast-burn"]
+    for f in ("backup", "forecast-burn", "graph-renew", "production-scan"):
+        _ok_at(f, now)
     ran.clear()
     assert scheduler._catch_up(now) == []
     assert scheduler._catch_up(now + timedelta(hours=2)) == ["backup"]

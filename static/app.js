@@ -48,7 +48,13 @@ function showPage(page) {
   document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
   document.querySelectorAll('.nav-item').forEach(n => n.classList.remove('active'));
   document.getElementById('page-' + page).classList.add('active');
-  event.currentTarget.classList.add('active');
+  // Called from a nav item's onclick; highlight that item. Without a click
+  // (a programmatic call) fall back to the nav item that opens this page.
+  const ev = window.event;
+  const nav = (ev && ev.currentTarget && ev.currentTarget.classList && ev.currentTarget.classList.contains('nav-item'))
+    ? ev.currentTarget
+    : document.querySelector(`.nav-item[onclick="showPage('${page}')"]`);
+  if (nav) nav.classList.add('active');
   currentPage = page;
   refresh(page);
 }
@@ -57,7 +63,6 @@ function refresh(page) {
   refreshHealthBanner();
   if (page === 'inventory') loadInventory();
   else if (page === 'usage') loadUsage();
-  else if (page === 'distributors') showPage('inventory');
   else if (page === 'report') loadReport();
   else if (page === 'pending-pos') loadPendingPOs();
   else if (page === 'freight') { loadFreight(); loadFreightLeadTimes(); }
@@ -88,7 +93,7 @@ function toast(msg, type = 'success') {
   el.title = 'Click to dismiss';
   el.addEventListener('click', () => el.remove());
   document.getElementById('toast').appendChild(el);
-  setTimeout(() => el.remove(), type === 'error' ? 10000 : 3500);
+  setTimeout(() => el.remove(), (type === 'error' || type === 'warn') ? 10000 : 3500);
 }
 
 // The words to show a person for a thrown error (no "Error: " prefix).
@@ -554,6 +559,25 @@ async function loadDashboard() {
   return refreshLowStock();
 }
 
+// The Reverse cell for one usage-log row. Shared by the flat Activity log
+// and the grouped Usage Log so both offer Reverse on exactly the rows the
+// server will reverse, and both send the same row identity.
+function _activityActionHtml(e) {
+  const dash = '<span style="color:var(--muted);font-size:11px">—</span>';
+  if (e.source === 'reversal' || e.reversed) return dash;
+  // PO receipts and distributor counts are corrected on the Pending POs tab
+  // (Reopen / Adjust) or by the next count -- the server refuses them here.
+  const poOrCountRow = ['on_order_rollover', 'on_order_absorbed', 'arrived-po-adjust', 'vendor-truth'].includes(e.source)
+    || !!e.po_number || ('reversal_of_revision' in e)
+    || /^(Email on-hand sync|Synced from )/.test(e.note || '');
+  if (poOrCountRow) {
+    return '<span style="color:var(--muted);font-size:11px" title="PO receipts: Reopen / Adjust on the Pending POs tab. Counts: corrected by the next report or a quantity edit.">—</span>';
+  }
+  // Timestamp alone is shared by every row of one scan / burn; send the
+  // SKU and amount (and PO) so the server reverses THIS row or none.
+  return `<button class="btn btn-ghost btn-sm" onclick="reverseActivity('${escAttr(e.timestamp)}', '${escAttr(e.item_key || '')}', ${Number(e.amount) || 0}, '${escAttr(e.po_number || '')}')" title="Undo this entry">↶ Reverse</button>`;
+}
+
 // Renders a usage/restock row with a Reverse button. Also handles reversal
 // records (source: 'reversal') and already-reversed entries differently so
 // the activity log stays auditable.
@@ -575,23 +599,7 @@ function renderActivityRow(e, _colspan) {
   const noteHtml = escHtml(e.note || '')
     + (alreadyReversed ? ' <span class="badge badge-yellow" style="margin-left:6px">reversed</span>' : '');
 
-  // PO receipts and distributor counts are corrected on the Pending POs tab
-  // (Reopen / Adjust) or by the next count -- the server refuses them here.
-  const poOrCountRow = ['on_order_rollover', 'on_order_absorbed', 'arrived-po-adjust', 'vendor-truth'].includes(e.source)
-    || !!e.po_number || ('reversal_of_revision' in e)
-    || /^(Email on-hand sync|Synced from )/.test(e.note || '');
-  let actionHtml = '';
-  if (isReversal) {
-    actionHtml = '<span style="color:var(--muted);font-size:11px">—</span>';
-  } else if (alreadyReversed) {
-    actionHtml = '<span style="color:var(--muted);font-size:11px">—</span>';
-  } else if (poOrCountRow) {
-    actionHtml = '<span style="color:var(--muted);font-size:11px" title="PO receipts: Reopen / Adjust on the Pending POs tab. Counts: corrected by the next report or a quantity edit.">—</span>';
-  } else {
-    // Timestamp alone is shared by every row of one scan / burn; send the
-    // SKU and amount (and PO) so the server reverses THIS row or none.
-    actionHtml = `<button class="btn btn-ghost btn-sm" onclick="reverseActivity('${escAttr(e.timestamp)}', '${escAttr(e.item_key || '')}', ${Number(e.amount) || 0}, '${escAttr(e.po_number || '')}')" title="Undo this entry">↶ Reverse</button>`;
-  }
+  const actionHtml = _activityActionHtml(e);
 
   const rowStyle = (alreadyReversed || isReversal)
     ? ' style="opacity:.7"' : '';
@@ -627,7 +635,6 @@ async function reverseActivity(timestamp, itemKey, amount, poNumber) {
   loadDashboard();
   if (currentPage === 'usage') loadUsage();
   if (currentPage === 'inventory') loadInventory();
-  if (currentPage === 'distributors') loadInventory();
 }
 
 // -------------------------------------------------------------------------
@@ -930,82 +937,6 @@ async function _loadInventory(soft) {
 
 
 // -------------------------------------------------------------------------
-// Distributor sync
-// -------------------------------------------------------------------------
-
-
-
-
-function renderSyncReport(result) {
-  const isEmail = result.reports.some(r => r.distributor === 'Email Inbox');
-  const heading = isEmail
-    ? (result.dry_run ? 'Email Scan Preview' : 'Email Scan Report')
-    : (result.dry_run ? 'Sync Preview' : 'Sync Report');
-  const cards = result.reports.map(r => {
-    if (r.status === 'not_configured') {
-      return `<div class="card">
-        <div class="card-header">
-          <span class="card-title">${distributorBadge(r.distributor)} ${r.distributor}</span>
-          <span class="badge badge-yellow">Not configured</span>
-        </div>
-        <div style="padding:14px 20px;color:var(--muted);font-size:13px;white-space:pre-wrap">${escHtml(r.error || '')}</div>
-      </div>`;
-    }
-    const preview = r.changes.slice(0, 8).map(c => {
-      // on_order events don't change on-hand yet — show the pending delta instead.
-      const isPending = (c.event_type === 'on_order' || c.event_type === 'on_order_reversed')
-                        && (c.on_order_delta !== undefined);
-      const displayDelta = isPending ? c.on_order_delta : c.delta;
-      const sign = displayDelta >= 0 ? '+' : '';
-      const color = isPending ? 'var(--accent)'
-                              : (displayDelta >= 0 ? 'var(--green)' : 'var(--red)');
-      const typeLabel = c.event_type === 'on_order' ? 'on order'
-                      : c.event_type === 'on_order_reversed' ? 'on order ↻'
-                      : c.event_type;
-      const typePill = typeLabel
-        ? `<span class="badge badge-purple" style="margin-right:6px">${escHtml(typeLabel)}</span>` : '';
-      const etaSuffix = isPending && c.eta
-        ? ` <span style="color:var(--muted);font-size:11px">ETA ${formatDate(c.eta)}</span>`
-        : '';
-      return `<tr>
-        <td>${typePill}${escHtml(c.name)}${etaSuffix}</td>
-        <td style="color:var(--muted)">${escHtml(c.warehouse || '')}</td>
-        <td style="text-align:right">${c.old_quantity.toFixed(0)}</td>
-        <td style="text-align:right;font-weight:600">${c.new_quantity.toFixed(0)}</td>
-        <td style="text-align:right;color:${color}">${sign}${displayDelta.toFixed(0)}</td>
-      </tr>`;
-    }).join('');
-    const moreNote = r.changes.length > 8
-      ? `<div style="padding:8px 20px;color:var(--muted);font-size:12px">…and ${r.changes.length - 8} more change(s).</div>` : '';
-    const unmatchedNote = r.unmatched.length
-      ? `<div style="padding:8px 20px;color:var(--yellow);font-size:12px">${r.unmatched.length} row(s) unmatched: ${escHtml(r.unmatched.slice(0, 5).join(', '))}${r.unmatched.length > 5 ? '…' : ''}</div>` : '';
-    const emailMeta = (r.distributor === 'Email Inbox')
-      ? ` · messages ${r.messages_parsed}/${r.messages_seen}`
-        + (r.by_event_type
-            ? ` · on_hand ${r.by_event_type.on_hand || 0} · restock ${r.by_event_type.restock || 0} · usage ${r.by_event_type.usage || 0}`
-              + ((r.by_event_type.on_order || 0) ? ` · on_order ${r.by_event_type.on_order}` : '')
-            : '')
-      : '';
-    const errorNote = r.error
-      ? `<div style="padding:8px 20px;color:var(--red);font-size:12px">${escHtml(r.error)}</div>` : '';
-    return `<div class="card">
-      <div class="card-header">
-        <span class="card-title">${distributorBadge(r.distributor === 'Email Inbox' ? '' : r.distributor)} ${r.distributor}</span>
-        <span style="color:var(--muted);font-size:12px">
-          source: ${escHtml(r.source)} · fetched ${r.fetched} · updated ${r.updated} · unchanged ${r.unchanged}${emailMeta}
-        </span>
-      </div>
-      ${r.changes.length ? `<table>
-        <thead><tr><th>SKU</th><th>Warehouse</th><th style="text-align:right">Was</th><th style="text-align:right">Now</th><th style="text-align:right">Δ</th></tr></thead>
-        <tbody>${preview}</tbody>
-      </table>` : '<div style="padding:16px 20px;color:var(--muted)">No changes.</div>'}
-      ${moreNote}${unmatchedNote}${errorNote}
-    </div>`;
-  }).join('');
-  return `<h2 style="font-size:16px;margin:0 0 12px 4px">${heading}${result.dry_run ? ' (dry run — nothing saved)' : ''}</h2>${cards}`;
-}
-
-// -------------------------------------------------------------------------
 // Lot-row helpers used by the Distributors expandable rows.
 function toggleLotRow(rowId, chev) {
   const row = document.getElementById(rowId);
@@ -1265,10 +1196,7 @@ function renderUsageGroups() {
       else if (isUse) typeBadge = `<span class="badge badge-red">▼ Use</span>`;
       else            typeBadge = `<span class="badge badge-green">▲ Restock</span>`;
       const amt = `${e.amount < 0 ? '+' : '-'}${Math.abs(e.amount).toFixed(0)} ${escHtml(e.unit || 'cs')}`;
-      let act = '<span style="color:var(--muted);font-size:11px">—</span>';
-      if (!isReversal && !reversed) {
-        act = `<button class="btn btn-ghost btn-sm" onclick="reverseActivity('${escAttr(e.timestamp)}')" title="Undo this entry">↶ Reverse</button>`;
-      }
+      const act = _activityActionHtml(e);
       const rowStyle = (reversed || isReversal) ? ' style="opacity:.7"' : '';
       return `<tr${rowStyle}>
         <td style="color:var(--muted);font-size:11px;white-space:nowrap">${ts}</td>
@@ -1411,7 +1339,7 @@ let restockPeriod = 'week';   // 'week' | 'month'
 function _restockDefaultAnchor() {
   const d = new Date();
   d.setDate(d.getDate() - 7);
-  return d.toISOString().slice(0, 10);
+  return _localISODate(d);
 }
 let restockRefDate = _restockDefaultAnchor();
 
@@ -1448,13 +1376,13 @@ function shiftRestockOffset(delta) {
   } else {
     ref.setMonth(ref.getMonth() + delta);
   }
-  restockRefDate = ref.toISOString().slice(0, 10);
+  restockRefDate = _localISODate(ref);
   _restockSyncDateInput();
   renderRestockedByVarietyLocation();
 }
 function resetRestockOffset() {
   // Today = the period containing today (current week or month).
-  restockRefDate = new Date().toISOString().slice(0, 10);
+  restockRefDate = _localISODate();
   _restockSyncDateInput();
   renderRestockedByVarietyLocation();
 }
@@ -1480,16 +1408,16 @@ function _restockWindow() {
     monday.setDate(ref.getDate() - (day - 1));
     const sunday = new Date(monday);
     sunday.setDate(monday.getDate() + 6);
-    return [monday.toISOString().slice(0, 10), sunday.toISOString().slice(0, 10)];
+    return [_localISODate(monday), _localISODate(sunday)];
   }
   if (restockPeriod === 'year') {
     const start = new Date(ref.getFullYear(), 0,  1);
     const end   = new Date(ref.getFullYear(), 11, 31);
-    return [start.toISOString().slice(0, 10), end.toISOString().slice(0, 10)];
+    return [_localISODate(start), _localISODate(end)];
   }
   const start = new Date(ref.getFullYear(), ref.getMonth(), 1);
   const end   = new Date(ref.getFullYear(), ref.getMonth() + 1, 0);
-  return [start.toISOString().slice(0, 10), end.toISOString().slice(0, 10)];
+  return [_localISODate(start), _localISODate(end)];
 }
 
 let plhGrain = 'week';        // 'week' | 'month' | 'quarter'
@@ -1509,14 +1437,27 @@ function setPlhGrain(g) {
   loadPlhChart();
 }
 
+// Bumped by every loadPlhChart(): a response (or a deferred paint) from an
+// older call -- the user clicked week, then month -- is dropped instead of
+// painting over the newer one.
+let _plhSeq = 0;
+const _PLH_PAINT_MAX_TRIES = 50;
+
 async function loadPlhChart() {
+  const seq = ++_plhSeq;
   const data = await api('/api/report/plh?grain=' + encodeURIComponent(plhGrain) +
                        '&offset=' + encodeURIComponent(plhOffset));
+  if (seq !== _plhSeq) return;
   // Defer paint to the next frame so the canvas has real dimensions if the
   // page just transitioned from display:none. Without this, the first
   // chart paint after opening the Report page can render to a 0x0 canvas
-  // and show nothing until the user clicks a button.
+  // and show nothing until the user clicks a button. Retries are capped:
+  // with the Report page hidden (or Chart.js blocked) this used to spin
+  // forever; the next loadReport() repaints anyway.
+  let tries = 0;
   const paint = () => {
+    if (seq !== _plhSeq) return;
+    if (++tries > _PLH_PAINT_MAX_TRIES) return;
     const canvas = document.getElementById('plh-chart');
     if (!canvas || typeof Chart === 'undefined') {
       // Try again shortly if Chart.js or the canvas isn't ready yet.
@@ -2411,20 +2352,20 @@ function renderOnOrder(item) {
   const dateStr = item.on_order_next_arrival || item.on_order_next_eta || '';
   const kind = item.on_order_next_kind || (item.on_order_next_is_actual ? 'operator' : 'estimate');
   const dateFormatted = formatDate(dateStr);
-  const badge = `<span class="badge badge-blue" title="${escAttr(qty.toFixed(0) + ' cs on order')}">+${qty.toFixed(0)}</span>`;
+  const badge = `<span class="badge badge-blue" title="${escHtml(qty.toFixed(0) + ' cs on order')}">+${qty.toFixed(0)}</span>`;
   if (!dateFormatted) {
     return badge + ` <span style="color:var(--muted);font-size:11px" title="pending lead time">pending</span>`;
   }
   if (kind === 'operator') {
     const tip = `Arrival ${dateFormatted} set by you on the Pending POs tab`;
-    return badge + ` <span style="color:var(--green);font-weight:600;font-size:11px" title="${escAttr(tip)}">&#10003; ${dateFormatted} <span style="font-weight:400">set by you</span></span>`;
+    return badge + ` <span style="color:var(--green);font-weight:600;font-size:11px" title="${escHtml(tip)}">&#10003; ${dateFormatted} <span style="font-weight:400">set by you</span></span>`;
   }
   if (kind === 'appointment') {
     const tip = `Lineage delivery appointment ${dateFormatted} - not yet confirmed delivered`;
-    return badge + ` <span style="color:var(--muted);font-size:11px" title="${escAttr(tip)}">appt ${dateFormatted}</span>`;
+    return badge + ` <span style="color:var(--muted);font-size:11px" title="${escHtml(tip)}">appt ${dateFormatted}</span>`;
   }
   const tip = `Estimated arrival ${dateFormatted} - not confirmed`;
-  return badge + ` <span style="color:var(--muted);font-style:italic;font-size:11px" title="${escAttr(tip)}">est. ${dateFormatted}</span>`;
+  return badge + ` <span style="color:var(--muted);font-style:italic;font-size:11px" title="${escHtml(tip)}">est. ${dateFormatted}</span>`;
 }
 
 // -------------------------------------------------------------------------
@@ -2679,9 +2620,30 @@ function _pendingSortValue(group, key) {
   return '';
 }
 
+// Header click on the Pending POs table: asc -> desc -> unsorted, like the
+// Production table. The headers carried data-sort but nothing listened.
+function onPendingSortClick(key) {
+  if (pendingSortKey !== key) { pendingSortKey = key; pendingSortDir = 1; }
+  else if (pendingSortDir === 1) pendingSortDir = -1;
+  else if (pendingSortDir === -1) { pendingSortKey = null; pendingSortDir = 0; }
+  else pendingSortDir = 1;
+  renderPendingPOs();
+}
+
+function _wirePendingSortHeaders() {
+  const head = document.getElementById('pending-thead-row');
+  if (!head || head.dataset.sortWired) return;
+  head.querySelectorAll('th.sortable').forEach(th => {
+    th.style.cursor = 'pointer';
+    th.addEventListener('click', () => onPendingSortClick(th.dataset.sort));
+  });
+  head.dataset.sortWired = '1';
+}
+
 function renderPendingPOs() {
   const tbody = document.getElementById('pending-tbody');
   if (!tbody) return;
+  _wirePendingSortHeaders();
 
   // Assemble the full PO set (inventory pending + Chefs Warehouse +
   // reconstructed arrived inventory POs), each tagged with a computed
@@ -2908,6 +2870,15 @@ function _poFlagsHtml(g) {
   return h;
 }
 
+// A Date as local YYYY-MM-DD. toISOString().slice(0, 10) is the UTC date,
+// which in New York is already tomorrow after 7pm (EST) -- so "today"
+// jumped a day every evening and local-midnight window bounds could land a
+// day early east of UTC. Use this for every calendar date the UI builds.
+function _localISODate(d) {
+  d = d || new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 // Parse a stored date (ISO date or datetime) to a local midnight Date.
 function _poDate(s) {
   const m = String(s || '').match(/^(\d{4})-(\d{2})-(\d{2})/);
@@ -2932,8 +2903,19 @@ function _isPoArrived(g, now) {
   if (g.status === 'arrived' || g._source === 'arrived') return true;
   const trg = (g.arrival_date || g.eta || '').trim();
   if (!trg) return false;
-  const d = new Date(trg);
-  return !isNaN(d.getTime()) && d <= (now || new Date());
+  // new Date('YYYY-MM-DD') is UTC midnight -- 7pm the evening before in
+  // New York, so a PO flipped to Arrived a day early. A date-only value is
+  // local midnight; a value with a clock time keeps its time.
+  const d = /T\d/.test(trg) ? new Date(trg) : _poDate(trg);
+  return !!d && !isNaN(d.getTime()) && d <= (now || new Date());
+}
+
+// True when a stored date's calendar day is before today (local).
+function _isPastDay(s, now) {
+  const d = _poDate(s);
+  if (!d) return false;
+  now = now || new Date();
+  return d < new Date(now.getFullYear(), now.getMonth(), now.getDate());
 }
 
 function _poState(g, now, trustServer) {
@@ -3127,7 +3109,7 @@ function _poBakedNoteHtml(g) {
   const dates = p.dates || [];
   const last = p.last_date || dates[dates.length - 1] || '';
   const more = dates.length > 1 ? ` (+${dates.length - 1} day${dates.length === 2 ? '' : 's'})` : '';
-  const tip = escAttr('Daily Production: ' + dates.join(', ') + ((p.lots || []).length ? '\nLots: ' + p.lots.join(', ') : ''));
+  const tip = escHtml('Daily Production: ' + dates.join(', ') + ((p.lots || []).length ? '\nLots: ' + p.lots.join(', ') : ''));
   return `<div title="${tip}" style="font-size:11px;color:var(--muted);cursor:help">Baked ${last ? formatDate(last) : ''}${more} &middot; ${(Number(p.baked_cs) || 0).toFixed(0)} cs</div>`;
 }
 
@@ -3142,7 +3124,7 @@ function _poItemsCellHtml(g) {
     ? ` · <span style="color:var(--muted)">+${sortedLines.length - 4} more</span>` : '';
   const tipText = sortedLines.map(L =>
     `${L.variety}: ${(Number(L.qty) || 0).toFixed(0)} ${L.unit || 'cs'}`).join('\n');
-  return `<td title="${escAttr(tipText)}" style="font-size:12px">
+  return `<td title="${escHtml(tipText)}" style="font-size:12px">
         <div>${head}${more}</div>
         <div style="color:var(--muted);font-size:11px">${sortedLines.length} item${sortedLines.length === 1 ? '' : 's'}</div>
       </td>`;
@@ -3172,7 +3154,7 @@ function _poItemsCellEditableHtml(g) {
     return `<div style="display:flex;align-items:center;gap:5px;margin:2px 0">
         <span style="font-size:11px;min-width:104px">${escHtml(L.variety)}</span>
         <input type="number" min="0" step="1" class="arrived-qty-input"
-               data-po="${po}" data-key="${escAttr(L.item_key)}" value="${qty}"
+               data-po="${escHtml(g.po_number || '')}" data-key="${escHtml(L.item_key)}" value="${qty}"
                style="width:64px;font-size:11px;padding:2px 4px" />
         <span style="font-size:10px;color:var(--muted)">${escHtml(L.unit || 'cs')}</span>
       </div>`;
@@ -3184,6 +3166,98 @@ function _poItemsCellEditableHtml(g) {
     </td>`;
 }
 
+// The PO write endpoints answer two "are you sure?" refusals that the
+// operator can settle on the spot rather than see as a failed save:
+//   409 {freight_verified}  the PO is backed by a Lineage freight invoice;
+//                           re-send with override_freight + a reason.
+//   400 {needs_force}       a date looks like a typo (wrong year, arrival
+//                           before ship); re-send with force once confirmed.
+// Reason and confirm use prompt()/confirm(), like onArrivedPoAdjust's
+// freight override. Returns the success body, or null when the operator
+// backed out (already told). Any other refusal is thrown as the ApiError;
+// hooks.onNeedsArrivalDate(body) takes a 400 {needs_arrival_date} instead.
+async function _poWriteWithConfirms(url, body, hooks = {}) {
+  let payload = Object.assign({}, body);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try {
+      return await api(url, 'POST', payload);
+    } catch (e) {
+      const b = e && !e.silent && e.body;
+      if (!b || typeof b !== 'object') throw e;
+      if (b.freight_verified && !payload.override_freight) {
+        const reason = _askFreightOverrideReason(b);
+        if (!reason) {
+          toast('Not saved — a freight-verified PO needs a reason to override.', 'info');
+          return null;
+        }
+        payload = Object.assign({}, payload, { override_freight: true, reason });
+        continue;
+      }
+      if (b.needs_force && !payload.force) {
+        if (!confirm(_saveAnywayText(b))) {
+          toast('Not saved — check the date and try again.', 'info');
+          return null;
+        }
+        payload = Object.assign({}, payload, { force: true });
+        continue;
+      }
+      if (b.needs_arrival_date && hooks.onNeedsArrivalDate) {
+        hooks.onNeedsArrivalDate(b);
+        return null;
+      }
+      throw e;
+    }
+  }
+  throw new ApiError('The server kept refusing the save.', 0, null);
+}
+
+function _askFreightOverrideReason(b) {
+  const why = (b && b.error) || 'This PO is verified by a Lineage freight invoice.';
+  const reason = prompt(why + '\n\nWhy are you overriding it? (recorded on the PO)');
+  return (reason && reason.trim()) || '';
+}
+
+// The warnings behind a needs_force refusal, one per line: `warnings` when
+// the server lists them, else its `error`.
+function _poWarningList(b) {
+  const w = (b && Array.isArray(b.warnings)) ? b.warnings.filter(Boolean).map(String) : [];
+  if (w.length) return w;
+  return (b && b.error) ? [String(b.error)] : [];
+}
+
+function _saveAnywayText(b) {
+  const lines = _poWarningList(b).map(w => '• ' + w).join('\n');
+  return 'This date looks unusual:\n\n' + (lines || '• (no detail)') +
+    '\n\nSave anyway?';
+}
+
+// Warnings on a SUCCESSFUL write (e.g. on-hand stopped at 0): the save
+// happened, but the operator has something to reconcile.
+function _toastPoWarnings(warnings) {
+  const w = Array.isArray(warnings) ? warnings.filter(Boolean) : [];
+  if (w.length) toast('Heads up: ' + w.join(' • '), 'warn');
+}
+
+// Point the operator at the Modify-PO arrival date after a set-status
+// refusal: show it, highlight it, focus it.
+function _flagModifyArrivalDate(b) {
+  const grp = document.getElementById('modify-po-arrival-group');
+  if (grp) grp.style.display = '';
+  const el = document.getElementById('modify-po-arrival');
+  if (el) {
+    el.classList.add('field-needs-attention');
+    el.setAttribute('aria-invalid', 'true');
+    el.addEventListener('input', function clear() {
+      el.classList.remove('field-needs-attention');
+      el.removeAttribute('aria-invalid');
+      el.removeEventListener('input', clear);
+    });
+    try { el.focus(); } catch (_) { /* hidden in some layouts */ }
+  }
+  toast(((b && b.error) || 'Marking this PO Arrived needs its arrival date.') +
+    ' Enter the arrival date, then Save.', 'error');
+}
+
 // POST one adjustment and report what actually moved. The response separates
 // on-hand movement from record-only corrections, because "I changed the number
 // and nothing moved" is correct behaviour when a count already superseded the
@@ -3191,19 +3265,16 @@ function _poItemsCellEditableHtml(g) {
 async function _postArrivedAdjust(payload) {
   let r;
   try {
-    // raw: this caller reads `freight_verified` out of a refused reply.
-    r = await api('/api/pos/arrived/adjust', 'POST', payload, { raw: true });
+    // A freight-verified ship date asks for a reason, an implausible date
+    // asks "Save anyway?" -- both answered here and re-sent.
+    r = await _poWriteWithConfirms('/api/pos/arrived/adjust', payload);
   } catch (e) {
     if (e && e.silent) return null;
     toast('Adjust failed: ' + errText(e), 'error');
+    await loadPendingPOs();
     return null;
   }
-  if (!r || !r.ok) {
-    if (r && r.freight_verified) {
-      toast('Ship date is freight-verified — confirm the override to change it', 'error');
-    } else {
-      toast('Adjust failed: ' + ((r && r.error) || 'unknown'), 'error');
-    }
+  if (!r) {                    // operator backed out: put the inputs back
     await loadPendingPOs();
     return null;
   }
@@ -3221,9 +3292,62 @@ async function _postArrivedAdjust(payload) {
     msg += ' — no on-hand change';
   }
   toast(msg);
+  _toastPoWarnings(r.warnings);
   await loadPendingPOs();
   loadDashboard();
   return r;
+}
+
+// A PO date <input> saves on blur or Enter only -- never on `change`.
+// Chromium fires `change` for every keyboard edit that forms a valid date,
+// so typing "2026" into the year posted 0002, 0020, 0202 ... and the
+// re-render after each save yanked the box out from under the cursor.
+// Escape puts the stored value back. `commitJs` is an inline JS function
+// expression taking the new value, e.g. "v => onShipDateChange('PO1', v)".
+function _poDateInputHtml(iso, title, commitJs, allowEmpty) {
+  const v = escHtml(iso || '');
+  return `<input type="date" class="ship-date-input" value="${v}" data-orig="${v}"`
+    + (allowEmpty ? ' data-allow-empty="1"' : '')
+    + (title ? ` title="${escHtml(title)}"` : '')
+    + ` onclick="try{this.showPicker()}catch(e){}"`
+    + ` onkeydown="if(event.key==='Enter'){event.preventDefault();this.blur();}else if(event.key==='Escape'){this.value=this.dataset.orig||'';this.blur();}"`
+    + ` onblur="_commitPoDateInput(this, ${commitJs})" />`;
+}
+
+// A typed PO date has to land in 2020 .. next year. Anything else is a
+// half-typed year (0202) or a typo (2062) -- refuse it before it reaches
+// the server, where it would move on-hand.
+function _poDateYearOk(iso, now) {
+  const m = String(iso || '').match(/^(\d{4})-\d{2}-\d{2}$/);
+  if (!m) return false;
+  const y = Number(m[1]);
+  return y >= 2020 && y <= (now || new Date()).getFullYear() + 1;
+}
+
+// Returns true when `commit` was called. Skips an unchanged value, and
+// refuses an out-of-range year with a toast (restoring the stored value).
+function _commitPoDateInput(el, commit, now) {
+  if (!el) return false;
+  const v = el.value || '';
+  const orig = el.dataset.orig || '';
+  if (v === orig) return false;
+  // A half-typed date reads as '' with validity.badInput; an empty box is
+  // only a "clear" where clearing is allowed (an open PO's ship date).
+  const bad = el.validity && el.validity.badInput;
+  if (bad || (!v && el.dataset.allowEmpty !== '1')) {
+    if (bad) toast('That date is incomplete. Not saved.', 'error');
+    el.value = orig;
+    return false;
+  }
+  if (v && !_poDateYearOk(v, now)) {
+    const maxY = (now || new Date()).getFullYear() + 1;
+    toast(`${formatDate(v) || v} is not a real PO date (year must be 2020\u2013${maxY}). Not saved.`, 'error');
+    el.value = orig;
+    return false;
+  }
+  el.dataset.orig = v;     // a second blur must not post it again
+  commit(v);
+  return true;
 }
 
 async function onArrivedPoAdjust(po, field, value, shipVerified) {
@@ -3288,7 +3412,7 @@ function _unmatchedDateHtml(d) {
   return notes.map(n => {
     const who = String(n.sender || '').split('@')[0];
     const when = n.sent ? formatDate(String(n.sent).slice(0, 10)) : '';
-    const tip = escAttr(`"${n.quote}" — ${n.sender || ''}${n.subject ? ' · ' + n.subject : ''}. No PO # in the reply; labeled "PO ? - needs review" in Outlook.`);
+    const tip = escHtml(`"${n.quote}" — ${n.sender || ''}${n.subject ? ' · ' + n.subject : ''}. No PO # in the reply; labeled "PO ? - needs review" in Outlook.`);
     return `<div title="${tip}" style="font-size:11px;white-space:normal;line-height:1.3;cursor:help;color:#9A6B00;font-weight:600">&#9888; Date with no PO #: &ldquo;${escHtml(n.quote)}&rdquo; (${escHtml(who)}${when ? ', ' + when : ''}) &middot; which order?</div>`;
   }).join('');
 }
@@ -3296,7 +3420,7 @@ function _unmatchedDateHtml(d) {
 function _deliveryStatusHtml(d) {
   const q = (d.last_event && d.last_event.quote) ? d.last_event.quote : '';
   const who = (d.last_event && d.last_event.sender) ? d.last_event.sender : '';
-  const tip = escAttr(q ? `"${q}" (${who})` : `${d.carrier || 'Lineage'} delivery tracking`);
+  const tip = escHtml(q ? `"${q}" (${who})` : `${d.carrier || 'Lineage'} delivery tracking`);
   const st = 'font-size:11px;white-space:normal;line-height:1.3;cursor:help';
   if (d.status === 'delivered' && d.awaiting_final) {
     // Delivered on a third-party carrier's word (counts as arrived); Lineage still to confirm
@@ -3340,7 +3464,7 @@ function _arrivalEstimateNoteHtml(g, state) {
   const basis = g.transit_basis || '';
   const label = (d === null || d === undefined) ? 'est.' : `est. &middot; ${d}-day transit`;
   const learned = /^avg of/.test(basis);
-  const tip = escAttr('Ship date + ' + (d === null || d === undefined ? '?' : d) + ' days: '
+  const tip = escHtml('Ship date + ' + (d === null || d === undefined ? '?' : d) + ' days: '
     + (basis || 'default transit') + '. See Freight > Lead Times.');
   return `<div title="${tip}" style="font-size:11px;color:var(--muted);cursor:help">${label}${learned ? '' : ' (default)'}</div>`;
 }
@@ -3383,10 +3507,10 @@ function _pendingRowHtml(g, now) {
   const poAttr = escAttr(g.po_number || '');
   let shipCell;
   if (editable && editing) {
-    const onChange = invArrived
-      ? `onArrivedPoAdjust('${poAttr}', 'ship_date', this.value, ${shipVerified ? 'true' : 'false'})`
-      : `onShipDateChange('${poAttr}', this.value, '${escAttr(source)}')`;
-    shipCell = `<input type="date" class="ship-date-input" value="${escAttr(shipISO)}" onclick="try{this.showPicker()}catch(e){}" onchange="${onChange}" />`
+    const commitJs = invArrived
+      ? `v => onArrivedPoAdjust('${poAttr}', 'ship_date', v, ${shipVerified ? 'true' : 'false'})`
+      : `v => onShipDateChange('${poAttr}', v, '${escAttr(source)}')`;
+    shipCell = _poDateInputHtml(shipISO, '', commitJs, !invArrived)
       + (shipVerified ? _shipVerifiedMark() : '');
   } else {
     shipCell = shipISO
@@ -3399,7 +3523,8 @@ function _pendingRowHtml(g, now) {
   let arrivalCell = arrival + _deliveryNoteHtml(g) + _arrivalEstimateNoteHtml(g, state);
   if (invArrived && editing) {
     const arrISO = (g.arrival_date || '').slice(0, 10);
-    arrivalCell = `<input type="date" class="ship-date-input" value="${escAttr(arrISO)}" title="The date the truck actually landed" onclick="try{this.showPicker()}catch(e){}" onchange="onArrivedPoAdjust('${poAttr}', 'arrival_date', this.value, false)" />`;
+    arrivalCell = _poDateInputHtml(arrISO, 'The date the truck actually landed',
+      `v => onArrivedPoAdjust('${poAttr}', 'arrival_date', v, false)`);
   }
   const itemsCell = (invArrived && editing)
     ? _poItemsCellEditableHtml(g)
@@ -3659,8 +3784,7 @@ function onModifyStatusChange() {
   const showArrival = !isCW && status === 'arrived' && !info.rolled;
   if (arrGroup) arrGroup.style.display = showArrival ? '' : 'none';
   if (arrInput && showArrival && !arrInput.value) {
-    const d = new Date();
-    arrInput.value = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+    arrInput.value = _localISODate();
   }
   const shipInput = document.getElementById('modify-po-ship');
   const note = document.getElementById('modify-po-ship-note');
@@ -3688,6 +3812,8 @@ async function _saveModifyPO() {
   const isCWpo = info.source === 'chefs_warehouse';
   let changed = false;
   let movedMsg = '';
+  const notes = [];
+  const warnings = [];
   try {
     const arrivalEl = document.getElementById('modify-po-arrival');
     const arrivalDate = (!isCWpo && newStatus === 'arrived' && !info.rolled && arrivalEl) ? (arrivalEl.value || '') : '';
@@ -3695,8 +3821,12 @@ async function _saveModifyPO() {
     if ((newStatus || '') !== (info.override || '') || arrivalDate || unrolling) {
       const body = { po_number: po, status: newStatus };
       if (arrivalDate) body.arrival_date = arrivalDate;
-      const sr = await api('/api/pending/set-status', 'POST', body);
-      if (sr && sr.ok === false) { toast('Save failed: ' + (sr.error || 'unknown'), 'error'); return; }
+      // A freight / typo-date refusal is settled in place; a missing
+      // arrival date points at the field. Any other refusal lands in the
+      // catch below. null = not saved, modal stays open.
+      const sr = await _poWriteWithConfirms('/api/pending/set-status', body,
+        { onNeedsArrivalDate: _flagModifyArrivalDate });
+      if (!sr) return;
       changed = true;
       const mb = sr && sr.moved_back_on_order;
       if (mb) {
@@ -3704,15 +3834,24 @@ async function _saveModifyPO() {
         movedMsg = ` \u2014 moved back on order (${Number(mb.cs).toFixed(0)} cs` +
           (Number(mb.onhand_removed_cs) ? `, on-hand \u2212${Number(mb.onhand_removed_cs).toFixed(0)} cs)` : ', on-hand unchanged: a count already covers it)');
       } else if (sr && sr.arrival_stamped_lines) {
-        movedMsg = ` \u2014 arrival ${formatDate(sr.arrival_date)} recorded; on-hand updates now`;
+        movedMsg = sr.arrival_confirmed === false
+          ? ` \u2014 expected arrival ${formatDate(sr.arrival_date)} recorded; stays on order until then`
+          : ` \u2014 arrival ${formatDate(sr.arrival_date)} recorded; on-hand updates now`;
       }
+      if (sr && sr.arrival_confirmed === false && sr.note) notes.push(sr.note);
+      if (mb && mb.warnings) warnings.push(...mb.warnings);
     }
     if (!verified && !invArrived && (newShip || '') !== (info.ship_date || '')) {
       const isCW = info.source === 'chefs_warehouse';
-      const r = await api(isCW ? '/api/chefs-warehouse/ship-date' : '/api/on-order/ship-date', 'POST',
+      const r = await _poWriteWithConfirms(isCW ? '/api/chefs-warehouse/ship-date' : '/api/on-order/ship-date',
                 isCW ? { po_number: po, ship_date: newShip || '' }
                      : { po_number: po, ship_date: newShip || null });
-      if (!isCW && r && r.entries_updated === 0) {
+      if (!r) {
+        // Backed out of the ship date; a status saved above still stands.
+        if (changed) { await loadPendingPOs(); loadDashboard(); }
+        return;
+      }
+      if (!isCW && r.entries_updated === 0) {
         toast(`No pending lines for PO ${po} \u2014 ship date unchanged (it may have already arrived; use Reopen).`, 'error');
       } else {
         changed = true;
@@ -3726,6 +3865,8 @@ async function _saveModifyPO() {
     return;
   }
   toast(changed ? `Updated PO ${po}${movedMsg}` : `No changes for PO ${po}`);
+  notes.forEach(n => toast(n.charAt(0).toUpperCase() + n.slice(1), 'info'));
+  _toastPoWarnings(warnings);
   closeModal('modify-po-modal');
   await loadPendingPOs();
   loadDashboard();
@@ -3986,7 +4127,7 @@ async function loadFreightLeadTimes() {
     dbody.innerHTML = dels.map(d => {
       const ev = d.evidence || {};
       const who = escHtml((ev.sender || '').split('@')[0] || '');
-      const quote = escAttr(ev.quote || '');
+      const quote = escHtml(ev.quote || '');
       const mates = (d.shipment_pos || []).filter(p => p !== d.po_number);
       const truck = mates.length
         ? `<div style="font-family:inherit;font-size:11px;color:var(--muted)">same truck as ${escHtml(mates.join(', '))}</div>` : '';
@@ -4034,20 +4175,24 @@ async function loadFreightLeadTimes() {
   });
 }
 
+let _freightSeq = 0;
 async function loadFreight() {
+  const seq = ++_freightSeq;
   const params = new URLSearchParams();
   if (_freightRangeDays > 0) {
     const since = new Date();
     since.setDate(since.getDate() - _freightRangeDays);
-    params.set("since", since.toISOString().slice(0, 10));
+    params.set("since", _localISODate(since));
   }
   let payload;
   try {
     payload = await api("/api/freight/invoices?" + params.toString());
   } catch (err) {
+    if (seq !== _freightSeq) return;
     toast("Failed to load freight: " + err.message, 'error');
     return;
   }
+  if (seq !== _freightSeq) return;   // an older range answered late
   _freightAllInvoices = payload.invoices || [];
   _freightSummary     = payload.summary || {};
   // Populate the DC filter dropdown from the unfiltered set so users
@@ -4406,11 +4551,15 @@ async function _loadProduction(soft) {
   prodPoLookup = _buildProdPoLookup((ledger && ledger.pos) || []);
 
   // Populate warehouse filter from the records actually present
+  // Rebuilt on every load (it used to fill once, so a warehouse whose first
+  // sheet arrived later never appeared); the current pick is kept if present.
   const wSel = document.getElementById('prod-filter-warehouse');
   const presentWh = Array.from(new Set(records.map(r => r.warehouse).filter(Boolean))).sort();
-  if (wSel.options.length <= 1 + presentWh.length - 1) {
+  if (wSel) {
+    const cur = wSel.value;
     wSel.innerHTML = '<option value="">All</option>' +
-      presentWh.map(w => `<option>${escHtml(w)}</option>`).join('');
+      presentWh.map(w => `<option value="${escHtml(w)}">${escHtml(w)}</option>`).join('');
+    wSel.value = presentWh.includes(cur) ? cur : '';
   }
 
   // Wire sort click handlers once
@@ -4426,8 +4575,11 @@ async function _loadProduction(soft) {
   await loadProductionSummary();
 }
 
+let _prodSummarySeq = 0;
 async function loadProductionSummary() {
+  const seq = ++_prodSummarySeq;
   const data = await api('/api/production/summary?period=' + encodeURIComponent(prodPeriod));
+  if (seq !== _prodSummarySeq) return;   // a newer period was picked meanwhile
   renderProductionSummary(data);
   renderProductionHealth('production', data.health || null);
 }
@@ -4559,7 +4711,7 @@ function renderProductionSummary(data) {
   const _pagedBuckets = buckets.slice(_sliceStart, _sliceEnd);
   _updateProdSummaryPager(_sliceStart + 1, _sliceEnd, _totalBuckets);
 
-  const todayISO = new Date().toISOString().slice(0, 10);
+  const todayISO = _localISODate();
   tbody.innerHTML = _pagedBuckets.map(b => {
     const dist = Object.entries(b.by_distributor || {})
       .sort((x, y) => y[1] - x[1])
@@ -4580,7 +4732,7 @@ function renderProductionSummary(data) {
     const end   = new Date(b.end   + 'T00:00:00');
     const expected = [];
     for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
-      const iso = d.toISOString().slice(0, 10);
+      const iso = _localISODate(d);
       if (iso > todayISO) break;
       if (d.getDay() === 0) continue;  // 0 = Sunday
       expected.push(iso);
@@ -4624,12 +4776,12 @@ function _prodSortValue(r, key) {
 function _prodPoConflictHtml(r) {
   const c = r && r.po_conflict;
   if (c) {
-    return `<div><span class="badge badge-red" style="font-size:10px" title="${escAttr('The PDF header says PO ' + (c.body || '?') + ' but the subject says PO ' + (c.subject || '?') + '. Neither or both are in the PO ledger, so the header PO is kept. Check which is right.')}">PO conflict: subject ${escHtml(c.subject || '')}</span></div>`;
+    return `<div><span class="badge badge-red" style="font-size:10px" title="${escHtml('The PDF header says PO ' + (c.body || '?') + ' but the subject says PO ' + (c.subject || '?') + '. Neither or both are in the PO ledger, so the header PO is kept. Check which is right.')}">PO conflict: subject ${escHtml(c.subject || '')}</span></div>`;
   }
   const v = r && r.po_resolved;
   if (v && v.chosen) {
     const other = (v.chosen === v.body) ? v.subject : v.body;
-    return `<div style="font-size:10px;color:var(--muted)" title="${escAttr('Header PO ' + (v.body || '?') + ' vs subject PO ' + (v.subject || '?') + ': used the one in the PO ledger.')}">not ${escHtml(other || '')}</div>`;
+    return `<div style="font-size:10px;color:var(--muted)" title="${escHtml('Header PO ' + (v.body || '?') + ' vs subject PO ' + (v.subject || '?') + ': used the one in the PO ledger.')}">not ${escHtml(other || '')}</div>`;
   }
   return '';
 }
@@ -4673,7 +4825,7 @@ function renderProductionDetail() {
 
   if (rows.length === 0) {
     tbody.innerHTML = '<tr><td colspan="10" class="empty">No production records match this filter.</td></tr>';
-    updateSortIndicators('pending-tbody');
+    updateSortIndicators('prod-tbody');
     _updateProdPager(0, 0, 0);
     return;
   }
@@ -4689,14 +4841,14 @@ function renderProductionDetail() {
   _updateProdPager(sliceStart + 1, sliceEnd, totalRows);
 
   tbody.innerHTML = rows.map(r => {
-    const lines = (r.lines || []).slice().sort((a, b) => a.variety.localeCompare(b.variety));
+    const lines = (r.lines || []).slice().sort((a, b) => (a.variety || '').localeCompare(b.variety || ''));
     const head = lines.slice(0, 4).map(L =>
-      `${escHtml(L.variety)}&nbsp;<span style="color:var(--muted)">${L.cs_count}</span>`
+      `${escHtml(L.variety || '?')}&nbsp;<span style="color:var(--muted)">${L.cs_count}</span>`
     ).join(' · ');
     const more = lines.length > 4 ? ` · <span style="color:var(--muted)">+${lines.length - 4} more</span>` : '';
     const tipText = lines.map(L => {
       const lot = L.lot_number ? `  [lot ${L.lot_number}]` : '';
-      return `${L.variety}: ${L.cs_count} cs${lot}`;
+      return `${L.variety || '?'}: ${L.cs_count} cs${lot}`;
     }).join('\n');
     const errBadge = r.parse_error
       ? '<div style="color:var(--warning,#c00);font-size:11px;margin-top:2px">PDF needs re-scan</div>'
@@ -4717,7 +4869,7 @@ function renderProductionDetail() {
         ? formatDate(linked.arrival_date)
         : '<span style="color:var(--muted)">—</span>';
       const trigger = linked.arrival_date || linked.eta;
-      const overdue = trigger && new Date(trigger) < new Date();
+      const overdue = !!trigger && _isPastDay(trigger);
       if (linked.status === 'arrived') {
         statusCell = `<span class="badge badge-green" style="font-size:10px">Arrived</span>`;
       } else if (linked.status === 'canceled' || linked.status === 'cancelled') {
@@ -4745,7 +4897,7 @@ function renderProductionDetail() {
       <td>${escHtml(r.warehouse || '')}${r.warehouse_raw && r.warehouse_raw !== r.warehouse ? ` <span style="color:var(--muted);font-size:11px">(${escHtml(r.warehouse_raw)})</span>` : ''}</td>
       <td>${distributorBadge(r.distributor || '')}</td>
       <td style="font-family:ui-monospace,monospace;font-size:12px">${escHtml(r.po_number || '—')}${_prodPoConflictHtml(r)}</td>
-      <td title="${escAttr(tipText)}" style="font-size:12px">
+      <td title="${escHtml(tipText)}" style="font-size:12px">
         <div>${head}${more}${errBadge}</div>
         <div style="color:var(--muted);font-size:11px">${lines.length} item${lines.length === 1 ? '' : 's'}</div>
       </td>
@@ -4791,20 +4943,17 @@ async function onShipDateChange(poNumber, shipDate, source) {
     const payload = isCW
       ? { po_number: poNumber, ship_date: shipDate || '' }
       : { po_number: poNumber, ship_date: shipDate || null };
-    const r = await api(endpoint, 'POST', payload);
-    if (r && r.ok) {
-      const est = (shipDate && r.arrival_date && r.transit_days)
-        ? ` \u2014 arrival est. ${formatDate(r.arrival_date)} (${r.transit_days}-day transit)` : '';
-      if (isCW) {
-        toast(`Ship date ${shipDate || 'cleared'} for CW PO ${poNumber}${est}`);
-      } else {
-        toast(`Ship date ${shipDate || 'cleared'} for PO ${poNumber} (${r.entries_updated} line${r.entries_updated === 1 ? '' : 's'})${est}`);
-      }
-      loadPendingPOs();
+    // api() throws on ok:false / non-2xx, so reaching here means it saved.
+    const r = (await api(endpoint, 'POST', payload)) || {};
+    const est = (shipDate && r.arrival_date && r.transit_days)
+      ? ` \u2014 arrival est. ${formatDate(r.arrival_date)} (${r.transit_days}-day transit)` : '';
+    if (isCW) {
+      toast(`Ship date ${shipDate || 'cleared'} for CW PO ${poNumber}${est}`);
     } else {
-      toast('Failed to update ship date'
-            + (r && r.error ? ': ' + r.error : ''), 'error');
+      const n = Number(r.entries_updated) || 0;
+      toast(`Ship date ${shipDate || 'cleared'} for PO ${poNumber} (${n} line${n === 1 ? '' : 's'})${est}`);
     }
+    loadPendingPOs();
   } catch (exc) {
     if (exc && exc.silent) return;
     toast('Ship date was NOT saved: ' + errText(exc), 'error');
@@ -4929,6 +5078,7 @@ function resetTraceabilityFilters() {
   document.getElementById('trace-filter-distributor').value = '';
   runTraceabilitySearch();
 }
+let _traceSeq = 0;
 async function runTraceabilitySearch() {
   const qs = new URLSearchParams();
   const from = document.getElementById('trace-filter-from').value;
@@ -4943,14 +5093,17 @@ async function runTraceabilitySearch() {
   if (mfg)  qs.set('mfg_code', mfg);
   if (wh)   qs.set('warehouse', wh);
   if (dist) qs.set('distributor', dist);
+  const seq = ++_traceSeq;
   let res;
   try {
     res = await api('/api/traceability/search?' + qs.toString());
   } catch (e) {
+    if (seq !== _traceSeq) return;
     document.getElementById('trace-results-container').innerHTML =
       `<div class="empty" style="padding:24px;color:var(--red)">Search failed: ${escHtml(errText(e))}</div>`;
     return;
   }
+  if (seq !== _traceSeq) return;   // an older search answered late
   _traceLastResults = res.records || [];
   tracePage = 0;
   renderTraceResults();
@@ -4961,7 +5114,7 @@ function _poStatusBadge(status, ship, arrival, eta) {
   if (status === 'arrived')  return '<span class="badge badge-green">arrived</span>';
   if (status === 'pending') {
     const trig = arrival || eta;
-    const overdue = trig && new Date(trig) < new Date();
+    const overdue = !!trig && _isPastDay(trig);
     if (overdue) return '<span class="badge badge-red">overdue</span>';
     if (ship)    return '<span class="badge badge-blue">in transit</span>';
     return '<span class="badge badge-yellow">open</span>';
@@ -5064,7 +5217,7 @@ let _toastSalesLocationsLoaded = false;
 // containing this date. Seeded to today's date on first declaration so
 // the initial page load renders one bucket (the current week/month)
 // rather than the most-recent-N-with-data view.
-let toastSalesAnchor = new Date().toISOString().slice(0, 10);
+let toastSalesAnchor = _localISODate();
 function setToastSalesPeriod(p) {
   toastSalesPeriod = p;
   ['week','month'].forEach(m => {
@@ -5080,7 +5233,7 @@ function shiftToastSalesOffset(delta) {
   const d = _toastSalesRef();
   if (toastSalesPeriod === 'week') d.setDate(d.getDate() + 7 * delta);
   else d.setMonth(d.getMonth() + delta);
-  toastSalesAnchor = d.toISOString().slice(0, 10);
+  toastSalesAnchor = _localISODate(d);
   const inp = document.getElementById('toast-sales-date');
   if (inp) inp.value = toastSalesAnchor;
   loadToastSales();
@@ -5090,7 +5243,7 @@ function resetToastSalesOffset() {
   // bucket containing today (one week or month, not the historical
   // tail). Previously this cleared the anchor and showed multiple
   // buckets.
-  toastSalesAnchor = new Date().toISOString().slice(0, 10);
+  toastSalesAnchor = _localISODate();
   const inp = document.getElementById('toast-sales-date');
   if (inp) inp.value = toastSalesAnchor;
   loadToastSales();
@@ -5129,8 +5282,11 @@ function refreshToastSales() {
   return withBusy('toast-sales-refresh', () => loadToastSales(true));
 }
 
+let _toastSalesSeq = 0;
 async function loadToastSales(live) {
+  const seq = ++_toastSalesSeq;
   await ensureToastLocationDropdown();
+  if (seq !== _toastSalesSeq) return;
   const loc = document.getElementById('toast-sales-location').value;
   const qs = new URLSearchParams();
   qs.set('period', toastSalesPeriod);
@@ -5149,6 +5305,7 @@ async function loadToastSales(live) {
   try {
     res = await api('/api/report/toast-sales?' + qs.toString());
   } catch (e) {
+    if (seq !== _toastSalesSeq) return;
     if (e && e.silent) return;
     if (subtitle) {
       subtitle.innerHTML = `<span style="color:var(--red);font-weight:600">Could not ${live ? 'refresh from Toast' : 'load Toast sales'}: ${escHtml(errText(e))}</span>`
@@ -5160,6 +5317,9 @@ async function loadToastSales(live) {
     }
     return;
   }
+  // A slow live pull (up to 30s) or an earlier period must not paint over
+  // whatever the user picked after it.
+  if (seq !== _toastSalesSeq) return;
   const buckets = (res && res.buckets) || [];
   const fetchMeta = (res && res.fetch) || {};
   const store = (res && res.store) || {};
@@ -5615,7 +5775,7 @@ function renderCountedCell(i) {
     if (c.usage_4w !== undefined && c.usage_4w !== null) tip += `\nCounts show ~${_insNum(c.usage_4w)} cs/wk used over the last ~${Math.round((c.usage_4w_days || 0) / 7)} wk, vs ${_insNum(c.weekly_usage)} cs/wk forecast.`;
     if (c.unexplained_rise) tip += `\nStock rose ${_insNum(c.unexplained_rise)} cs since the previous count with no delivery on record.`;
   }
-  return `<span title="${escAttr(tip)}" style="cursor:help">${_insNum(counted, 0)}</span>`
+  return `<span title="${escHtml(tip)}" style="cursor:help">${_insNum(counted, 0)}</span>`
     + ` <span style="color:var(--muted);font-size:11px">${_insMd(i.last_count_at)}</span>`
     + _ccBadge(c, true);
 }
@@ -5628,7 +5788,7 @@ function renderWarehouseInsightChips(warehouse) {
   if (cw && cw.flag) {
     const v = Number(cw.net_variance) || 0;
     const tip = (cw.hints || []).join('\n\n');
-    h += ` <span class="wh-fresh ${v >= 0 ? '' : 'wh-fresh-red'}" style="${v >= 0 ? 'background:rgba(240,179,35,.16);color:#8a6400;' : ''}cursor:help" title="${escAttr(tip)}" onclick="document.getElementById('countcheck-card').scrollIntoView({behavior:'smooth'})">Count ${_insMd(cw.count_at)}: ${v >= 0 ? '+' : '−'}${_insNum(Math.abs(v))} cs vs projected</span>`;
+    h += ` <span class="wh-fresh ${v >= 0 ? '' : 'wh-fresh-red'}" style="${v >= 0 ? 'background:rgba(240,179,35,.16);color:#8a6400;' : ''}cursor:help" title="${escHtml(tip)}" onclick="document.getElementById('countcheck-card').scrollIntoView({behavior:'smooth'})">Count ${_insMd(cw.count_at)}: ${v >= 0 ? '+' : '−'}${_insNum(Math.abs(v))} cs vs projected</span>`;
   }
   const rw = ((ins.orders || {}).warehouses || []).find(w => w.warehouse === warehouse);
   if (rw && (rw.short_count || rw.order_now)) {
@@ -5717,7 +5877,9 @@ function _dayLabel(iso) {
 }
 function _pct(v) { return (v === null || v === undefined) ? '&mdash;' : `${v > 0 ? '+' : ''}${v}%`; }
 
+let _orderPlanSeq = 0;
 async function loadOrderPlan() {
+  const seq = ++_orderPlanSeq;
   const basisEl = document.getElementById('plan-basis');
   const basis = (basisEl && basisEl.value) || 'reps';
   ['plan-load', 'plan-schedule', 'plan-orders', 'plan-compare'].forEach(id => {
@@ -5727,6 +5889,7 @@ async function loadOrderPlan() {
   let r;
   try { r = await api('/api/planning/plan?basis=' + encodeURIComponent(basis)); }
   catch (e) {
+    if (seq !== _orderPlanSeq) return;   // a newer basis is loading
     if (e && e.silent) throw e;
     // Put the last good plan back (if there is one) and say it is old,
     // rather than leaving four "Loading…" boxes or a bare "unavailable".
@@ -5738,6 +5901,7 @@ async function loadOrderPlan() {
     }
     throw e;
   }
+  if (seq !== _orderPlanSeq) return;     // an older basis answered late
   _planData = r;
   const note = document.getElementById('plan-basis-note');
   if (note) {
@@ -5770,7 +5934,7 @@ function renderPlanLoad(r) {
       : (w.capacity_cs ? `${_palTxt(w.capacity_cs - w.total_cs)} pallets free` : 'no production days left');
     const tip = (w.committed_pos || []).map(p => `${p.po_number} ${p.warehouse} ${p.cs} cs (bake by ${p.bake_by})`)
       .concat((w.projected || []).map(p => `${p.now ? 'Suggested now' : 'Projected'}: ${p.warehouse} ${p.cs} cs (order ${p.order_date}, bake by ${p.bake_by})`)).join('\n');
-    return `<tr title="${escAttr(tip)}">
+    return `<tr title="${escHtml(tip)}">
       <td style="white-space:nowrap">${_wkLabel(w.week_of)}</td>
       <td style="text-align:right">${_palTxt(w.capacity_cs)}</td>
       <td style="text-align:right">${w.committed_cs ? _palTxt(w.committed_cs) : '&mdash;'}</td>
@@ -5810,7 +5974,7 @@ function renderPlanSchedule(r) {
         <td style="white-space:nowrap">${_dayLabel(d.date)}</td>
         <td style="text-align:right;font-weight:600">${d.pallets ? Number(d.pallets).toFixed(1) : '&mdash;'}</td>
         <td><div class="load-bar" style="min-width:90px"><span style="width:${pct}%;background:${pct >= 100 ? '#B07F0E' : 'var(--green)'}"></span></div></td>
-        <td>${(d.jobs || []).map(j => `<span class="job-chip${j.kind === 'projected' ? ' proj' : ''}${lateSet.has(j.label + '|' + j.warehouse) ? ' late' : ''}" title="${escAttr('bake by ' + j.due)}">${escHtml(j.label)} &middot; ${escHtml((j.warehouse || '').split(',')[0])} &middot; ${j.cs} cs</span>`).join('') || '<span style="color:var(--muted);font-size:12px">open capacity</span>'}</td>
+        <td>${(d.jobs || []).map(j => `<span class="job-chip${j.kind === 'projected' ? ' proj' : ''}${lateSet.has(j.label + '|' + j.warehouse) ? ' late' : ''}" title="${escHtml('bake by ' + j.due)}">${escHtml(j.label)} &middot; ${escHtml((j.warehouse || '').split(',')[0])} &middot; ${j.cs} cs</span>`).join('') || '<span style="color:var(--muted);font-size:12px">open capacity</span>'}</td>
       </tr>`;
     }).join('')}</tbody></table></div>`;
 }
@@ -5868,7 +6032,7 @@ function renderPlanOrders(r) {
           <tbody>${(w.lines || []).map(l => `<tr>
             <td style="font-weight:600">${escHtml(l.variety)}${l.short ? ' <span class="badge badge-red" style="font-size:10px" title="Runs out before a PO placed today could land">short</span>' : ''}</td>
             <td style="text-align:right">${_actNum(l.theoretical)}</td>
-            <td style="text-align:right" title="${escAttr('Basis: ' + l.basis + ' · reps say ' + l.reps_weekly_usage + '/wk')}">${_actNum(l.weekly_usage)}</td>
+            <td style="text-align:right" title="${escHtml('Basis: ' + l.basis + ' · reps say ' + l.reps_weekly_usage + '/wk')}">${_actNum(l.weekly_usage)}</td>
             <td>${l.on_order ? `${_actNum(l.on_order)} cs <span style="color:var(--muted);font-size:11px">next ${_wkLabel(l.next_arrival)}</span>` : '<span style="color:var(--muted)">none</span>'}</td>
             <td style="text-align:right">${l.weeks_cover === null ? '&mdash;' : l.weeks_cover + ' wk'}</td>
             <td style="${l.short ? 'color:var(--red);font-weight:600' : ''}">${l.stockout_date ? _wkLabel(l.stockout_date) : '<span style="color:var(--muted)">&mdash;</span>'}</td>

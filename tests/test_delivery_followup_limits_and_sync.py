@@ -43,7 +43,8 @@ def _scheduled_past():
     rec, _, err = D.apply_event(rec, dict(
         SCHEDULED_1015, delivery_appt="2026-10-05T08:00:00-05:00",
         pickup_at="2026-10-02T13:00:00-04:00",
-        evidence=dict(SCHEDULED_1015["evidence"], sent="2026-10-02T14:49:57Z")),
+        evidence=dict(SCHEDULED_1015["evidence"], sent="2026-10-02T14:49:57Z",
+                      quote="Pickup 10/2, appointment 10/5/2026 8:00 AM PO # 393072B2")),
         NOW - timedelta(days=13))
     assert not err, err
     return rec
@@ -230,8 +231,10 @@ def test_untracked_pos_from_threads_freight_and_production(tmp_path, monkeypatch
     it.save_inventory({"plain bagel 4oz [usf - houston]": {
         "name": "Plain Bagel 4oz [USF - Houston]", "warehouse": "Houston, TX",
         "distributor": "US Foods",
-        "on_order": [{"po_number": "KNOWN1", "qty": 56, "eta": day(-10)},
-                     {"po_number": "1202942", "qty": 56, "eta": day(-10)}]}})
+        "on_order": [{"po_number": "KNOWN1", "qty": 56, "eta": day(-10)}]}})
+    # the split-truck base is a Chefs Warehouse PO (all-digit numbering)
+    it.save_chefs_warehouse_pos([{"po_number": "1202942", "warehouse": "Hanover, MD",
+                                  "ordered_at": day(20), "lines": []}])
     it.save_canceled_pos({"CANCELED9": {"reason": "x"}})
     it.save_po_delivery_threads({"synced_at": now.isoformat(), "not_in_tracker": [
         {"po_number": "014511763291", "request_sent": day(3) + "T15:00:00Z",

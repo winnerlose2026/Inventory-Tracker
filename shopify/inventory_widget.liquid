@@ -8,16 +8,21 @@
   1. Deploy the Flask backend from the repo (render.com / fly.io / etc.).
      Set ALLOWED_ORIGINS on the backend to your Shopify domain, e.g.
        ALLOWED_ORIGINS=https://your-store.myshopify.com,https://your-store.com
-  2. (Optional but recommended for write-mode) set INVENTORY_API_TOKEN on
-     the backend to a long random string. Without it, the widget's Use /
-     Restock / Sync buttons are open to anyone who knows the URL.
+  2. Create a READ-ONLY named key for the widget on the backend:
+       INVENTORY_API_TOKENS=shopify-view:<long random string>:read
+     (append it with a comma if INVENTORY_API_TOKENS already has entries).
   3. Replace BAGEL_API_BASE below with the backend's public URL.
   4. (Optional) Change SHOW_LOW_ONLY to true to hide healthy SKUs.
 
-  The widget runs in read-only mode until the viewer clicks "Set admin key"
-  and enters the INVENTORY_API_TOKEN value. The key is saved in the
-  browser's localStorage (per-device, per-domain) and sent as
-  X-Inventory-Token on every write. Clicking "Clear admin key" removes it.
+  The widget is READ-ONLY. It loads nothing until the viewer clicks
+  "Set view key" and pastes the read key from step 2. The key is saved in
+  the browser's localStorage (per-device, per-domain) and sent as
+  X-Inventory-Token on every request. "Clear view key" removes it.
+
+  NEVER paste the master INVENTORY_API_TOKEN (or any `full` key) here:
+  every script on the storefront domain can read localStorage, and that key
+  can change and delete stock data. The widget refuses a full-access key.
+  Use / Restock / Sync are done in the Inventory Tracker itself, signed in.
 {% endcomment %}
 
 <div id="bagel-inventory" class="bagel-inv">
@@ -28,8 +33,7 @@
     </div>
     <div class="bi-header-right">
       <div class="bi-actions">
-        <button type="button" class="bi-btn bi-btn-ghost" id="bi-auth-btn">Set admin key</button>
-        <button type="button" class="bi-btn bi-btn-primary bi-write" id="bi-sync-btn" hidden>Sync now</button>
+        <button type="button" class="bi-btn bi-btn-ghost" id="bi-auth-btn">Set view key</button>
       </div>
       <div class="bi-stats" id="bi-stats"></div>
     </div>
@@ -38,22 +42,6 @@
   <div id="bi-body"><div class="bi-empty">Loading…</div></div>
   <p class="bi-footnote" id="bi-footnote"></p>
 
-  <div class="bi-modal" id="bi-modal" hidden>
-    <div class="bi-modal-card">
-      <div class="bi-modal-title" id="bi-modal-title">Use</div>
-      <div class="bi-modal-sub" id="bi-modal-sub"></div>
-      <label class="bi-lbl">Amount
-        <input type="number" step="any" min="0" id="bi-modal-amount" class="bi-input" />
-      </label>
-      <label class="bi-lbl">Note (optional)
-        <input type="text" id="bi-modal-note" class="bi-input" placeholder="e.g. Tuesday bake" />
-      </label>
-      <div class="bi-modal-actions">
-        <button type="button" class="bi-btn bi-btn-ghost" id="bi-modal-cancel">Cancel</button>
-        <button type="button" class="bi-btn bi-btn-primary" id="bi-modal-ok">Submit</button>
-      </div>
-    </div>
-  </div>
 </div>
 
 <style>
@@ -98,17 +86,9 @@
   .bagel-inv .bi-btn-primary:hover:not(:disabled) { background: #1e40af; }
   .bagel-inv .bi-btn-ghost { background: #fff; color: #1f2a44; border-color: #cbd5e1; }
   .bagel-inv .bi-btn-ghost:hover:not(:disabled) { background: #f1f5f9; }
-  .bagel-inv .bi-btn-row { padding: 3px 8px; font-size: 11px; margin-right: 4px; }
   .bagel-inv .bi-status { padding: 10px 14px; border-radius: 6px; margin-bottom: 12px; font-size: 13px; }
   .bagel-inv .bi-status-ok { background: #dcfce7; color: #166534; }
   .bagel-inv .bi-status-err { background: #fee2e2; color: #991b1b; }
-  .bagel-inv .bi-modal { position: fixed; inset: 0; background: rgba(15, 23, 42, .45); display: flex; align-items: center; justify-content: center; z-index: 9999; }
-  .bagel-inv .bi-modal-card { background: #fff; border-radius: 10px; padding: 20px; width: 360px; max-width: 92vw; box-shadow: 0 20px 40px rgba(0,0,0,.2); }
-  .bagel-inv .bi-modal-title { font-weight: 700; font-size: 16px; margin-bottom: 4px; }
-  .bagel-inv .bi-modal-sub { color: #64748b; font-size: 12px; margin-bottom: 14px; }
-  .bagel-inv .bi-lbl { display: block; font-size: 12px; color: #334155; margin-bottom: 10px; }
-  .bagel-inv .bi-input { display: block; width: 100%; box-sizing: border-box; padding: 7px 10px; border: 1px solid #cbd5e1; border-radius: 6px; font-size: 13px; margin-top: 4px; }
-  .bagel-inv .bi-modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 6px; }
 </style>
 
 <script>
@@ -126,20 +106,7 @@
   var foot = document.getElementById('bi-footnote');
   var statusEl = document.getElementById('bi-status');
   var authBtn = document.getElementById('bi-auth-btn');
-  var syncBtn = document.getElementById('bi-sync-btn');
-  var modal = document.getElementById('bi-modal');
-  var modalTitle = document.getElementById('bi-modal-title');
-  var modalSub = document.getElementById('bi-modal-sub');
-  var modalAmount = document.getElementById('bi-modal-amount');
-  var modalNote = document.getElementById('bi-modal-note');
-  var modalOk = document.getElementById('bi-modal-ok');
-  var modalCancel = document.getElementById('bi-modal-cancel');
   if (!root) return;
-
-  // --- State -----------------------------------------------------------------
-  var writeMode = false;        // show write UI?
-  var tokenRequired = false;    // backend requires a token?
-  var modalCtx = null;          // {action, name}
 
   function getToken() { try { return localStorage.getItem(TOKEN_KEY) || ''; } catch (e) { return ''; } }
   function setToken(v) { try { if (v) localStorage.setItem(TOKEN_KEY, v); else localStorage.removeItem(TOKEN_KEY); } catch (e) {} }
@@ -166,108 +133,58 @@
   }
 
   function authHeaders() {
-    var h = { 'Content-Type': 'application/json' };
+    var h = {};
     var t = getToken();
     if (t) h['X-Inventory-Token'] = t;
     return h;
   }
 
   function refreshAuthButton() {
-    var t = getToken();
-    authBtn.textContent = t ? 'Clear admin key' : 'Set admin key';
+    authBtn.textContent = getToken() ? 'Clear view key' : 'Set view key';
   }
 
-  function applyWriteVisibility() {
-    // writeMode = backend is open, OR backend requires a token and caller has a valid one.
-    syncBtn.hidden = !writeMode;
-    var nodes = root.querySelectorAll('.bi-write');
-    for (var i = 0; i < nodes.length; i++) nodes[i].hidden = !writeMode;
-  }
-
+  // Resolves true when the stored key is a valid READ-ONLY key. A full-access
+  // key is refused and forgotten: it must never live in a storefront page.
   function checkAuth() {
+    if (!getToken()) return Promise.resolve(false);
     return fetch(BAGEL_API_BASE + '/api/auth/check', { headers: authHeaders() })
       .then(function (r) { return r.json(); })
       .then(function (j) {
-        tokenRequired = !!j.required;
-        writeMode = !!j.authorized;
-        applyWriteVisibility();
-        if (tokenRequired && !writeMode && getToken()) {
-          showStatus('Admin key rejected. Click "Clear admin key" and set it again.', 'err');
+        var scopes = (j && j.scopes) || [];
+        if (j && j.authorized || scopes.indexOf('full') >= 0) {
+          setToken('');
+          refreshAuthButton();
+          showStatus('That is a full-access key. Never paste it into a storefront page; ' +
+                     'use a read-only key from INVENTORY_API_TOKENS. The key was not saved.', 'err');
+          return false;
         }
+        if (!j || !j.token_valid || scopes.indexOf('read') < 0) {
+          showStatus('View key rejected. Click "Clear view key" and set a read-only key.', 'err');
+          return false;
+        }
+        return true;
       })
-      .catch(function () {
-        tokenRequired = false;
-        writeMode = false;
-        applyWriteVisibility();
-      });
+      .catch(function () { return false; });
   }
 
   authBtn.addEventListener('click', function () {
     if (getToken()) {
       setToken('');
       refreshAuthButton();
-      checkAuth().then(load);
-      showStatus('Admin key cleared. Widget is read-only.', 'ok');
+      body.innerHTML = '<div class="bi-empty">Set a read-only view key to load inventory.</div>';
+      showStatus('View key cleared.', 'ok');
       return;
     }
-    var v = window.prompt('Paste the INVENTORY_API_TOKEN from your backend:');
+    var v = window.prompt('Paste a READ-ONLY key (an INVENTORY_API_TOKENS entry with scope "read"). ' +
+                          'Never the master INVENTORY_API_TOKEN:');
     if (v == null) return;
     v = v.trim();
     if (!v) return;
     setToken(v);
     refreshAuthButton();
-    checkAuth().then(function () {
-      if (writeMode) showStatus('Admin key accepted. Write mode enabled.', 'ok');
-      load();
+    checkAuth().then(function (ok) {
+      if (ok) { showStatus('View key accepted.', 'ok'); load(); }
     });
-  });
-
-  syncBtn.addEventListener('click', function () {
-    if (!writeMode) return;
-    syncBtn.disabled = true;
-    fetch(BAGEL_API_BASE + '/api/sync', { method: 'POST', headers: authHeaders(), body: '{}' })
-      .then(function (r) { return r.json().then(function (j) { return { status: r.status, json: j }; }); })
-      .then(function (res) {
-        if (res.status === 401) { showStatus('Sync rejected: bad admin key.', 'err'); return; }
-        showStatus('Sync complete.', 'ok');
-        load();
-      })
-      .catch(function (err) { showStatus('Sync failed: ' + String(err), 'err'); })
-      .then(function () { syncBtn.disabled = false; });
-  });
-
-  function openModal(action, name) {
-    modalCtx = { action: action, name: name };
-    modalTitle.textContent = action === 'restock' ? 'Restock' : 'Record usage';
-    modalSub.textContent = name;
-    modalAmount.value = '';
-    modalNote.value = '';
-    modal.hidden = false;
-    setTimeout(function () { modalAmount.focus(); }, 20);
-  }
-
-  function closeModal() { modal.hidden = true; modalCtx = null; }
-
-  modalCancel.addEventListener('click', closeModal);
-  modal.addEventListener('click', function (e) { if (e.target === modal) closeModal(); });
-  modalOk.addEventListener('click', function () {
-    if (!modalCtx) return;
-    var amt = parseFloat(modalAmount.value);
-    if (!isFinite(amt) || amt <= 0) { modalAmount.focus(); return; }
-    var route = modalCtx.action === 'restock' ? '/api/restock' : '/api/use';
-    var payload = JSON.stringify({ name: modalCtx.name, amount: amt, note: modalNote.value || '' });
-    modalOk.disabled = true;
-    fetch(BAGEL_API_BASE + route, { method: 'POST', headers: authHeaders(), body: payload })
-      .then(function (r) { return r.json().then(function (j) { return { status: r.status, json: j }; }); })
-      .then(function (res) {
-        if (res.status === 401) { showStatus('Rejected: bad admin key.', 'err'); return; }
-        if (!res.json || res.json.ok !== true) { showStatus('Failed: ' + (res.json && res.json.error || 'unknown error'), 'err'); return; }
-        showStatus((modalCtx.action === 'restock' ? 'Restocked ' : 'Used ') + amt + ' × ' + modalCtx.name, 'ok');
-        closeModal();
-        load();
-      })
-      .catch(function (err) { showStatus('Failed: ' + String(err), 'err'); })
-      .then(function () { modalOk.disabled = false; });
   });
 
   function renderStats(report) {
@@ -331,7 +248,6 @@
           '<table><thead><tr>' +
             '<th>Variety</th><th>Qty</th><th>Unit</th><th>Price</th>' +
             '<th>Weekly Usage</th><th>Weeks Remaining</th><th>Status</th>' +
-            '<th class="bi-write"' + (writeMode ? '' : ' hidden') + '>Actions</th>' +
           '</tr></thead><tbody>';
 
         items.forEach(function (i) {
@@ -352,10 +268,6 @@
             '<td>' + (wk > 0 ? wk.toFixed(1) + '/wk' : '<span class="bi-muted">—</span>') + '</td>' +
             '<td class="' + weeksCls + '">' + (weeks !== null ? weeks.toFixed(1) + ' wk' : '<span class="bi-muted">—</span>') + '</td>' +
             '<td>' + (low ? badge('Low', 'red') : short ? badge('Short', 'yellow') : badge('OK', 'green')) + '</td>' +
-            '<td class="bi-write"' + (writeMode ? '' : ' hidden') + '>' +
-              '<button type="button" class="bi-btn bi-btn-ghost bi-btn-row" data-action="use" data-name="' + safeName + '">Use</button>' +
-              '<button type="button" class="bi-btn bi-btn-ghost bi-btn-row" data-action="restock" data-name="' + safeName + '">Restock</button>' +
-            '</td>' +
           '</tr>';
         });
         html += '</tbody></table></div>';
@@ -363,12 +275,6 @@
       html += '</div>';
     });
     body.innerHTML = html;
-
-    body.querySelectorAll('button[data-action]').forEach(function (btn) {
-      btn.addEventListener('click', function () {
-        openModal(btn.getAttribute('data-action'), btn.getAttribute('data-name'));
-      });
-    });
   }
 
   function load() {
@@ -376,11 +282,18 @@
       body.innerHTML = '<div class="bi-error">Configure <code>BAGEL_API_BASE</code> in the widget to the public URL of your Flask backend.</div>';
       return;
     }
+    if (!getToken()) {
+      body.innerHTML = '<div class="bi-empty">Set a read-only view key to load inventory.</div>';
+      return;
+    }
     body.innerHTML = '<div class="bi-empty">Loading…</div>';
-    Promise.all([
-      fetch(BAGEL_API_BASE + '/api/distributors').then(function (r) { return r.json(); }),
-      fetch(BAGEL_API_BASE + '/api/report').then(function (r) { return r.json(); })
-    ]).then(function (results) {
+    function getJson(path) {
+      return fetch(BAGEL_API_BASE + path, { headers: authHeaders() }).then(function (r) {
+        if (!r.ok) throw new Error(path + ' answered HTTP ' + r.status);
+        return r.json();
+      });
+    }
+    Promise.all([getJson('/api/distributors'), getJson('/api/report')]).then(function (results) {
       renderStats(results[1]);
       render(results[0]);
       foot.textContent = 'Updated ' + new Date().toLocaleString();
@@ -391,7 +304,10 @@
   }
 
   refreshAuthButton();
-  checkAuth().then(load);
+  checkAuth().then(function (ok) {
+    if (ok) load();
+    else if (!getToken()) body.innerHTML = '<div class="bi-empty">Set a read-only view key to load inventory.</div>';
+  });
   if (REFRESH_MS > 0) setInterval(load, REFRESH_MS);
 })();
 </script>

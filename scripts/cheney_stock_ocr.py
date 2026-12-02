@@ -10,8 +10,10 @@ Each per-facility "Usage&Stock" .xlsx carries:
 This tool extracts that image, OCRs it with RapidOCR (deep-learning, pip-only --
 tesseract was benchmarked at ~30/36 with digit flips and is NOT used), maps each
 row to a canonical variety, and emits `on_hand` event dicts (same shape as
-/api/email/ingest-events). The count date comes from the file's own usage-grid
-"Date Range" end, so last_count_at reflects the report period, not ingest time.
+/api/email/ingest-events). on_hand events carry no usage-period date: the
+Stock table is a live snapshot, so they are stamped with the email's sent time
+when known (endpoint path) or ingest time. The usage grid's "Date Range" end
+dates usage_rate events only.
 
 SAFETY: this is a VERIFY-BEFORE-COMMIT tool. It prints the extracted table and
 runs a dry-run by default; pass --commit to actually POST. It refuses to commit
@@ -102,55 +104,91 @@ def _engine():
 
 
 def _ocr_page(png_bytes: bytes) -> "tuple[list[dict], list[str]]":
-    """Return (rows, all_texts). Rows are {desc, item, stock, min_score};
-    all_texts is every OCR'd token, so the caller can identify WHICH grid the
-    screenshot actually shows before trusting its numbers."""
+    """Return (rows, all_texts). Rows are {desc, item, stock, min_score,
+    problem}; all_texts is every OCR'd token, so the caller can identify WHICH
+    grid the screenshot actually shows before trusting its numbers."""
     import numpy as np
     from PIL import Image
     im = Image.open(io.BytesIO(png_bytes)).convert("RGB")
     res, _ = _engine()(np.array(im))
     toks = []
     for box, text, score in (res or []):
-        cx = sum(p[0] for p in box) / 4.0
+        xs = [p[0] for p in box]
         cy = sum(p[1] for p in box) / 4.0
-        toks.append((cx, cy, str(text).strip(), float(score)))
-    all_texts = [t for _, _, t, _ in toks]
-    toks.sort(key=lambda z: z[1])
+        toks.append((min(xs), max(xs), sum(xs) / 4.0, cy,
+                     str(text).strip(), float(score)))
+    return _rows_from_tokens(toks), [t[4] for t in toks]
+
+
+def _stock_column_left(toks) -> "tuple[float | None, float | None]":
+    """(left x boundary of the Stock column, header y) from the Stock header
+    token, or (None, None) when no header is found. The boundary is the
+    midpoint of the gap between the Stock header and the header to its left
+    (UOM), like usf_screenshot._column_spans; Stock is the rightmost column so
+    it runs to the image edge."""
+    hdr = [t for t in toks if "stock" in _flat(t[4])]
+    if not hdr:
+        return None, None
+    h = min(hdr, key=lambda t: t[3])          # topmost "Stock" = the header
+    left_neighbours = [t for t in toks
+                       if abs(t[3] - h[3]) < 12 and t is not h and t[1] <= h[0] + 1]
+    if left_neighbours:
+        prev = max(left_neighbours, key=lambda t: t[1])
+        return (prev[1] + h[0]) / 2.0, h[3]
+    return h[0] - max(4.0, (h[1] - h[0]) / 2.0), h[3]
+
+
+def _rows_from_tokens(toks) -> "list[dict]":
+    """Group (x0, x1, cx, cy, text, score) tokens into table rows and read each
+    row's Stock from the Stock header's column ONLY.
+
+    The old rule ("rightmost number on the row = Stock") booked the Pack "1" or
+    Size "60" whenever the detector missed the lone Stock cell. Now a row with
+    no numeric token inside the Stock column (or more than one) is returned with
+    stock=None and a ``problem`` -- events_from_image blocks it."""
+    x_left, head_y = _stock_column_left(toks)
     rows = []
-    for cx, cy, t, sc in toks:
+    for x0, x1, cx, cy, t, sc in sorted(toks, key=lambda z: z[3]):
         for r in rows:
             if abs(r["y"] - cy) < 12:
-                r["items"].append((cx, t, sc)); r["y"] = (r["y"] + cy) / 2.0
+                r["items"].append((x0, x1, cx, t, sc)); r["y"] = (r["y"] + cy) / 2.0
                 break
         else:
-            rows.append({"y": cy, "items": [(cx, t, sc)]})
+            rows.append({"y": cy, "items": [(x0, x1, cx, t, sc)]})
     out = []
     for r in rows:
+        if head_y is not None and r["y"] <= head_y + 6:
+            continue                          # header row / title above it
         its = r["items"]
-        item = next((_ITEM_RE.search(t).group(1) for _, t, _ in its if _ITEM_RE.search(t)), "")
-        desc = next((t for _, t, _ in its if "BAGEL" in t.upper()), "")
-        nums = []
-        for cx, t, sc in its:
-            if _PACK_RE.match(t) or _SIZE_RE.match(t):
-                continue                      # pack ratio / unit size column
-            n = re.sub(r"\D", "", t)
-            if not n or not _INT_RE.match(n):
-                continue
-            if _ITEM_RE.match(n):
-                continue                      # Cheney catalog item #
-            if n in HH_MFG_CODE_TO_VARIETY:
-                continue                      # H&H mfg code column
-            nums.append((cx, n, sc))
-        if not (desc or item) or not nums:
+        item = next((_ITEM_RE.search(t).group(1) for *_, t, _ in its if _ITEM_RE.search(t)), "")
+        desc = next((t for *_, t, _ in its if "BAGEL" in t.upper()), "")
+        if not (desc or item):
             continue
-        cx, n, sc = max(nums, key=lambda z: z[0])   # rightmost numeric = Stock
-        out.append({"desc": desc, "item": item, "stock": int(n), "min_score": sc})
-    return out, all_texts
-
-
-def _ocr_rows(png_bytes: bytes) -> "list[dict]":
-    """Rows only. Kept for callers that don't need the raw token list."""
-    return _ocr_page(png_bytes)[0]
+        row = {"desc": desc, "item": item, "stock": None,
+               "min_score": min(sc for *_, sc in its), "problem": ""}
+        if x_left is None:
+            row["problem"] = "Stock column header not located in the image"
+            out.append(row)
+            continue
+        nums = []
+        for x0, x1, cx, t, sc in its:
+            if cx < x_left:
+                continue                      # not under the Stock header
+            if _PACK_RE.match(t) or _SIZE_RE.match(t):
+                continue
+            n = re.sub(r"\D", "", t)
+            if n and _INT_RE.match(n) and re.fullmatch(r"[\d,\s]+", t):
+                nums.append((n, sc))
+        if len(nums) == 1:
+            row["stock"] = int(nums[0][0])
+            row["min_score"] = nums[0][1]
+        elif not nums:
+            row["problem"] = "no value read in the Stock column"
+        else:
+            row["problem"] = ("several values in the Stock column: "
+                              + ", ".join(n for n, _ in nums))
+        out.append(row)
+    return out
 
 
 def _flat(text) -> str:
@@ -388,12 +426,23 @@ def usage_events_from_image(png_bytes, warehouse, count_date, *,
     return events, warnings, notes
 
 
-def events_from_image(png_bytes, warehouse, count_date, *, source="cheney-stock-image"):
+def events_from_image(png_bytes, warehouse, count_date, *, source="cheney-stock-image",
+                      sent_at=""):
     """OCR ONE embedded stock image into on_hand event dicts for a warehouse.
     Reusable by both the .xlsx path (extract_facility) and the scheduled task
     that pulls images from /api/email/cheney-stock-images. Returns
-    (events, warnings, notes); warnings are blocking (unresolved row, under-read
-    image, missing date, duplicate variety), notes are informational."""
+    (events, warnings, notes); warnings are blocking (unresolved row, no value
+    in the Stock column, under-read image, duplicate variety), notes are
+    informational.
+
+    ``count_date`` (the usage period end) dates usage_rate events only. The
+    on-hand Stock table is a live snapshot pulled when the email is sent, so
+    on_hand events carry ``sent_at`` (the email's sent/received time) when the
+    caller has it (as count_date and source_received_at) and otherwise NO
+    date -- the apply path then REFUSES the count (an undated on-hand is never
+    applied). Stamping Saturday's period end mis-dated the count and
+    let _receipts_after_count re-add deliveries the snapshot already includes
+    (same reasoning as cheney_inventory_report.parse_report_xlsx)."""
     events, warnings, notes = [], [], []
     rows, all_texts = _ocr_page(png_bytes)
     # The embedded screenshot in Ross's weekly workbook is the case-movement
@@ -422,7 +471,12 @@ def events_from_image(png_bytes, warehouse, count_date, *, source="cheney-stock-
         )
         return [], warnings, notes
     for row in rows:
-        desc, item, stock = row["desc"], row["item"], row["stock"]
+        desc, item, stock = row["desc"], row["item"], row.get("stock")
+        if stock is None or row.get("problem"):
+            warnings.append(f"{warehouse}: row desc={desc!r} item={item!r}: "
+                            f"{row.get('problem') or 'no Stock value'} -- row "
+                            f"not committed")
+            continue
         # Item # OCRs cleanly and is deterministic via the crosswalk -> it is the
         # authoritative variety key. Description tokenizes messily (e.g. "WHOLE
         # WHEAT EVERYTHING" splits), so it is only a soft cross-check.
@@ -440,10 +494,14 @@ def events_from_image(png_bytes, warehouse, count_date, *, source="cheney-stock-
                      "case_size": DEFAULT_CASE_SIZE}
         if item:
             item_dict["distributor_sku"] = item
-        events.append({"event_type": "on_hand", "item": item_dict,
-                       "source_message_id": f"{source}:{warehouse}",
-                       "source_subject": f"Cheney on-hand stock (OCR image): {warehouse}",
-                       "count_date": count_date, "_min_score": row["min_score"]})
+        ev = {"event_type": "on_hand", "item": item_dict,
+              "source_message_id": f"{source}:{warehouse}",
+              "source_subject": f"Cheney on-hand stock (OCR image): {warehouse}",
+              "_min_score": row["min_score"]}
+        if sent_at:
+            ev["count_date"] = sent_at
+            ev["source_received_at"] = sent_at
+        events.append(ev)
     bad = [e for e in events
            if str(int(e["item"]["quantity"])) in HH_MFG_CODE_TO_VARIETY]
     if bad:
@@ -460,14 +518,14 @@ def events_from_image(png_bytes, warehouse, count_date, *, source="cheney-stock-
     if len(events) < 10:
         warnings.append(f"{warehouse}: only {len(events)} rows read from image (expected ~12) "
                         f"-- image likely under-read")
-    if not count_date:
-        warnings.append(f"{warehouse}: no count date")
     return events, warnings, notes
 
 
-def extract_facility(xlsx_bytes: bytes, filename: str):
+def extract_facility(xlsx_bytes: bytes, filename: str, sent_at: str = ""):
     """Return (warehouse, count_date, events, warnings, notes) for a Cheney
-    per-facility 'Usage&Stock' .xlsx (usage cells + an embedded stock image)."""
+    per-facility 'Usage&Stock' .xlsx (usage cells + an embedded stock image).
+    ``sent_at`` (the email's send time, --sent) dates any on_hand rows; without
+    it they are undated and the server refuses them."""
     warehouse = warehouse_from_filename(filename)
     if not warehouse:
         return "", "", [], [f"{filename}: cannot determine warehouse from filename"], []
@@ -478,7 +536,8 @@ def extract_facility(xlsx_bytes: bytes, filename: str):
     events, warnings, notes = [], [], []
     for png in pngs:
         ev, w, n = events_from_image(png, warehouse, count_date,
-                                     source=f"cheney-stock-image:{filename}")
+                                     source=f"cheney-stock-image:{filename}",
+                                     sent_at=sent_at)
         events += ev; warnings += w; notes += n
     return warehouse, count_date, events, warnings, notes
 
@@ -517,27 +576,43 @@ def main(argv=None):
     p.add_argument("--api-token", default=os.environ.get("INVENTORY_API_TOKEN", ""))
     p.add_argument("--min-score", type=float, default=0.5,
                    help="Refuse to commit if any OCR token score is below this")
+    p.add_argument("--sent", default="",
+                   help="The report email's send time (ISO). Dates on_hand rows; "
+                        "an undated on_hand is refused by the server.")
     a = p.parse_args(argv)
 
     all_events, all_warn, blocked = [], [], False
     for f in a.files:
         try:
             data = open(f, "rb").read()
-            wh, cd, events, warn, notes = extract_facility(data, os.path.basename(f))
+            wh, cd, events, warn, notes = extract_facility(data, os.path.basename(f),
+                                                           sent_at=a.sent)
         except Exception as exc:  # unreadable / cloud-only / corrupt
             print(f"\n=== {f} ===\n   ERROR reading/parsing: {type(exc).__name__}: {exc}")
             all_warn.append(f"{f}: {exc}"); blocked = True
             continue
-        all_warn += warn
+        # An undated on_hand row blocks only ITSELF: it is dropped (the
+        # server would refuse it) with a note, and the facility's usage_rate
+        # events still go through. It used to block the whole facility, so
+        # --commit without --sent exited 2 even with good usage to apply.
+        undated = [e for e in events if e.get("event_type") == "on_hand"
+                   and not str(e.get("count_date") or "").strip()]
+        soft_warn = []
+        if undated:
+            events = [e for e in events if e not in undated]
+            soft_warn.append(
+                f"{wh}: {len(undated)} on_hand row(s) have no date and were "
+                "dropped -- pass --sent (the email's send time) to apply them; "
+                "the server refuses undated counts")
+        all_warn += warn + soft_warn
         print(f"\n=== {wh or f}  (count_date={cd or '?'}, {len(events)} rows) ===")
         for e in sorted(events, key=lambda z: z["item"]["variety"]):
             print(fmt_event_row(e))
         low = [e for e in events if e["_min_score"] < a.min_score]
         for n in notes:
             print("   note:", n)
-        if warn:
-            for w in warn:
-                print("   WARN:", w)
+        for w in warn + soft_warn:
+            print("   WARN:", w)
         if not events or warn or low:
             print(f"   -> facility BLOCKED from commit (rows={len(events)}, "
                   f"warnings={len(warn)}, low_score={len(low)})")

@@ -148,6 +148,10 @@ def test_migrate_units_holds_the_lock(env, monkeypatch):
         seen["free"] = _lock_free_in_another_thread()
         return {"converted": 0}
     monkeypatch.setattr(it, "migrate_units_to_case", probe)
+    # One SKU still in units, or the route is a no-op that never calls it.
+    inv = it.load_inventory()
+    inv[KEY].update(unit="each", units_migrated=False)
+    it.save_inventory(inv)
     assert c.post("/api/migrate-units", json={}, headers=H).get_json()["ok"]
     assert seen["free"] is False
 

@@ -74,6 +74,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -252,6 +253,22 @@ def _post(url, data_bytes, token, content_type="text/csv"):
             return resp.status, resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8", "replace")
+    except (urllib.error.URLError, ValueError, OSError) as e:
+        # Unreachable host, timeout, or a URL http.client refuses
+        # (InvalidURL is a ValueError). Reported as a failed POST for THIS
+        # file; the run goes on and still sends its heartbeat.
+        return 0, f"{type(e).__name__}: {e}"
+
+
+def _ingest_url(api_base: str, route: str, dry: str, filename: str,
+                as_of: str = "") -> str:
+    """The filename is Cheney's -- quote it (a space used to crash the run
+    with InvalidURL). ``as_of`` is the file's server modify time (UTC ISO):
+    the receiver dates rows that carry no timestamp by it."""
+    q = {"dry_run": dry, "filename": filename}
+    if as_of:
+        q["as_of"] = as_of
+    return f"{api_base}{route}?" + urllib.parse.urlencode(q)
 
 
 def _response_ok(status: int, body: str) -> bool:
@@ -330,6 +347,7 @@ def main() -> int:
         for name, why in deferred:
             if _matches(name, csv_globs) or _matches(name, edi_globs):
                 print(f"  WAIT {name}: {why} -- left for the next run")
+        from integrations.sftp_inbox import safe_remote_name
         for name in ready:
             if _matches(name, csv_globs):
                 bucket = csv_files
@@ -337,10 +355,29 @@ def main() -> int:
                 bucket = edi_files
             else:
                 continue
+            # The name comes from the server's listing and becomes a LOCAL
+            # path: "../x" or "a/b" would write outside the temp dir.
+            if safe_remote_name(name) is None:
+                failures.append(f"{name!r}: unsafe remote file name -- skipped")
+                print(f"  SKIP {name!r}: not a plain file name")
+                continue
             local = tmp / name
-            local.write_bytes(conn.download(posixpath.join(remote_dir, name)))
+            try:
+                local.write_bytes(conn.download(posixpath.join(remote_dir, name)))
+            except Exception as exc:  # noqa: BLE001 - one bad file != dead run
+                failures.append(f"{name}: download failed ({type(exc).__name__}: {exc})")
+                print(f"  ! {name}: download failed: {exc}")
+                continue
             bucket.append(local)
 
+        # Each file's server modify time = when Cheney dropped it.
+        mtimes: dict = {}
+        if hasattr(conn, "stat"):
+            try:
+                mtimes = {n: (mt.isoformat() + "Z" if mt else "")
+                          for n, (_sz, mt) in (conn.stat(remote_dir) or {}).items()}
+            except Exception as exc:  # noqa: BLE001 -- dating is best effort
+                print(f"  (could not read file times: {exc})")
         print(f"Pulled {len(csv_files)} CSV + {len(edi_files)} EDI file(s) "
               f"from {remote_dir} over {conn.scheme.upper()}")
 
@@ -374,7 +411,8 @@ def main() -> int:
                       f"({meta['on_hand_nonzero_rows']} non-zero row(s)) -- "
                       f"applying as a snapshot.")
             onhand += 1
-            url = f"{args.api_base}/api/ingest/cheney-inventory-csv?dry_run={dry}&filename={lp.name}"
+            url = _ingest_url(args.api_base, "/api/ingest/cheney-inventory-csv", dry,
+                              lp.name, as_of=mtimes.get(lp.name, ""))
             status, resp = _post(url, lp.read_bytes(), args.token, "text/csv")
             print(f"  CSV {lp.name}: POST -> HTTP {status}  {resp[:200]}")
             if _response_ok(status, resp):
@@ -390,10 +428,18 @@ def main() -> int:
                 text = lp.read_text(encoding="utf-8", errors="replace")
                 inv = parse_810(text)
                 invoices.extend(inv)
+                if text.strip() and not inv:
+                    # A non-empty drop that yields no invoice is a broken or
+                    # unexpected file, not "nothing to do": keep it in the
+                    # drop and fail the run so it is looked at.
+                    failures.append(f"{lp.name}: 810 file parsed to 0 invoices")
+                    print(f"  810 {lp.name}: non-empty but 0 invoices parsed "
+                          f"-- NOT posted, left in the drop")
+                    continue
                 # The H&H bagel lines are kept by the tracker as an
                 # independent check on reported usage
                 # (/api/usage/cheney-crosscheck). Nothing touches inventory.
-                url = f"{args.api_base}/api/ingest/cheney-810?dry_run={dry}&filename={lp.name}"
+                url = _ingest_url(args.api_base, "/api/ingest/cheney-810", dry, lp.name)
                 status, resp = _post(url, text.encode("utf-8"), args.token, "text/plain")
                 if _response_ok(status, resp):
                     handled.append(lp.name)

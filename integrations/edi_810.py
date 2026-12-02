@@ -15,12 +15,14 @@ MONEY CONVENTION — settled 2026-08-04 against Cheney's first real drop
     * TDS (invoice total) and SAC05 (charges) arrive with **implied 2 decimals**
       and no decimal point: ``TDS*167619`` == $1,676.19, ``SAC*C*D270***700``
       == $7.00.
-    * TXI (tax) and CTP07 (extended cost) arrive with an **explicit** decimal
+    * TXI (tax) and CTP08 (extended cost) arrive with an **explicit** decimal
       point: ``TXI*LS*6.24`` == $6.24.
 
-``_money()`` therefore honours an explicit decimal point and applies implied
-2-decimal scaling only when none is present. That rule is correct per X12 and
-reproduces all 7 sample invoices exactly:
+Per X12, TDS01 and SAC05 are N2 (implied 2 decimals) while IT104, CTP08
+and TXI02 are R (real: the decimal point is written when there is a
+fraction, so "30" means $30, not $0.30). ``_money_n2()`` parses the N2
+fields (honouring a stray explicit decimal point), ``_money()`` the R
+fields at face value. That reproduces all 7 sample invoices exactly:
 
     total == sum(line extended) + sum(line tax) + sum(charges)
 
@@ -105,12 +107,11 @@ def _num(v: str):
         return float(m.group(0)) if m else None
 
 
-def _money(v: str):
-    """Parse an X12 monetary amount.
-
-    An explicit decimal point is authoritative. Without one, X12 implied
-    decimals apply, which for Cheney is 2 places ("167619" -> 1676.19). See the
-    module docstring -- this is verified against the first real drop.
+def _money(v: str, *, implied: bool = False):
+    """Parse an X12 R (real) monetary amount -- IT104, CTP08, TXI02 -- at face
+    value: "30" is $30.00, "6.24" is $6.24. Implied decimals apply ONLY to N2
+    fields (see _money_n2); applying them here turned a whole-dollar unit
+    price "30" into $0.30.
     """
     s = (v or "").strip().replace(",", "")
     if not s:
@@ -118,16 +119,23 @@ def _money(v: str):
     # X12 permits a leading OR trailing sign.
     neg = s.startswith("-") or s.endswith("-")
     s = s.strip("-")
-    if "." in s:
-        val = _num(s)
-        if val is None:
+    s = s.lstrip("$")
+    if "." in s or not implied:
+        if not re.fullmatch(r"\d+(?:\.\d*)?|\.\d+", s):
             return None
+        val = float(s)
     else:
         m = re.fullmatch(r"\D*(\d+)\D*", s)
         if not m:
             return None
         val = int(m.group(1)) / (10 ** _IMPLIED_PLACES)
     return round(-val if neg else val, 2)
+
+
+def _money_n2(v: str):
+    """Parse an X12 N2 amount -- TDS01, SAC05: implied 2 decimals
+    ("167619" -> 1676.19); a stray explicit decimal point is honoured."""
+    return _money(v, implied=True)
 
 
 def _seg_at(row, i):
@@ -206,7 +214,7 @@ def _parse_it1(row):
         "cases": None if _is_weight_uom(uom) else qty,
         "unit_price": unit_price,
         "extended": extended,            # computed qty * unit_price
-        "extended_reported": None,       # CTP07, when Cheney states it
+        "extended_reported": None,       # CTP08, when Cheney states it
         "tax": None,                     # TXI on this line
         "item_no": item_no,
         "description": "",               # PID
@@ -264,7 +272,9 @@ def parse_810(text: str) -> list[dict]:
     tax, charges, total, charge_details[], unit_count, line_count, reconciles,
     variance. See the module docstring for the money/quantity conventions.
     """
-    text = (text or "").strip()
+    # A UTF-8 BOM before "ISA" hid the envelope from _delims (and str.strip
+    # doesn't remove it), so the real delimiters were never read.
+    text = (text or "").lstrip("\ufeff").strip().lstrip("\ufeff")
     if not text:
         return []
     elem, _comp, seg = _delims(text)
@@ -330,7 +340,9 @@ def parse_810(text: str) -> list[dict]:
                     line["pack_count"] = int(n)
                 _recompute_cases(line)
         elif tag == "CTP" and cur["lines"]:
-            amt = _money(_seg_at(row, 7))
+            # CTP08 is the monetary amount ("CTP**SUM******32.96"); CTP07 is
+            # the price multiplier. Reading [7] left this always None.
+            amt = _money(_seg_at(row, 8) or _seg_at(row, 7))
             if amt is not None:
                 cur["lines"][-1]["extended_reported"] = amt
         elif tag == "TXI":
@@ -342,14 +354,14 @@ def parse_810(text: str) -> list[dict]:
         elif tag == "SAC":
             # SAC01 C=charge / A=allowance, SAC02 code, SAC05 amount.
             ind = _seg_at(row, 1).upper()
-            amt = _money(_seg_at(row, 5))
+            amt = _money_n2(_seg_at(row, 5))
             if amt is not None:
                 if ind == "A":
                     amt = -amt
                 cur["charge_details"].append(
                     {"indicator": ind, "code": _seg_at(row, 2), "amount": amt})
         elif tag == "TDS":
-            cur["total"] = _money(_seg_at(row, 1))
+            cur["total"] = _money_n2(_seg_at(row, 1))
             in_summary = True
         elif tag == "ISS":
             cur["unit_count"] = _num(_seg_at(row, 1))

@@ -115,4 +115,5 @@
 /readyz GET
 /report-status GET
 /static/<path:filename> GET
+/webhooks/graph/lifecycle POST
 /webhooks/graph/notifications POST

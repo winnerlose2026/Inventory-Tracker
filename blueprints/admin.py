@@ -1,12 +1,12 @@
 """Admin / maintenance blueprint — PO admin ops (set order-date, remove PO,
 uncancel PO) and the sync / seed / migrate-units maintenance endpoints.
 Extracted from app.py (refactor — see docs/REFACTOR_PLAN.md)."""
-from datetime import datetime, timedelta
+from datetime import datetime
 
 from flask import Blueprint, jsonify, request
 
 from core.auth import admin_required, is_admin
-from core.errors import _safe_err
+from core.errors import _log_exc, _safe_err
 from core.util import append_audit_safely, with_data_lock
 from inventory_tracker import load_inventory, save_inventory
 
@@ -14,6 +14,7 @@ admin_bp = Blueprint("admin", __name__)
 
 
 @admin_bp.route("/api/admin/po-order-date", methods=["POST"])
+@admin_required
 def api_admin_po_order_date():
     """Set (or clear) ``ordered_at`` on every on_order entry matching a
     PO number. Use when a PO was ingested before po_order_date was
@@ -30,8 +31,7 @@ def api_admin_po_order_date():
 
     Returns {ok, po_number, order_date, entries_updated, items}.
     """
-    from datetime import datetime, timedelta
-    from inventory_tracker import load_inventory, save_inventory
+    from datetime import timedelta
 
     body = request.json or {}
     po_number = (body.get("po_number") or "").strip()
@@ -93,6 +93,7 @@ def api_admin_po_order_date():
 
 
 @admin_bp.route("/api/admin/remove-po", methods=["POST"])
+@admin_required
 @with_data_lock
 def api_admin_remove_po():
     """Drop all pending on_order entries matching a po_number.
@@ -111,7 +112,7 @@ def api_admin_remove_po():
     from core.util import _norm_po_key
     from inventory_tracker import (
         load_inventory, save_inventory,
-        load_canceled_pos, save_canceled_pos, append_inventory_audit,
+        load_canceled_pos, save_canceled_pos,
     )
     # Match the way sync_inventory._apply_events matches the canceled list
     # (normalised). Exact matching here removed nothing for "hhb-7500000o"
@@ -178,6 +179,7 @@ def api_admin_remove_po():
 
 
 @admin_bp.route("/api/admin/restore-absorbed-po", methods=["POST"])
+@admin_required
 @with_data_lock
 def api_admin_restore_absorbed_po():
     """Put a delivered PO back into on-hand when the count that "absorbed" it
@@ -205,7 +207,7 @@ def api_admin_restore_absorbed_po():
     from core.util import (absorbed_row_live, absorbed_row_qty,
                            count_missed_delivery, naive_local_dt)
     from inventory_tracker import (load_usage, save_inventory_and_usage,
-                                   load_po_delivery, append_inventory_audit)
+                                   load_po_delivery)
     from integrations.po_delivery import norm_po
     body = request.json or {}
     po_number = (body.get("po_number") or "").strip()
@@ -309,6 +311,7 @@ def api_admin_restore_absorbed_po():
 
 
 @admin_bp.route("/api/admin/absorb-po-into-count", methods=["POST"])
+@admin_required
 @with_data_lock
 def api_admin_absorb_po_into_count():
     """The inverse of restore-absorbed-po: a PO rolled into on-hand AFTER a
@@ -329,8 +332,7 @@ def api_admin_absorb_po_into_count():
     delivery (core.util.count_missed_delivery), unless force=true.
     """
     from core.util import count_missed_delivery, naive_local_dt, rollover_row_live
-    from inventory_tracker import (load_usage, save_inventory_and_usage,
-                                   append_inventory_audit)
+    from inventory_tracker import load_usage, save_inventory_and_usage
     body = request.json or {}
     po_number = (body.get("po_number") or "").strip()
     count_at = (body.get("count_at") or "").strip()
@@ -426,6 +428,7 @@ def api_admin_absorb_po_into_count():
 
 
 @admin_bp.route("/api/admin/uncancel-po", methods=["POST"])
+@admin_required
 @with_data_lock
 def api_admin_uncancel_po():
     """Remove a po_number from the canceled-POs ignore list.
@@ -442,8 +445,7 @@ def api_admin_uncancel_po():
         return jsonify({"ok": False, "error": "po_number required"}), 400
     from core.util import _norm_po_key
     from inventory_tracker import (load_canceled_pos, save_canceled_pos,
-                                   load_inventory, save_inventory,
-                                   append_inventory_audit)
+                                   load_inventory, save_inventory)
     canceled = load_canceled_pos()
     prior = canceled.pop(po_number, None)
     if prior is None:           # same normalised matching as remove-po
@@ -492,12 +494,44 @@ def api_admin_uncancel_po():
 
 
 @admin_bp.route("/api/sync", methods=["POST"])
+@admin_required
 def api_sync():
     from sync_inventory import sync_all
 
     dry_run = bool((request.json or {}).get("dry_run", False))
     reports = sync_all(dry_run=dry_run)
+    if not dry_run:
+        _raise_sync_issues(reports)
     return jsonify({"dry_run": dry_run, "reports": reports})
+
+
+def _raise_sync_issues(reports: list) -> None:
+    """Raise what a distributor sync refused into core.feed_health, the way
+    /api/email/ingest-events does. sync_all's reports carry the apply path's
+    keyed `issues`; a `rejected` line with no issue of its own (none today,
+    but the list is free text) gets a stable hash key so it alerts once.
+    Never raises."""
+    import hashlib
+    try:
+        from blueprints.email import _raise_scan_issues
+        issues = []
+        for r in reports or []:
+            if not isinstance(r, dict):
+                continue
+            got = [i for i in (r.get("issues") or []) if isinstance(i, dict)]
+            issues.extend(got)
+            covered = {str(i.get("message") or "") for i in got}
+            for line in r.get("rejected") or []:
+                line = str(line or "")
+                if not line or line in covered:
+                    continue
+                h = hashlib.sha256(line.encode("utf-8", "replace")).hexdigest()[:16]
+                issues.append({"key": f"sync-rejected:{r.get('source') or '?'}:{h}",
+                               "message": line, "severity": "error"})
+        if issues:
+            _raise_scan_issues(issues)
+    except Exception as exc:  # noqa: BLE001 -- the sync itself already ran
+        _log_exc(exc, "raise sync issues")
 
 
 @admin_bp.route("/api/seed", methods=["POST"])
@@ -677,14 +711,45 @@ def api_admin_restore_inventory():
 
 
 @admin_bp.route("/api/migrate-units", methods=["POST"])
+@admin_required
 @with_data_lock
 def api_migrate_units():
+    """One-time units -> cases migration. Admin only.
+
+    migrate_units_to_case also ROUNDS every already-migrated SKU's on-hand,
+    threshold and pending PO quantities to whole cases, so a repeat call
+    silently rewrote fractional on-hand (forecast burn leaves fractions) with
+    no snapshot and no trace. Now: a no-op when every SKU is already in cases,
+    and a live run snapshots the data first and writes audit rows."""
     from inventory_tracker import migrate_units_to_case
 
     inv = load_inventory()
+    if all(v.get("units_migrated") or v.get("unit") == "cs"
+           for v in inv.values()):
+        return jsonify({"ok": True, "skipped": "already migrated",
+                        "converted": 0, "rounded": 0})
+    try:
+        snapshot = _snapshot_data_files("pre-migrate-units")
+    except Exception as exc:  # noqa: BLE001 -- no snapshot, no migration
+        return jsonify({"ok": False,
+                        "error": "could not snapshot data before migrating: "
+                                 + _safe_err(exc)}), 500
+    before = {k: float(v.get("quantity") or 0) for k, v in inv.items()}
     try:
         summary = migrate_units_to_case(inv)
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": _safe_err(exc)}), 500
     save_inventory(inv)
-    return jsonify({"ok": True, **summary})
+    now = datetime.now().isoformat(timespec="seconds")
+    audit = []
+    for key, item in inv.items():
+        old_q, new_q = before.get(key, 0.0), float(item.get("quantity") or 0)
+        if old_q != new_q:
+            audit.append({"ts": now, "source": "admin-migrate-units",
+                          "name": item.get("name", key),
+                          "warehouse": item.get("warehouse", ""),
+                          "event_type": "adjust", "old_quantity": old_q,
+                          "new_quantity": new_q, "delta": new_q - old_q})
+    if audit:
+        append_audit_safely(audit, "admin-migrate-units")
+    return jsonify({"ok": True, **summary, "snapshot": snapshot})

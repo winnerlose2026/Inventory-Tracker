@@ -54,7 +54,11 @@ def env(tmp_path: Path, monkeypatch):
 
 
 def _day(n):
-    return (datetime.now() + timedelta(days=n)).date().isoformat()
+    # The docks' calendar day, not the server clock's: Render runs in UTC, so
+    # after ~7pm Eastern the server's "today" is already tomorrow at the dock.
+    from zoneinfo import ZoneInfo
+    return (datetime.now(ZoneInfo("America/New_York"))
+            + timedelta(days=n)).date().isoformat()
 
 
 def _book(sync, po, qty=56, order_day=None, received_day=None):
@@ -115,7 +119,12 @@ def test_reopen_of_lineage_delivered_po_stays_reopened(env):
     trk = it.load_po_delivery()[PO]
     assert trk["status"] == "scheduled" and trk["events"][-1]["event"] == "reopened"
     assert _ledger(PO)["status"] != "arrived"
-    # A NEW confirmation releases it again.
+    # A NEW confirmation releases it again. Its delivered_at is stored in UTC
+    # and the quote has no time (date-only): from ~7 pm Eastern on, now - 2h
+    # is already "tomorrow" in UTC, and the gate used to take that UTC date
+    # as the delivery day -- this test failed every evening. The day is now
+    # the dock's (inventory_tracker._delivery_gate), so it passes at any hour;
+    # tests/test_review_core_fixes.py pins the 8:19 pm case with a frozen clock.
     now = datetime.now(timezone.utc)
     rec, change, err = pd.apply_event(trk, {
         "po_number": PO, "event": "delivered",

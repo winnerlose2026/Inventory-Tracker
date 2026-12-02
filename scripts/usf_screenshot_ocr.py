@@ -18,6 +18,10 @@ picture (no OCR engine there, by design), so this script does it off-service:
 
 One bad row blocks that message's screenshot entirely (nothing half-counted);
 the script then exits 3 so the Render cron run fails and Render emails JD.
+An unreadable TYPED usage line only drops that message's usage: the screen's
+on-hand counts still apply, and the problem is raised as a feed-health issue
+(ingest-events "issues"). Seasonal / LTO rows (Pumpernickel 1055066) may be
+absent from the screen.
 
 Runs from the 6-hour Render cron (scripts/cowork_graph_scan.py installs the
 OCR deps on demand and calls this) or by hand:
@@ -50,7 +54,7 @@ sys.path.insert(0, os.path.dirname(_HERE))     # repo root (integrations)
 
 from integrations.usf_screenshot import (  # noqa: E402
     MIN_SCREEN_IMAGE_BYTES, PARSER_SOURCE, boxes_from_quads, build_events,
-    parse_buyer_screen, parse_usage_lines, validate_table, _clean_int,
+    parse_buyer_screen, parse_usage_lines, unparsed_usage_lines, validate_table, _clean_int,
     _variety,
 )
 
@@ -134,9 +138,18 @@ def process_message(msg: dict, warehouse: str) -> dict:
     # screens): logged, never read. See integrations/usf_screenshot.cids_above_quote.
     for rej in msg.get("rejected_images") or []:
         notes.append(f"{rej.get('name')}: not read -- {rej.get('reason')}")
+    # A typed-usage problem costs only THAT line: the other usage lines and
+    # the screen's on-hand counts still apply. One unreadable line used to
+    # block Tom's whole email, then (int-backend) to drop every usage line in
+    # it -- a single "... a week, thanks" wiped the week's usage. The line is
+    # warned about and raised as an issue through ingest-events.
+    usage_issues = []
     if unknown:
-        warnings.append(f"usage typed for unmapped USF item #s {sorted(unknown)} "
-                        "-- add them to USF_ITEM_NO_TO_MFG")
+        usage_issues.append(f"usage typed for unmapped USF item #s {sorted(unknown)} "
+                            "-- add them to USF_ITEM_NO_TO_MFG")
+    for line in unparsed_usage_lines(msg.get("body_text", "")):
+        usage_issues.append(f"usage line not understood: {line[:80]!r} -- type it "
+                            "as '<USF item #> - N cases a week'")
     screens = []
     for img in msg.get("images") or []:
         raw = base64.b64decode(img.get("b64") or "")
@@ -156,23 +169,31 @@ def process_message(msg: dict, warehouse: str) -> dict:
     if not screens and not usage:
         # A big picture on the report thread that isn't a buyer screen is a
         # format change worth hearing about; anywhere else it's just mail.
-        status = "blocked" if (msg.get("images") and
-                               _REPORT_SUBJECT.search(subject)) else "skipped"
-        if status == "blocked":
+        # Usage typed but none of it readable leaves nothing to apply: blocked.
+        status = "blocked" if (usage_issues or (msg.get("images") and
+                                                _REPORT_SUBJECT.search(subject))) \
+            else "skipped"
+        if status == "blocked" and not usage_issues:
             warnings.append("report-thread picture is not a readable buyer "
                             "screen and no usage lines were typed")
-        return {"status": status, "events": [], "warnings": warnings,
-                "notes": notes, "rows": [], "usage": usage}
+        return {"status": status, "events": [], "warnings": warnings + usage_issues,
+                "notes": notes, "rows": [], "usage": usage,
+                "usage_issues": usage_issues}
     if warnings:
-        return {"status": "blocked", "events": [], "warnings": warnings,
-                "notes": notes, "rows": rows, "usage": usage}
+        return {"status": "blocked", "events": [], "warnings": warnings + usage_issues,
+                "notes": notes, "rows": rows, "usage": usage,
+                "usage_issues": usage_issues}
     events = build_events(
         rows, usage, warehouse=warehouse, sent_iso=msg.get("sent", ""),
         message_id=msg.get("message_id") or msg.get("id", ""),
         subject=subject, sender=msg.get("sender", ""), image_name=image_name,
         image_sha256=image_sha)
+    if usage_issues:
+        notes.append("the typed usage line(s) in WARN were NOT applied; the "
+                     "other usage lines and the screen's on-hand counts were")
     return {"status": "ok" if rows else "usage-only", "events": events,
-            "warnings": [], "notes": notes, "rows": rows, "usage": usage}
+            "warnings": usage_issues, "notes": notes, "rows": rows, "usage": usage,
+            "usage_issues": usage_issues}
 
 
 def _print_result(msg: dict, res: dict) -> None:
@@ -277,7 +298,7 @@ def main(argv=None) -> int:
     if not messages:
         return EXIT_OK
 
-    to_post, blocked = [], 0
+    to_post, blocked, issues = [], 0, []
     for msg in sorted(messages, key=lambda m: m.get("sent", "")):
         try:
             res = process_message(msg, a.warehouse)
@@ -287,13 +308,23 @@ def main(argv=None) -> int:
         _print_result(msg, res)
         if res["status"] == "blocked":
             blocked += 1
+        elif res.get("usage_issues"):
+            mid = msg.get("message_id") or msg.get("id") or msg.get("sent") or "?"
+            issues.append({
+                "key": f"usf-screenshot-usage:{a.warehouse}:{mid}"[:200],
+                "message": (f"{a.warehouse}: typed usage in {msg.get('sender', '')}'s "
+                            f"reply sent {msg.get('sent', '')}: these lines were "
+                            "NOT applied (the other lines and on-hand counts were): "
+                            + "; ".join(res["usage_issues"]))[:600],
+                "severity": "warn"})
         to_post += res["events"]
 
     if to_post and not a.no_post:
         payload = {"dry_run": not a.commit, "source": PARSER_SOURCE,
                    "messages_seen": len(messages),
                    "messages_parsed": len(messages) - blocked,
-                   "errors": [], "events": to_post}
+                   "errors": [i["message"] for i in issues],
+                   "issues": issues, "events": to_post}
         try:
             resp = _http("POST", f"{a.app_url.rstrip('/')}/api/email/ingest-events",
                          a.api_token, payload)

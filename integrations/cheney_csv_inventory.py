@@ -37,22 +37,24 @@ from datetime import datetime
 
 try:  # package import
     from .cheney_inventory_report import (
-        _variety, resolve_variety, warehouse_from_filename, _clean_code, _build_name,
+        resolve_variety, warehouse_from_filename, _clean_code, _build_name,
         DEFAULT_CASE_SIZE,
     )
     from .cheney_po_parser import CHENEY_CASE_COST
     from .cheney_order_guide import (
         looks_like_order_guide, parse_order_guide, to_on_hand_events)
     from .parsers._common import opt_float, opt_int
+    from .cheney_dcs import warehouse_from_dc_code
 except ImportError:  # standalone (tests / CLI)
     from cheney_inventory_report import (  # type: ignore
-        _variety, resolve_variety, warehouse_from_filename, _clean_code, _build_name,
+        resolve_variety, warehouse_from_filename, _clean_code, _build_name,
         DEFAULT_CASE_SIZE,
     )
     from cheney_po_parser import CHENEY_CASE_COST  # type: ignore
     from cheney_order_guide import (  # type: ignore
         looks_like_order_guide, parse_order_guide, to_on_hand_events)
     from parsers._common import opt_float, opt_int  # type: ignore
+    from cheney_dcs import warehouse_from_dc_code  # type: ignore
 
 DISTRIBUTOR = "Cheney Brothers"
 
@@ -133,8 +135,42 @@ def _to_iso_date(v: str) -> str:
     return ""
 
 
+def _date_from_filename(filename: str) -> str:
+    """'...20261130...' / '...2026-11-30...' / '...2026_11_30...' -> ISO date,
+    else "". The daily drop's name usually carries its snapshot day."""
+    m = re.search(r"(?<!\d)(20\d{2})[-_]?(\d{2})[-_]?(\d{2})(?!\d)", filename or "")
+    if not m:
+        return ""
+    try:
+        return datetime(*(int(x) for x in m.groups())).strftime("%Y-%m-%d")
+    except ValueError:
+        return ""
+
+
+def _date_undated(events: list, filename: str, received_at: str = "") -> list:
+    """Date rows that carry no timestamp of their own.
+
+    The instant the file was received (``received_at``: the SFTP drop's
+    modify time / the route's ``as_of``) wins when the caller knows it: it is
+    precise, while the filename's bare date reads as 00:00Z and would make a
+    newer snapshot look OLDER than an earlier same-day email count (the apply
+    path then drops it). Only without an instant do rows take the filename's
+    day. With neither, the row stays undated and the apply path refuses it."""
+    received_at = str(received_at or "").strip()
+    fd = "" if received_at else _date_from_filename(filename)
+    for ev in events:
+        if ev.get("count_date"):
+            continue
+        if received_at:
+            ev["count_date"] = received_at
+            ev.setdefault("source_received_at", received_at)
+        elif fd:
+            ev["count_date"] = fd
+    return events
+
+
 def parse_inventory_csv(csv_text: str, *, filename: str = "cheney_inventory.csv",
-                        allow_all_zero: bool = False):
+                        allow_all_zero: bool = False, received_at: str = ""):
     """Parse a Cheney daily on-hand CSV into (events, errors).
 
     ``events`` are ``on_hand`` event dicts ready for /api/email/ingest-events.
@@ -143,6 +179,9 @@ def parse_inventory_csv(csv_text: str, *, filename: str = "cheney_inventory.csv"
     Set ``allow_all_zero=True`` only to deliberately zero out counts; by
     default a file whose on-hand column is zero on every row is refused (see
     the module docstring).
+
+    ``received_at`` (ISO UTC instant the file was received) dates rows that
+    have no timestamp column; see :func:`_date_undated`.
     """
     events: list[dict] = []
     errors: list[str] = []
@@ -168,7 +207,7 @@ def parse_inventory_csv(csv_text: str, *, filename: str = "cheney_inventory.csv"
         writable_nonzero = any((e["item"]["quantity"] or 0) > 0 for e in og_events)
         if writable_nonzero or allow_all_zero:
             shape_errors = [e for e in og_errors if "NOT an" not in e]
-            return og_events, shape_errors + conv_errors
+            return _date_undated(og_events, filename, received_at), shape_errors + conv_errors
         head = (f"cheney inventory csv {filename}: this is Cheney's headerless "
                 f"OrderGuide export (catalog + case cost)")
         if og_events:
@@ -238,7 +277,11 @@ def parse_inventory_csv(csv_text: str, *, filename: str = "cheney_inventory.csv"
         # description is used only when the file has no item column.
         variety, unmapped = resolve_variety(
             "", desc, item_no, has_code_column="item" in roles)
-        warehouse = warehouse_from_filename(wh_raw)
+        # The DC column is usually Cheney's DC code ("05", "3005"), which a
+        # name match never resolves; a DC name ("Ocala") still works.
+        warehouse = ((warehouse_from_dc_code(wh_raw)
+                      if re.fullmatch(r"\s*\d{1,6}\s*", wh_raw or "") else "")
+                     or warehouse_from_filename(wh_raw))
         qty = opt_float(cell(row, "qty"))
         if unmapped:
             errors.append(f"cheney csv: unmapped item # (item={_clean_code(item_no)!r}, desc={desc!r})")
@@ -282,4 +325,4 @@ def parse_inventory_csv(csv_text: str, *, filename: str = "cheney_inventory.csv"
 
     if not events and not errors:
         errors.append("cheney inventory csv: parsed no on-hand rows")
-    return events, errors
+    return _date_undated(events, filename, received_at), errors

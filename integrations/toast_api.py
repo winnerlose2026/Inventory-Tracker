@@ -25,7 +25,6 @@ import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Iterable
 
 
 class ToastClientNotConfigured(RuntimeError):
@@ -41,6 +40,20 @@ class ToastAPIError(RuntimeError):
 #: pull retries it).
 _RETRY_429_ATTEMPTS = 3
 _RETRY_AFTER_CAP_S = 20.0
+
+#: Most ordersBulk pages read for one (restaurant, day). Hitting it means the
+#: day was NOT read completely, so it raises instead of returning a partial
+#: day that would then replace the stored one.
+_MAX_PAGES = 50
+
+
+class ToastFetchCancelled(ToastAPIError):
+    """The batch this fetch belonged to ran out of time; stop paging."""
+
+
+def _check_stop(stop) -> None:
+    if stop is not None and stop.is_set():
+        raise ToastFetchCancelled("Toast fetch cancelled: batch time budget spent")
 
 
 def _config() -> dict:
@@ -104,9 +117,13 @@ def _access_token() -> str:
         return access
 
 
-def _get(path: str, params: dict, restaurant_guid: str) -> dict:
+def _get(path: str, params: dict, restaurant_guid: str, stop=None) -> dict:
     """GET a Toast Standard API path with auth + Toast-Restaurant-External-ID
-    header. Returns parsed JSON. Retries once on 401 (stale token)."""
+    header. Returns parsed JSON. Retries once on 401 (stale token).
+
+    ``stop`` (a threading.Event) cancels the call between attempts and
+    during a 429 back-off: the batch sets it when its time budget is spent.
+    """
     cfg = _config()
     qs = "&".join(f"{k}={urllib.request.quote(str(v))}"
                   for k, v in (params or {}).items() if v is not None)
@@ -135,6 +152,7 @@ def _get(path: str, params: dict, restaurant_guid: str) -> dict:
 
     refreshed = False
     for attempt in range(1, _RETRY_429_ATTEMPTS + 1):
+        _check_stop(stop)
         try:
             return _do(_access_token())
         except urllib.error.HTTPError as e:
@@ -157,7 +175,11 @@ def _get(path: str, params: dict, restaurant_guid: str) -> dict:
                 wait = wait or float(2 ** attempt)
                 if wait > _RETRY_AFTER_CAP_S:
                     _fail(e)
-                time.sleep(wait)
+                if stop is not None:
+                    if stop.wait(wait):
+                        _check_stop(stop)
+                else:
+                    time.sleep(wait)
                 continue
             # A 404 is NOT "no orders that day". It used to return [] here,
             # and the caller then remembered the day as empty forever; a
@@ -172,7 +194,7 @@ def _yyyymmdd(date_iso: str) -> str:
 
 
 def fetch_product_mix(restaurant_guid: str, business_date: str,
-                      location_name: str = "") -> list:
+                      location_name: str = "", stop=None) -> list:
     """Return aggregated product-mix rows for one (restaurant, business_date).
 
     Row shape matches /api/sales/ingest:
@@ -181,7 +203,12 @@ def fetch_product_mix(restaurant_guid: str, business_date: str,
 
     Walks /orders/v2/ordersBulk pages and sums selections by item_guid.
     Voided + deleted selections are ignored. Returns [] when Toast has
-    no orders for that date.
+    no orders for that date. Quantities are summed as floats (by-weight
+    items sell fractions); callers round for display.
+
+    Raises ToastAPIError when the day has more than _MAX_PAGES pages (a
+    partial day must not replace the stored one) and ToastFetchCancelled
+    once ``stop`` is set.
     """
     if not restaurant_guid or not business_date:
         return []
@@ -192,12 +219,14 @@ def fetch_product_mix(restaurant_guid: str, business_date: str,
     by_item: dict = {}
 
     while True:
+        _check_stop(stop)
         body = _get(
             "/orders/v2/ordersBulk",
             {"businessDate": yyyymmdd,
              "pageSize":     page_size,
              "page":         page},
             restaurant_guid,
+            stop=stop,
         )
         orders = body if isinstance(body, list) else (body or {}).get("orders") or []
         if not orders:
@@ -231,11 +260,11 @@ def fetch_product_mix(restaurant_guid: str, business_date: str,
                         "item_guid":       item_guid,
                         "item":            name,
                         "menu_group":      menu_group,
-                        "qty":             0,
+                        "qty":             0.0,
                         "gross":           0.0,
                         "net":             0.0,
                     })
-                    slot["qty"]   += int(qty)
+                    slot["qty"]   += qty
                     slot["gross"] += pre_d
                     slot["net"]   += price
                     if not slot["item"] and name:
@@ -243,27 +272,23 @@ def fetch_product_mix(restaurant_guid: str, business_date: str,
                     if not slot["menu_group"] and menu_group:
                         slot["menu_group"] = menu_group
 
-        if len(orders) < page_size or page >= 50:
+        if len(orders) < page_size:
             break
+        if page >= _MAX_PAGES:
+            raise ToastAPIError(
+                f"Toast ordersBulk for {restaurant_guid} {business_date} has "
+                f"more than {_MAX_PAGES} pages; not storing a partial day")
         page += 1
 
     return list(by_item.values())
 
 
-def fetch_product_mix_batch(pairs, max_workers: int = 6,
-                            timeout_s: float = 28.0) -> list:
-    """Fetch product mix for many (restaurant_guid, business_date,
-    location_name) tuples concurrently. Returns a flat list of rows.
-    Per-pair failures are logged but don't kill the batch."""
-    rows, _ok = fetch_product_mix_batch_with_status(
-        pairs, max_workers=max_workers, timeout_s=timeout_s)
-    return rows
-
-
 def fetch_product_mix_batch_with_status(pairs, max_workers: int = 6,
                                         timeout_s: float = 28.0) -> tuple:
-    """Like fetch_product_mix_batch, plus the set of (restaurant_guid,
-    business_date) pairs whose fetch COMPLETED (rows or genuinely no orders).
+    """Fetch product mix for many (restaurant_guid, business_date,
+    location_name) tuples concurrently. Returns (rows, the set of
+    (restaurant_guid, business_date) pairs whose fetch COMPLETED (rows or
+    genuinely no orders)).
 
     The Report tab needs this to tell "Toast says no sales that day" (safe to
     remember as empty) from "that request failed / timed out" (retry next
@@ -295,9 +320,12 @@ def fetch_product_mix_batch_detailed(pairs, max_workers: int = 6,
         return {"rows": out, "ok_pairs": ok_pairs, "failed_pairs": failed,
                 "requested": 0, "error": "", "timed_out": False}
     timed_out = False
+    # Set when the budget is spent: in-flight fetches stop before their next
+    # page / 429 back-off instead of paging on in the background.
+    stop = threading.Event()
     ex = ThreadPoolExecutor(max_workers=max_workers)
     futures = {
-        ex.submit(fetch_product_mix, guid, date, name): (guid, date, name)
+        ex.submit(fetch_product_mix, guid, date, name, stop=stop): (guid, date, name)
         for (guid, date, name) in pairs
     }
     done: set = set()
@@ -317,8 +345,10 @@ def fetch_product_mix_batch_detailed(pairs, max_workers: int = 6,
         print(f"[toast_api] batch fetch stopped at its {timeout_s:.0f}s budget: "
               f"{type(e).__name__}", file=sys.stderr)
     finally:
-        # Do NOT wait for stragglers: cancel what hasn't started and let the
-        # in-flight requests die on their own 20 s socket timeout.
+        # Do NOT wait for stragglers: cancel what hasn't started, tell the
+        # in-flight ones to stop at their next page, and let a request that
+        # is mid-socket die on its own 20 s timeout.
+        stop.set()
         ex.shutdown(wait=False, cancel_futures=True)
     for fut, (guid, date, name) in futures.items():
         if fut not in done:

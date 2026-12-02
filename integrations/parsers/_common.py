@@ -2,6 +2,8 @@
 
 import csv
 import io
+import re
+from datetime import date, datetime
 from typing import Iterator
 
 # Header aliases. Values are lowercased; the loader lowercases incoming
@@ -42,8 +44,63 @@ HEADER_ALIASES: dict[str, list[str]] = {
                         "4wk avg", "8wk avg", "13wk avg",
                         "moving average"],
     "as_of":           ["as_of", "as of", "snapshot timestamp",
-                        "timestamp", "snapshot"],
+                        "timestamp", "snapshot", "count date",
+                        "inventory date", "report date", "as of date"],
 }
+
+
+_FILENAME_DATE_RES = (
+    # 2026-11-30 / 2026_11_30 / 20261130
+    (re.compile(r"(?<!\d)(20\d{2})[-_.]?(\d{2})[-_.]?(\d{2})(?!\d)"), "ymd"),
+    # 11-30-2026 / 11_30_2026
+    (re.compile(r"(?<!\d)(\d{1,2})[-_.](\d{1,2})[-_.](20\d{2})(?!\d)"), "mdy"),
+)
+
+
+def parse_date_iso(raw: str) -> str:
+    """Normalise a date / timestamp cell to ISO-8601, or "" if unreadable.
+
+    A value with a time of day keeps it ("2026-11-30T06:15:00", offset kept
+    when given); a bare date stays a bare date ("2026-11-30"), which the apply
+    path reads as a local calendar day."""
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    t = s[:-1] + "+00:00" if s[-1:] in ("Z", "z") else s
+    try:
+        dt = datetime.fromisoformat(t)
+        return dt.isoformat() if ("T" in t or " " in t.strip()) else dt.date().isoformat()
+    except ValueError:
+        pass
+    for fmt in ("%m/%d/%Y %H:%M:%S", "%m/%d/%Y %H:%M", "%m/%d/%Y %I:%M %p",
+                "%m/%d/%y %H:%M", "%m/%d/%y %I:%M %p"):
+        try:
+            return datetime.strptime(s, fmt).isoformat()
+        except ValueError:
+            continue
+    for fmt in ("%m/%d/%Y", "%m/%d/%y", "%m-%d-%Y", "%Y/%m/%d", "%d-%b-%Y",
+                "%b %d, %Y"):
+        try:
+            return datetime.strptime(s, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return ""
+
+
+def date_from_filename(name: str) -> str:
+    """ISO date embedded in a file name (inventory_20261130.csv), or ""."""
+    base = (name or "").rsplit("/", 1)[-1]
+    for rx, order in _FILENAME_DATE_RES:
+        m = rx.search(base)
+        if not m:
+            continue
+        a, b, c = m.groups()
+        y, mo, d = (a, b, c) if order == "ymd" else (c, a, b)
+        try:
+            return date(int(y), int(mo), int(d)).isoformat()
+        except ValueError:
+            continue
+    return ""
 
 
 def _norm_header(h: str) -> str:
@@ -160,12 +217,25 @@ _KNOWN_VARIETIES = [
 ]
 
 
+# Whole-wheat spellings seen on distributor exports ("WW", "W/W",
+# "WHL WHT", "WHOLE WHT", "WHL WHEAT").
+_WW_RE = re.compile(r"\b(?:ww|w/w|w\.w\.?|wh?l\.? ?wh?e?a?t|whole ?wh?e?a?t|whole wht)\b")
+_EVERYTHING_RE = re.compile(r"every ?thing|evthg|evrythg|evrything|evry")
+_PUMPERNICKEL_RE = re.compile(r"pumper ?nick(?:el|le|l)|pmprnkl|prnkl|pumpernik")
+
+
 def canonical_variety(raw: str) -> str:
     if not raw:
         return ""
-    s = raw.lower()
-    # Compound varieties first so "Whole Wheat Everything" doesn't
-    # match "Everything" alone.
+    s = " ".join(raw.lower().split())
+    # Compound varieties first so "WW Everything" doesn't land on
+    # "Everything" alone (the generic loop below matches "everything" in
+    # "ww everything" before it ever reaches the abbreviation checks).
+    ww = bool(_WW_RE.search(s)) or "wweverything" in s
+    if ww and _EVERYTHING_RE.search(s):
+        return "Whole Wheat Everything"
+    if _PUMPERNICKEL_RE.search(s):
+        return "Pumpernickel"
     for v in _KNOWN_VARIETIES:
         if v.lower() in s:
             return v
@@ -174,11 +244,27 @@ def canonical_variety(raw: str) -> str:
         return "Cinnamon Raisin"
     if "jal ched" in s or "jalapeno ched" in s:
         return "Jalapeno Cheddar"
-    if "ww everything" in s or "wweverything" in s:
-        return "Whole Wheat Everything"
-    if "ww" in s or "whole wht" in s:
+    if "poppy" in s:
+        return "Poppy Seed"
+    if ww:
         return "Whole Wheat"
     return ""
+
+
+def usage_to_cases(weekly_usage, source_unit: str, unit_norm: str,
+                   case_size) -> "float | None":
+    """A row's weekly usage in the same unit as its normalized quantity.
+
+    normalize_to_cases divides an each quantity by the case size; the usage
+    figure on the same row is in the same unit, so it must be divided too or
+    a converted row carries cases on hand next to eaches a week."""
+    if weekly_usage is None:
+        return None
+    u = (source_unit or "").strip().lower()
+    if unit_norm == "cs" and u not in ("cs", "case", "cases", "ca") \
+            and case_size and case_size > 0:
+        return round(float(weekly_usage) / case_size, 2)
+    return weekly_usage
 
 
 def normalize_to_cases(qty: float, source_unit: str,
@@ -196,7 +282,8 @@ def normalize_to_cases(qty: float, source_unit: str,
     u = (source_unit or "").strip().lower()
     if u in ("cs", "case", "cases", "ca"):
         return qty, "cs"
-    if u in ("each", "ea", "eaches", "unit", "units", ""):
+    if u in ("each", "ea", "eaches", "unit", "units", "pc", "pcs", "piece",
+             "pieces", ""):
         if case_size and case_size > 0:
             # Round to 2 decimals — fractional cases are valid (we'll
             # render them as e.g. 2.4 cs in the UI). Inventory writes

@@ -39,8 +39,9 @@ Configuration (env vars)
     FTPS_TLS_SERVER_NAME        name the FTPS server's TLS certificate is
                                 issued to (shared cPanel: its own
                                 *.secureserver.net host, not sftp.hhbagels.com).
-                                Set -> the cert name is checked against it.
-                                The cert CHAIN is always verified.
+                                Unset -> the cert name is checked against
+                                the connect host itself. The cert CHAIN and
+                                NAME are always verified.
 
 Despite the variable names mentioning SFTP, the transport is FTPS
 (port 21 with explicit TLS via ``ftplib.FTP_TLS``). cPanel only
@@ -55,6 +56,7 @@ import ftplib
 import io
 import json
 import os
+import posixpath
 import socket
 import ssl
 import sys
@@ -64,7 +66,7 @@ import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Optional
 
 
 DEFAULT_INCOMING = "incoming"
@@ -147,6 +149,38 @@ def _fingerprint(rf: _RemoteFile) -> str:
 # FTPS transport
 # ---------------------------------------------------------------------------
 
+def _allowed_suffixes() -> list[str]:
+    raw = os.environ.get("FTPS_TLS_ALLOWED_SUFFIXES", ".secureserver.net")
+    out = []
+    for part in raw.split(","):
+        part = part.strip().lower()
+        if part:
+            out.append(part if part.startswith(".") else "." + part)
+    return out
+
+
+def _cert_names_ok(cert, host: str, suffixes: list[str]) -> bool:
+    """True when a verified peer certificate names `host` (wildcards honoured)
+    or a host under one of `suffixes`."""
+    if not cert:
+        return False
+    names = [v.lower() for k, v in cert.get("subjectAltName", ()) if k == "DNS"]
+    if not names:
+        names = [v.lower() for rdn in cert.get("subject", ()) for k, v in rdn
+                 if k == "commonName"]
+    host = (host or "").strip().lower().rstrip(".")
+    for n in names:
+        n = n.rstrip(".")
+        if n == host:
+            return True
+        if n.startswith("*.") and "." in host and host.split(".", 1)[1] == n[2:]:
+            return True
+        base = n[2:] if n.startswith("*.") else n
+        if any(("." + base).endswith(sfx) for sfx in suffixes):
+            return True
+    return False
+
+
 def _connect(host: str, port: int, user: str, password: str,
              timeout: int = 60) -> ftplib.FTP_TLS:
     # GoDaddy shared cPanel hosts the FTPS listener behind a wildcard
@@ -157,10 +191,15 @@ def _connect(host: str, port: int, user: str, password: str,
     # This used to be fixed with CERT_NONE, which also skipped verifying the
     # CHAIN -- anyone on the path could present any cert and collect the FTP
     # passwords / feed fake files (review 2026-10-22). Now the chain is always
-    # verified against the system CAs (CERT_REQUIRED), and the NAME is checked
-    # whenever FTPS_TLS_SERVER_NAME says which name the server's cert carries
-    # (e.g. the cPanel box's own *.secureserver.net hostname). Unset, only the
-    # name check is skipped.
+    # verified against the system CAs (CERT_REQUIRED) AND the name is always
+    # checked (review 2026-12-01):
+    #   - FTPS_TLS_SERVER_NAME set: the standard check against that name (the
+    #     cPanel box's own *.secureserver.net hostname);
+    #   - unset: after the handshake the certificate must name the connect
+    #     host itself or a host under FTPS_TLS_ALLOWED_SUFFIXES (default
+    #     ".secureserver.net", GoDaddy's shared-hosting certs). A cert a
+    #     man-in-the-middle bought for his own domain fails either way, and the
+    #     feed keeps working without the env var.
     ctx = ssl.create_default_context()
     tls_name = (os.environ.get("FTPS_TLS_SERVER_NAME") or "").strip()
     ctx.verify_mode = ssl.CERT_REQUIRED
@@ -175,9 +214,33 @@ def _connect(host: str, port: int, user: str, password: str,
         # use the control socket's peer IP, not self.host.
         ftp.host = tls_name
     ftp.auth()              # explicit TLS handshake
+    if not tls_name:
+        sock = getattr(ftp, "sock", None)
+        cert = sock.getpeercert() if sock is not None else None
+        if not _cert_names_ok(cert, host, _allowed_suffixes()):
+            try:
+                ftp.close()
+            finally:
+                raise ssl.SSLCertVerificationError(
+                    f"FTPS certificate for {host!r} names none of the host or "
+                    f"{', '.join(_allowed_suffixes())} (set FTPS_TLS_SERVER_NAME "
+                    "to the name on the server's certificate)")
     ftp.login(user=user, passwd=password)
     ftp.prot_p()            # encrypt the data channel too
     return ftp
+
+
+def safe_remote_name(name) -> Optional[str]:
+    """A server-supplied file name, or None when it is not a plain file name.
+
+    Names from MLSD/NLST/SFTP listings are joined into remote paths, local
+    temp paths and URLs. A hostile or broken server could answer
+    "../../x", "a/b" or "..\\x"; only a bare name is accepted."""
+    n = str(name or "")
+    if (not n or n in (".", "..") or "/" in n or "\\" in n or ".." in n
+            or "\x00" in n or posixpath.basename(n) != n):
+        return None
+    return n
 
 
 def _list_incoming(ftp: ftplib.FTP_TLS, incoming_dir: str) -> list[_RemoteFile]:
@@ -188,6 +251,10 @@ def _list_incoming(ftp: ftplib.FTP_TLS, incoming_dir: str) -> list[_RemoteFile]:
             if facts.get("type") not in (None, "file"):
                 continue
             if name in (".", ".."):
+                continue
+            if safe_remote_name(name) is None:
+                print(f"[sftp_inbox] skipping unsafe remote name {name!r}",
+                      file=sys.stderr)
                 continue
             size = int(facts.get("size") or 0)
             mtime = str(facts.get("modify") or "")
@@ -208,10 +275,14 @@ def _list_incoming(ftp: ftplib.FTP_TLS, incoming_dir: str) -> list[_RemoteFile]:
         name = full.split("/")[-1]
         if name in (".", ".."):
             continue
+        if safe_remote_name(name) is None:
+            print(f"[sftp_inbox] skipping unsafe remote name {name!r}",
+                  file=sys.stderr)
+            continue
         size = 0
         mtime = ""
         try:
-            ftp.voidcmd(f"TYPE I")
+            ftp.voidcmd("TYPE I")
             size = ftp.size(f"{incoming_dir}/{name}") or 0
         except ftplib.error_perm:
             pass
@@ -396,15 +467,24 @@ def _post_events(events: list[dict], source: str,
 # Orchestration
 # ---------------------------------------------------------------------------
 
+def _mtime_iso(raw: str) -> str:
+    """The MDTM / MLSD modify time as an ISO UTC stamp ("...Z"), or ""."""
+    dt = parse_mtime(raw)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ") if dt is not None else ""
+
+
 def _parse_file(distributor: str, kind: str, name: str,
-                content: bytes) -> tuple[list[dict], list[str]]:
-    """Hand off to the right parser. Returns (events, errors)."""
+                content: bytes, mtime: str = "") -> tuple[list[dict], list[str]]:
+    """Hand off to the right parser. Returns (events, errors). ``mtime`` (the
+    file's MDTM time) dates an inventory row that has no as-of column and no
+    date in the file name -- it is when the file was received."""
     from .parsers import (
         parse_inventory_csv,
         parse_shipments_csv,
     )
     if kind == "inventory":
-        return parse_inventory_csv(distributor, name, content)
+        return parse_inventory_csv(distributor, name, content,
+                                   received_at=_mtime_iso(mtime))
     if kind == "shipments":
         return parse_shipments_csv(distributor, name, content)
     return [], [f"{name}: unknown kind {kind!r}"]
@@ -480,7 +560,8 @@ def pull_account(account: str, distributor: str, *,
                 report.errors.append(f"{rf.name}: download failed: {exc}")
                 continue
 
-            events, parse_errors = _parse_file(distributor, kind, rf.name, content)
+            events, parse_errors = _parse_file(distributor, kind, rf.name, content,
+                                               rf.mtime)
             for err in parse_errors:
                 report.errors.append(f"{rf.name}: {err}")
             if not events:

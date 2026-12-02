@@ -56,10 +56,15 @@ def test_flow_check_flags_the_la_mirada_split(env):
 def test_flow_check_flags_arrived_label_on_a_po_still_on_order(env):
     it, sync, c = env
     _book(sync, "7700002O", order_day=_day(-3))
-    c.post("/api/pending/set-status", json={"po_number": "7700002O",
-                                            "status": "arrived"}, headers=H)
+    # set-status now refuses a bare Arrived label while lines are on order...
+    r = c.post("/api/pending/set-status", json={"po_number": "7700002O",
+                                                "status": "arrived"}, headers=H)
+    assert r.status_code == 400 and r.get_json()["needs_arrival_date"]
+    # ...and a legacy pinned label no longer reads Arrived on the ledger, so
+    # the Pending tab and Inventory agree (still on order).
+    it.save_status_overrides({"7700002O": "arrived"})
     r = c.get("/api/activity/flow-check", headers=H).get_json()
-    assert [i["kind"] for i in r["issues"]] == ["arrived_but_on_order"]
+    assert r["issues"] == []
 
 
 def test_flow_check_notes_a_status_hold_past_its_eta(env):

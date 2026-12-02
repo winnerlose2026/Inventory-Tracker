@@ -28,7 +28,9 @@ jobs:
           python -m pip install --upgrade pip
           # pyyaml is for scripts/safe_push.py's YAML check only (render.yaml
           # and these workflows); the app itself does not import it.
-          pip install -r requirements.txt pytest pyyaml
+          # The exact pins Render installs (requirements.lock satisfies the
+          # ranges in requirements.txt -- a test checks it).
+          pip install -r requirements.lock pytest pyyaml
 
       - name: Syntax gate (byte-compile all sources)
         run: python -m compileall -q .
@@ -75,7 +77,7 @@ jobs:
       - name: Install dependencies (with OCR extras)
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt -r requirements-ocr-usf.txt pytest
+          pip install -r requirements.lock -r requirements-ocr-usf.txt pytest
       - name: Run the OCR-dependent tests
         run: >
           python -m pytest -q -rs
