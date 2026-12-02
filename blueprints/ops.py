@@ -190,4 +190,8 @@ def api_watchdog_run():
         books=body["books"] if isinstance(body.get("books"), bool) else None,
         digest=body["digest"] if isinstance(body.get("digest"), bool) else None,
         send=body.get("send", True) is not False)
+    if res.get("skipped") == "already running":
+        # 409 so callers (scheduler._run_watchdog) can tell "another run holds
+        # the lock" from a pass that ran; the body still says why.
+        return jsonify(res), 409
     return jsonify(res)
