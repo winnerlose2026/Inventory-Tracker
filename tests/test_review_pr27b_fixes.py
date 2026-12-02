@@ -24,6 +24,14 @@ def test_yearless_weeks_across_new_year_take_the_january_column(monkeypatch):
     assert not any("rightmost" in w for w in ws.warnings), ws.warnings
 
 
+def test_yearless_december_left_of_dated_january_takes_january():
+    # f-8b6cb2c6 (follow-up): "12/21", "12/28", "1.4.27" must read January.
+    data = _sheet(["12/21", "12/28", "1.4.27"],
+                  [["1055064", 1150, "BAGEL, PLAIN", 40, 5, 44, 6, 12, 7]])
+    ws = _parse(data)
+    assert ws.lines[0].cases_on_hand == 12
+
+
 def test_dated_then_yearless_label_rolls_into_the_new_year():
     data = _sheet(["12.28.26", "1/4"],
                   [["1055064", 1150, "BAGEL, PLAIN", 44, 6, 12, 7]])

@@ -283,7 +283,13 @@ def parse_worksheet_xlsx(xlsx_bytes: bytes, *, distributor: str,
     if not candidates:
         candidates = pairs  # nothing populated yet; still report the lines
     rightmost = max(candidates, key=lambda p: p[1])
-    if any(p[0] is None for p in candidates):
+    # A yearless label ("6/15", "12/28") can only be guessed into a year, and
+    # around New Year any guess can misorder the weeks. Dates order the
+    # columns only when EVERY populated label carries its own year; otherwise
+    # take the rightmost populated pair (the rep adds each week to the right).
+    def _has_year(c):
+        return _parse_date_label(raw_labels.get(c)) is not None
+    if any(p[0] is None or not _has_year(p[2]) for p in candidates):
         active = rightmost
     else:
         active = max(candidates, key=lambda p: (p[0], p[1]))
