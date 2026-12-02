@@ -124,8 +124,17 @@ def api_production_summary():
           { "key": "2026-W19", "start": "2026-05-04", "end": "2026-05-10",
             "total_cs": 1232,
             "by_distributor": {"Cheney Brothers": 224, "US Foods": 1008, ...},
-            "by_variety": {"Plain": 176, "Everything": 184, ...}
+            "by_variety": {"Plain": 176, "Everything": 184, ...},
+            "header_total_cs": 1240,       # what the sheets' headers printed
+            "header_mismatches": 1         # sheets whose header != line sum
           }, ...
+        ]
+      }
+
+    total_cs, by_distributor and by_variety all add the sheets' LINES, so
+    the three always reconcile; the printed header totals are reported
+    separately (a header that disagrees means a line was dropped or
+    mis-keyed -- see the record's own warning).
         ]
       }
     """
@@ -162,19 +171,27 @@ def api_production_summary():
 
     def _blank(key, start, end):
         return {"key": key, "start": start, "end": end,
-                "total_cs": 0, "by_distributor": {}, "by_variety": {}}
+                "total_cs": 0, "by_distributor": {}, "by_variety": {},
+                "header_total_cs": 0, "header_mismatches": 0}
 
     for r in records:
         key, start, end = bucket_key(r.get("production_date") or "")
         if not key:
             continue
         b = buckets.setdefault(key, _blank(key, start, end))
-        b["total_cs"] += int(r.get("total_cases") or 0)
-        d = r.get("distributor") or "Unassigned"
-        b["by_distributor"][d] = b["by_distributor"].get(d, 0) + int(r.get("total_cases") or 0)
+        line_total = 0
         for line in (r.get("lines") or []):
             v = line.get("variety") or "Unknown"
-            b["by_variety"][v] = b["by_variety"].get(v, 0) + int(line.get("cs_count") or 0)
+            cs = int(line.get("cs_count") or 0)
+            line_total += cs
+            b["by_variety"][v] = b["by_variety"].get(v, 0) + cs
+        b["total_cs"] += line_total
+        d = r.get("distributor") or "Unassigned"
+        b["by_distributor"][d] = b["by_distributor"].get(d, 0) + line_total
+        header = int(r.get("total_cases") or 0)
+        b["header_total_cs"] += header
+        if header and header != line_total:
+            b["header_mismatches"] += 1
 
     # "This week" must be THIS week. buckets[0] used to be the last period
     # that HAD data, so ten weeks without a sheet still showed a healthy
