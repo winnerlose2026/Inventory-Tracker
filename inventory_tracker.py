@@ -1396,9 +1396,18 @@ def _delivery_gate(entry: dict, tracking: dict, warehouse: str = ""):
             # an 8:19 pm EST delivery (2026-12-02T01:19:00+00:00) read "as
             # written" became a 12/02 trigger -- the PO stayed pending all
             # evening. A naive stamp is already the dock's wall time.
+            # A stamp at exactly 00:00:00 -- at ANY offset -- is a bare date
+            # dressed as an instant ("2026-10-21T00:00:00Z" for "delivered
+            # 10/21"): converting it put the delivery on 10/20 at a Central
+            # or Eastern dock, a 10/20 count absorbed it and 168 cs vanished.
+            # apply_event checks the quote against the WRITTEN day, so that
+            # day is the delivery day. Only a real non-midnight instant is
+            # moved to the dock's day.
             from core.util import dock_local_day
             _aware = bool(re.search(r"(?:[zZ]|[+-]\d{2}:?\d{2})$", raw.strip()))
-            raw = ((dock_local_day(raw, warehouse) if _aware and warehouse
+            _midnight = wall_time(raw)[11:19] in ("", "00:00:00")
+            raw = ((dock_local_day(raw, warehouse)
+                    if _aware and warehouse and not _midnight
                     else "") or wall_time(raw)[:10])
         return "delivered", _parse_sane_dt(raw)
     return "none", None

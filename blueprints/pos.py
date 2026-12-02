@@ -134,7 +134,7 @@ def _cw_po_summary(record: dict) -> dict:
     }
 
 
-def _booked_eta(entry: dict, distributor: str) -> str:
+def _booked_eta(entry: dict, distributor: str, warehouse: str = "") -> str:
     """The ETA the PO was booked with -- sync_inventory._apply_po_on_order's
     rule: the later of the PO date and the day its email arrived, plus the
     entry's lead_days (30 for US Foods / Cheney, none for everyone else, who
@@ -155,8 +155,15 @@ def _booked_eta(entry: dict, distributor: str) -> str:
     except ValueError:
         return ""                           # no usable date: wait for an operator
     rcv = parse_dt(entry.get("source_received_at") or "")
-    if rcv is not None and rcv.date() > anchor.date():
-        anchor = datetime.combine(rcv.date(), datetime.min.time())
+    if rcv is not None:
+        # The day the email arrived AT THE DOCK (else the business zone), as
+        # _apply_po_on_order anchors it -- not the UTC day, which made a PO
+        # mailed at 9 pm Eastern a day late when its ship date was cleared.
+        from core.util import _dock_tz, business_tz
+        tz = _dock_tz(warehouse) or business_tz()
+        rcv_day = rcv.astimezone(tz).date()
+        if rcv_day > anchor.date():
+            anchor = datetime.combine(rcv_day, datetime.min.time())
     return (anchor + timedelta(days=lead)).isoformat()
 
 
@@ -319,7 +326,8 @@ def api_on_order_ship_date():
                 _src = entry.get("arrival_source") or ""
                 if _src in LT.DERIVED_SOURCES or _src == "operator":
                     entry.pop("arrival_source", None)
-                    entry["eta"] = _booked_eta(entry, item.get("distributor") or "")
+                    entry["eta"] = _booked_eta(entry, item.get("distributor") or "",
+                                               item.get("warehouse") or "")
             entry["arrival_date"] = arrival_iso
             if ship_iso and not arrival_explicit:
                 entry["eta"] = arrival_iso
@@ -1390,7 +1398,8 @@ def _clear_status_arrival(inv: dict, key_norm: str) -> int:
                       "transit_days", "transit_basis"):
                 entry.pop(k, None)
             entry["arrival_date"] = ""
-            entry["eta"] = _booked_eta(entry, item.get("distributor") or "")
+            entry["eta"] = _booked_eta(entry, item.get("distributor") or "",
+                                       item.get("warehouse") or "")
             ship = (entry.get("ship_date") or "").strip()
             if ship:
                 from integrations import lead_times as LT
@@ -1464,8 +1473,9 @@ def api_chefs_warehouse_pos():
                     arrival_dt = _naive_dt(arrival_str)
                 except ValueError:
                     arrival_dt = None
-            src_ok = ("arrival_source" not in r
-                      or (r.get("arrival_source") or "") == "operator")
+            src_ok = cw_arrival_source_ok(
+                r.get("arrival_source") if "arrival_source" in r else None,
+                arrival_str)
             trk_st = (tracking.get(_pd.norm_po(po_num)) or {}).get("status") or ""
             if trk_st == "delivered" or (
                     arrival_dt and arrival_dt <= now and src_ok
@@ -1903,6 +1913,31 @@ def _date_le(iso_s: str, now, warehouse: str = "") -> bool:
         return False
 
 
+# Since 10/22 every operator-entered Chefs Warehouse ship date stored its
+# ship + transit ESTIMATE as arrival_source "ship+transit", and those used to
+# flip to arrived once the date passed. Requiring a confirmation for them
+# retroactively would turn every such CW PO without a Lineage "delivered"
+# record back to pending / in transit. Estimates dated BEFORE this cutoff keep
+# the old "passed date = arrived" rule; from the cutoff on, a ship + transit
+# estimate needs the operator's arrival or Lineage's confirmed delivery.
+CW_ESTIMATE_ARRIVAL_CUTOFF = "2026-12-02"
+
+
+def cw_arrival_source_ok(source, arrival_date) -> bool:
+    """May a Chefs Warehouse record's PASSED arrival_date call it arrived?
+
+    ``source`` is the record's arrival_source, or None for a legacy record
+    written before arrival_source existed. True for an operator-given
+    arrival, a legacy record, or a ship + transit estimate dated before
+    CW_ESTIMATE_ARRIVAL_CUTOFF (grandfathered)."""
+    if source is None or (source or "") == "operator":
+        return True
+    if (source or "") == "ship+transit":
+        day = str(arrival_date or "").strip()[:10]
+        return bool(day) and day < CW_ESTIMATE_ARRIVAL_CUTOFF
+    return False
+
+
 def _entry_would_roll(entry: dict, item: dict, tracking: dict, tracking_ok: bool,
                       overrides: dict, now) -> bool:
     """Would inventory_tracker._rollover_on_order promote this pending entry
@@ -1912,12 +1947,19 @@ def _entry_would_roll(entry: dict, item: dict, tracking: dict, tracking_ok: bool
     a still-pending PO arrived when this is true for its lines -- a passed
     date alone said "arrived" for POs the rollover kept holding, which
     stopped the chases and hid the po-stuck alert."""
-    from inventory_tracker import _delivery_gate, _lineage_hold_check, _rollover_trigger
+    from inventory_tracker import (_delivery_gate, _delivery_time_known,
+                                   _lineage_hold_check, _rollover_trigger)
     from core.util import dock_midnight_naive
+    wh = item.get("warehouse") or ""
     try:
         if _lineage_hold_check(entry, tracking, tracking_ok) == "hold":
             return False
-        gate, delivered_at = _delivery_gate(entry, tracking)
+        # The SKU's warehouse fixes the day of a date-only confirmation
+        # exactly as the rollover does -- without it the ledger and the
+        # rollover could disagree on which day a delivery landed.
+        gate, delivered_at = _delivery_gate(entry, tracking, wh)
+        exact = (gate == "delivered" and delivered_at is not None
+                 and _delivery_time_known(entry, tracking))
     except Exception:  # noqa: BLE001 -- unknown means held
         return False
     if gate == "hold":
@@ -1932,8 +1974,8 @@ def _entry_would_roll(entry: dict, item: dict, tracking: dict, tracking_ok: bool
         else _rollover_trigger(entry)
     if trigger is None:
         return False
-    if gate != "delivered" and (trigger.hour, trigger.minute, trigger.second) == (0, 0, 0):
-        trigger = dock_midnight_naive(trigger, item.get("warehouse") or "")
+    if not exact and (trigger.hour, trigger.minute, trigger.second) == (0, 0, 0):
+        trigger = dock_midnight_naive(trigger, wh)
     return trigger <= now
 
 
@@ -2217,7 +2259,8 @@ def build_po_ledger() -> list:
                 # A Chefs Warehouse record flips only on an arrival the
                 # operator gave (or a legacy record), or Lineage's confirmed
                 # delivery -- a ship + transit estimate passing is not one.
-                and (dst == "delivered" or _cw_src is None or _cw_src == "operator")):
+                and (dst == "delivered"
+                     or cw_arrival_source_ok(_cw_src, r.get("arrival_date")))):
             status = "arrived"
         elif _shipped:
             status = "in_transit"

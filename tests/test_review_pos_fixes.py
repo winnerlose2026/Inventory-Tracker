@@ -347,8 +347,12 @@ def test_malformed_bodies_are_refused_cleanly(env):
 
 # 14 -- CW status needs an operator arrival or Lineage's confirmation --------
 
-def test_cw_ship_transit_estimate_does_not_flip_to_arrived(env):
+def test_cw_ship_transit_estimate_does_not_flip_to_arrived(env, monkeypatch):
     it, sync, c = env
+    # Estimates dated before CW_ESTIMATE_ARRIVAL_CUTOFF are grandfathered
+    # (tests/test_review_intverify_*); this is the rule from the cutoff on.
+    import blueprints.pos as P
+    monkeypatch.setattr(P, "CW_ESTIMATE_ARRIVAL_CUTOFF", "2000-01-01")
     base = {"warehouse": "Hanover, MD", "ordered_at": f"{_day(-20)}T00:00:00",
             "lines": [{"variety": "Plain", "qty": 56}]}
     it.save_chefs_warehouse_pos([

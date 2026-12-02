@@ -970,8 +970,18 @@ def _apply_events(events: list, limited: bool = False, dry_run: bool = False,
                 results.append({"po_number": ev.get("po_number"), "applied": False,
                                 "reason": why})
                 continue
+        split_override = None
         if kind == "delivered":
             waiting = _split_unconfirmed(key, cache)
+            # An operator who KNOWS every truck landed (the hold reads only
+            # what Lineage wrote on the threads) may override it: a delivered
+            # event for the whole PO with force: true and a reason. The
+            # delivery key never carries force (_SERVER_ONLY_FIELDS).
+            if (waiting and ev.get("force") is True
+                    and str(ev.get("reason") or "").strip()):
+                split_override = {"trucks": sorted(waiting),
+                                  "reason": str(ev.get("reason")).strip()[:300]}
+                waiting = set()
             if waiting:
                 results.append({"po_number": ev.get("po_number"), "applied": False,
                                 "reason": ("split delivery: Lineage named truck(s) "
@@ -987,11 +997,16 @@ def _apply_events(events: list, limited: bool = False, dry_run: bool = False,
             results.append({"po_number": ev.get("po_number"), "applied": False,
                             "reason": "no change (already recorded)"})
             continue
+        if split_override is not None:
+            rec.setdefault("split_hold_overrides", []).append(
+                {**split_override, "at": now.isoformat()})
         tracking[key] = rec
         touched.append(key)
         results.append({"po_number": rec["po_number"], "applied": True,
                         "change": change, "tracking": summary(rec, now),
                         "ledger_status_before": (lr or {}).get("status", "")})
+        if split_override is not None:
+            results[-1]["split_hold_overridden"] = split_override
     inventory = {}
     rederived = None
     if touched and not dry_run:
