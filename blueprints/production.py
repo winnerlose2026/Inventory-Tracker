@@ -7,6 +7,7 @@ from datetime import datetime, timedelta
 
 from flask import Blueprint, jsonify, request
 
+from core.auth import admin_required, production_sender_allowed
 from core.cache import _AGG_CACHE, _data_sig
 from core.errors import _log_exc, _safe_err
 from core.util import with_data_lock
@@ -570,7 +571,7 @@ def api_production_scan():
     """Wide-lookback scan of mailbox(es) for Daily Production sheet emails.
 
     Mirrors the existing /api/email/scan flow but routes recognized
-    Daily Production emails (sender = *@hhbagels.com, subject contains
+    Daily Production emails (sender in PRODUCTION_SENDERS, subject contains
     "Daily Production") through the production PDF parser into
     data/production.json instead of the on_order pipeline.
 
@@ -715,10 +716,10 @@ def api_production_scan():
                 subject = m.get("subject") or ""
                 sender = (((m.get("from") or {}).get("emailAddress") or {})
                           .get("address") or "")
-                # Production emails: sender on hhbagels.com + subject says
-                # "Daily Production" (case-flex)
-                dom = sender.split("@")[-1].lower() if "@" in sender else ""
-                if not (dom == "hhbagels.com" or dom.endswith(".hhbagels.com")):
+                # Production emails: sender in PRODUCTION_SENDERS (the
+                # bakery's named senders, core.auth) + subject says "Daily
+                # Production" (case-flex). Any hhbagels.com From used to do.
+                if not production_sender_allowed(sender):
                     continue
                 if "daily production" not in subject.lower():
                     continue
@@ -875,6 +876,7 @@ def api_production_scan():
 
 
 @production_bp.route("/api/admin/production/renormalize-varieties", methods=["POST"])
+@admin_required
 @with_data_lock
 def api_admin_production_renormalize_varieties():
     """Re-run _normalize_variety on every stored production line.
@@ -1122,6 +1124,7 @@ def api_admin_production_renormalize_varieties():
 
 
 @production_bp.route("/api/admin/production/reclassify", methods=["POST"])
+@admin_required
 @with_data_lock
 def api_admin_production_reclassify():
     """Re-run the warehouse classifier on every stored production record.
@@ -1177,6 +1180,7 @@ def api_admin_production_reclassify():
 
 
 @production_bp.route("/api/admin/production/repair", methods=["POST"])
+@admin_required
 def api_admin_production_repair():
     """One idempotent pass that re-judges every stored production record with
     today's rules (dry_run defaults to TRUE -- pass {"dry_run": false} to
