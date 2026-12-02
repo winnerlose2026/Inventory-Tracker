@@ -1,14 +1,16 @@
-# REFERENCE ONLY -- Render does NOT build from this file.
+# WHAT RENDER INSTALLS (2026-12-01): every service's buildCommand in
+# render.yaml is `pip install -r requirements.lock`, and CI installs the same
+# file, so the suite runs against exactly what ships. render.yaml is
+# reference only -- the dashboard's Build Command must be changed to match
+# (Settings -> Build Command) on each service.
 #
-# The web service and the cron still run `pip install -r requirements.txt`
-# (see render.yaml); switching the build command is a dashboard change. This
-# is `pip freeze` from a clean virtualenv of requirements.txt, taken on
-# 2026-11-12 with Python 3.13.18 (the development sandbox). Production runs
-# Python 3.14.3 (.python-version), where pip may resolve different versions.
+# requirements.txt keeps the RANGES (what the code supports); this file is a
+# `pip freeze` of a clean virtualenv of requirements.txt and must satisfy it
+# (tests/test_review_ops_requirements_lock.py checks that). Taken on
+# 2026-11-12 with Python 3.13.18; every pin is pure Python or ships a
+# Python 3.14 wheel / pure fallback (MarkupSafe), and production runs 3.14.3.
 #
-# Use it to answer "what did the suite last pass against?" and to diff
-# against `pip freeze` on the live service when a dependency release is
-# suspected of breaking something. To regenerate:
+# To regenerate after changing requirements.txt:
 #   python -m venv /tmp/lockvenv && /tmp/lockvenv/bin/pip install -r requirements.txt
 #   /tmp/lockvenv/bin/pip freeze   (keep this header)
 APScheduler==3.11.3

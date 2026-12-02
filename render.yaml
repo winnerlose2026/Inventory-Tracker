@@ -8,6 +8,9 @@
 #     step by hand; where they differ, the dashboard is what runs.
 #   * Every `sync: false` value (secrets, logins, tokens) lives ONLY in the
 #     dashboard. This file lists the key so nobody forgets it exists.
+#   * Builds install requirements.lock (exact pins, checked against the
+#     ranges in requirements.txt by the test suite). The dashboard Build
+#     Command of each service must say the same.
 #   * Deploys: autoDeploy is OFF. The web service is deployed by the GitHub
 #     Actions deploy job (.github/workflows/ci.yml) through its Deploy Hook
 #     after the tests pass; the workflow then waits for /healthz to report
@@ -53,7 +56,7 @@ services:
     plan: starter
     branch: main
     region: virginia
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install -r requirements.lock
     # gunicorn.conf.py holds workers/threads/timeout/bind AND starts the
     # in-process scheduler once via its when_ready hook.
     startCommand: gunicorn -c gunicorn.conf.py app:app
@@ -211,7 +214,7 @@ services:
     # Server mode needs only APP_URL + INVENTORY_API_TOKEN; the MS365_* vars
     # are used by local mode alone.
     schedule: "0 */6 * * *"
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install -r requirements.lock
     # Server mode: /api/email/scan lookback 14 d x 200 msgs/mailbox, freight
     # 14 d (see --server-lookback-days / --freight-lookback-days).
     startCommand: python scripts/cowork_graph_scan.py --lookback-hours 24 --lineage-lookback-hours 2160
@@ -245,7 +248,7 @@ services:
     branch: main
     region: virginia
     schedule: "*/10 * * * *"
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install -r requirements.lock
     startCommand: python scripts/cowork_graph_scan.py --production-ocr-only
     envVars:
       - key: APP_URL
@@ -265,7 +268,7 @@ services:
     region: virginia
     # 14:50 and 20:50 UTC, Monday-Friday (9:50 am / 3:50 pm Eastern in winter).
     schedule: "50 14,20 * * 1-5"
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install -r requirements.lock
     startCommand: python scripts/lineage_followups.py
     envVars:
       - key: APP_URL
