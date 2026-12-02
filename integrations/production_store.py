@@ -339,9 +339,13 @@ def ingest_production_record(records: list, record: dict, *, refresh: bool = Fal
         if mid and r.get("source_message_id") == mid and is_stub(r):
             # A retry of a sheet that could not be read before.
             if record.get("lines"):
+                # Readable now: drop the stub and run the record through the
+                # normal resend/overlap checks below. Swapping it in place
+                # skipped them, so an OCR retry of a sheet whose text copy
+                # had already been booked counted the same bake twice.
                 record["received_at"] = r.get("received_at") or record.get("received_at")
-                records[i] = record
-                return "ingested", record           # readable now
+                del records[i]
+                break
             days = sorted(set(stub_attempt_days(r))
                           | {(record.get("ingested_at") or "")[:10]} - {""})
             r["attempt_days"] = days
@@ -359,6 +363,10 @@ def ingest_production_record(records: list, record: dict, *, refresh: bool = Fal
             return "duplicate", r
         if mid and mid in (r.get("replaced") or []):
             return "duplicate", r
+    if mid and record.get("lines"):
+        for r in records:     # (re-checked after a stub retry broke out early)
+            if mid in (r.get("replaced") or []):
+                return "duplicate", r
     if not record.get("lines"):
         records.append(record)
         return "parse_error", record
@@ -425,8 +433,11 @@ def store_parsed(items: list, *, refresh: bool = False, ledger_index: dict | Non
                     body_po = record.get("po_body") or record.get("po_number") or ""
                     subj_po = record.get("po_subject") or ""
                 resolve_po(record, body_po, subj_po, ledger_index)
+            before = len(records)
             status, stored = ingest_production_record(
                 records, record, refresh=refresh, tombstones=tombstones)
+            if len(records) != before:      # e.g. a retried stub was dropped
+                changed = True
             if status in ("refreshed", "replaced", "superseded", "parse_error", "ingested"):
                 changed = True
             out.append((status, stored))
