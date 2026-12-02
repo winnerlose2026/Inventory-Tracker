@@ -297,10 +297,13 @@ def _fetch_thread_messages(lookback_days: int, subject: str = THREAD_SUBJECT,
             except Exception as exc:  # noqa: BLE001
                 errors.append(f"{user}: list: {_safe_err(exc)}")
                 break
+            oldest = None
             for m in page.get("value", []):
+                sent = parse_dt(m.get("sentDateTime") or "")
+                if sent is not None and (oldest is None or sent < oldest):
+                    oldest = sent
                 if not keep(m.get("subject") or ""):
                     continue
-                sent = parse_dt(m.get("sentDateTime") or "")
                 if sent is None or sent < since:
                     continue
                 key = m.get("internetMessageId") or m.get("id")
@@ -322,6 +325,12 @@ def _fetch_thread_messages(lookback_days: int, subject: str = THREAD_SUBJECT,
                                        limit=20000),
                 }
             url = page.get("@odata.nextLink")
+            # Graph returns $search hits newest first: once a page reaches
+            # past the lookback, the rest is older still. Stopping here keeps
+            # a busy mailbox (>600 hits) from reading as "truncated" -- a
+            # partial sync -- on every run, which blocked follow-ups forever.
+            if oldest is not None and oldest < since:
+                break
     return list(found.values()), errors
 
 
@@ -331,17 +340,26 @@ def api_delivery_sync_threads():
     (status "requested"), and return the threads that still have an open PO,
     with their messages oldest-first and the id to reply on."""
     from inventory_tracker import (
-        data_lock, load_po_delivery, load_po_delivery_threads, save_po_delivery,
-        save_po_delivery_threads,
+        data_lock, load_po_delivery, save_po_delivery, save_po_delivery_threads,
     )
     from integrations.po_delivery import (
         apply_event, is_hh, may_confirm_delivery, norm_po, parse_dt,
-        parse_request_blocks, sender_may_report, summary,
+        parse_request_blocks, summary,
     )
+    # A bad request is the caller's mistake, not a failed feed: 400, and the
+    # delivery-sync health stays as it was (2026-12 review).
+    body = request.get_json(silent=True)
+    if body is None:
+        body = {}
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "body must be a JSON object"}), 400
     try:
-        body = request.get_json(silent=True) or {}
         lookback = max(3, min(int(body.get("lookback_days") or 45), 120))
-        dry_run = bool(body.get("dry_run", False))
+    except (TypeError, ValueError):
+        return jsonify({"ok": False, "error": "lookback_days must be a whole number"}), 400
+    dry_run = body.get("dry_run", False) is True or str(
+        body.get("dry_run", "")).lower() in ("1", "true", "yes")
+    try:
         msgs, errors = _fetch_thread_messages(lookback)
         convs: dict = {}
         for m in msgs:
@@ -383,8 +401,8 @@ def api_delivery_sync_threads():
             ledger = _ledger_by_po()
             now = _now()
             # What this read saw -- the events route checks quotes against it and
-            # send-followups replies off it. A mirror of the mailbox, not tracker
-            # state, so it is refreshed even on a dry run.
+            # send-followups replies off it. A dry run saves none of it (it
+            # only reports what a real sync would do).
             cache = _load_thread_cache()
             cutoff = now - timedelta(days=MESSAGE_CACHE_DAYS)
             cached_msgs = {k: v for k, v in (cache.get("messages") or {}).items()
@@ -499,8 +517,11 @@ def api_delivery_sync_threads():
                     continue
                 ms.sort(key=lambda m: m["sent"])
                 blob = " ".join([ms[0]["subject"]] + [m["text"] for m in ms]).upper()
-                pos = sorted({t for t in _re.findall(r"[A-Z0-9]{5,14}", blob)
-                              if t in ledger or t in tracking})
+                toks = set(_re.findall(r"[A-Z0-9]{5,14}", blob))
+                # "1202942A" is a split truck of all-digit PO 1202942
+                toks |= {t[:-1] for t in toks
+                         if t[-1].isalpha() and t[:-1].isdigit()}
+                pos = sorted({t for t in toks if t in ledger or t in tracking})
                 if not pos:
                     continue
                 for m in ms:
@@ -545,33 +566,32 @@ def api_delivery_sync_threads():
             for conv, notes in unmatched.items():
                 if conv in cache_threads:
                     cache_threads[conv]["unmatched"] = notes
-            save_po_delivery_threads(new_cache)
+            # A dry run reads (and verifies against) the cache it built, saved
+            # nowhere; a real sync saves it first.
+            read_cache = new_cache if dry_run else None
             if not dry_run:
+                save_po_delivery_threads(new_cache)
                 _start_labeling(labels, cached_msgs)
             # Firm appointment changes ("scheduled for 11/11 at 8:30 AM") too,
             # from Lineage or the DC, on any thread about the PO (JD 11/10).
             try:
-                rescheduled = _apply_server_schedules(dry_run=dry_run)
+                rescheduled = _apply_server_schedules(dry_run=dry_run, cache=read_cache)
             except Exception as exc:  # noqa: BLE001 -- never fail the sync
                 _log_exc(exc, "delivery-sync-threads schedule")
                 rescheduled = [{"applied": False, "reason": _safe_err(exc)}]
-            # Planned pickups from Woodside ("Pickup 1100AM/16th"), then the
-            # bakery's notice for any new / changed one (JD 11/17).
+            # Planned pickups from Woodside ("Pickup 1100AM/16th"); the
+            # bakery's notice for any new / changed one goes out below,
+            # after the data lock is released (JD 11/17).
             try:
-                pickups = _apply_server_pickups(dry_run=dry_run)
+                pickups = _apply_server_pickups(dry_run=dry_run, cache=read_cache)
             except Exception as exc:  # noqa: BLE001 -- never fail the sync
                 _log_exc(exc, "delivery-sync-threads pickup")
                 pickups = [{"applied": False, "reason": _safe_err(exc)}]
-            try:
-                pickup_notice = _send_pickup_notices(dry_run=dry_run)
-            except Exception as exc:  # noqa: BLE001 -- never fail the sync
-                _log_exc(exc, "delivery-sync-threads pickup notice")
-                pickup_notice = {"sent": False, "error": _safe_err(exc)}
             # Plain confirmations ("This shows delivered 0900AM/22nd") are
             # applied right here, so the Pending tab moves as soon as the
             # mail is read -- not at the task's next 9:22 / 3:22 run.
             try:
-                confirmed = _apply_server_confirmations(dry_run=dry_run)
+                confirmed = _apply_server_confirmations(dry_run=dry_run, cache=read_cache)
             except Exception as exc:  # noqa: BLE001 -- never fail the sync
                 _log_exc(exc, "delivery-sync-threads confirm")
                 confirmed = [{"applied": False, "reason": _safe_err(exc)}]
@@ -584,29 +604,39 @@ def api_delivery_sync_threads():
                         if rk in fresh:
                             op["tracking"] = summary(fresh[rk], now)
             threads.sort(key=lambda t: t["messages"][-1]["sent"], reverse=True)
-            _record_sync(True, f"{len(threads)} open thread(s), {len(registered)} "
-                               f"registered, {len(untracked)} not in tracker"
-                               + (f"; PARTIAL read: {errors[0]}" if errors else ""),
-                         partial=bool(errors), synced_at=now.isoformat())
-            return jsonify({"ok": True, "lookback_days": lookback, "dry_run": dry_run,
-                            "synced_at": now.isoformat(),
-                            "requested_but_arrived": sorted(requested_arrived),
-                            "confirmed_by_server": confirmed,
-                            "rescheduled_by_server": rescheduled,
-                            "pickups_by_server": pickups,
-                            "pickup_notice": pickup_notice,
-                            "threads": threads, "registered": registered,
-                            "closed": [tracking[k].get("po_number") or k for k in closed
-                                       if tracking[k].get("closed_reason")],
-                            "not_in_tracker": sorted(set(not_in_tracker)),
-                            "evidence_threads": evidence_threads,
-                            "evidence_errors": ev_errors,
-                            "errors": errors})
+            if not dry_run:
+                _record_sync(True, f"{len(threads)} open thread(s), {len(registered)} "
+                                   f"registered, {len(untracked)} not in tracker"
+                                   + (f"; PARTIAL read: {errors[0]}" if errors else ""),
+                             partial=bool(errors), synced_at=now.isoformat())
+            result = {"ok": True, "lookback_days": lookback, "dry_run": dry_run,
+                      "synced_at": now.isoformat(),
+                      "requested_but_arrived": sorted(requested_arrived),
+                      "confirmed_by_server": confirmed,
+                      "rescheduled_by_server": rescheduled,
+                      "pickups_by_server": pickups,
+                      "pickup_notice": None,
+                      "threads": threads, "registered": registered,
+                      "closed": [tracking[k].get("po_number") or k for k in closed
+                                 if tracking[k].get("closed_reason")],
+                      "not_in_tracker": sorted(set(not_in_tracker)),
+                      "evidence_threads": evidence_threads,
+                      "evidence_errors": ev_errors,
+                      "errors": errors}
+        # The bakery's pickup notice: a Graph send, so never under the data
+        # lock (_send_pickup_notices claims / rolls back under it itself).
+        try:
+            result["pickup_notice"] = _send_pickup_notices(dry_run=dry_run)
+        except Exception as exc:  # noqa: BLE001 -- never fail the sync
+            _log_exc(exc, "delivery-sync-threads pickup notice")
+            result["pickup_notice"] = {"sent": False, "error": _safe_err(exc)}
+        return jsonify(result)
     except Exception as exc:  # noqa: BLE001
         _log_exc(exc, "delivery-sync-threads")
         # 500, not 200: the scheduler and the follow-up cron only look at the
         # HTTP status, and a sync that failed every 20 minutes looked healthy.
-        _record_sync(False, _safe_err(exc))
+        if not dry_run:
+            _record_sync(False, _safe_err(exc))
         return jsonify({"ok": False, "error": _safe_err(exc), "threads": [],
                         **_safe_sync_age()}), 500
 
@@ -811,7 +841,8 @@ def _verify_evidence(ev: dict, po_key: str, cache: dict, tracked: bool = True) -
     message wasn't read, its thread doesn't list this PO, the quote isn't in
     it, or -- on a thread about several POs -- nothing ties the message to
     THIS PO. (The sender rule -- Lineage or the DC only -- is apply_event's.)"""
-    from integrations.po_delivery import names_po, own_text, quote_in_text
+    from integrations.po_delivery import (delivered_quote_problem, names_po,
+                                          own_text, quote_in_text)
     evid = dict(ev.get("evidence") or {})
     msg = (cache.get("messages") or {}).get(str(evid.get("message_id") or ""))
     if not msg:
@@ -833,10 +864,18 @@ def _verify_evidence(ev: dict, po_key: str, cache: dict, tracked: bool = True) -
         return ev, (f"that thread covers {len(pos_on_thread)} POs and the message "
                     f"doesn't say which -- quote a message that names {po_key}, or "
                     f"one answering an H&H message that asked about {po_key} alone")
+    # A delivery releases the PO into on-hand: the quote must be a plain,
+    # contiguous confirmation line of that message -- not words stitched
+    # with "..." or cut out of "This has not delivered yet" (2026-12 review).
+    kind = str(ev.get("event") or "").strip().lower()
+    if kind == "delivered":
+        why = delivered_quote_problem(str(evid.get("quote") or ""),
+                                      msg.get("text") or "")
+        if why:
+            return ev, why
     # A schedule read off a one-off delivery thread can't START tracking a PO:
     # tracking holds the PO out of on-hand, and nothing can chase a PO that
     # isn't on a Quote and Schedule thread (it would sit held, unchased).
-    kind = str(ev.get("event") or "").strip().lower()
     if th.get("evidence_only") and not tracked and kind in ("scheduled", "rescheduled"):
         return ev, ("this PO isn't tracked, and a schedule from a one-off delivery "
                     "thread can't start tracking it (only the Quote and Schedule "
@@ -846,16 +885,65 @@ def _verify_evidence(ev: dict, po_key: str, cache: dict, tracked: bool = True) -
     return {**ev, "evidence": evid}, None
 
 
-def _apply_events(events: list, limited: bool = False, dry_run: bool = False) -> dict:
+def _split_trucks_named(key: str, cache: dict) -> tuple:
+    """(trucks, confirmed) for an all-digit PO that Lineage split across
+    trucks: every "<PO><letter>" token Lineage / the DC / a carrier wrote on
+    a thread listing the PO, and the ones a plain confirmation line
+    (po_delivery.confirmation_lines) speaks for -- the line names the token,
+    or the message names that one truck token alone.
+
+    1202942 (CW, 11/23): Lineage billed the second truck as 1202942A. A
+    bare "This shows delivered" for one truck used to release the WHOLE PO."""
+    from integrations.po_delivery import (confirmation_lines, may_confirm_delivery,
+                                          own_text, split_trucks)
+    convs = {c for c, th in (cache.get("threads") or {}).items()
+             if key in (th.get("po_numbers") or [])}
+    trucks, confirmed = set(), set()
+    if not convs or not key.isdigit():
+        return trucks, confirmed
+    for m in (cache.get("messages") or {}).values():
+        if (m.get("conversation_id") or "") not in convs:
+            continue
+        if not may_confirm_delivery(m.get("from") or ""):
+            continue
+        own = own_text(m.get("text") or "")
+        named = split_trucks(own, key)
+        trucks |= named | split_trucks(m.get("subject") or "", key)
+        for line, _kind in confirmation_lines(m.get("text") or ""):
+            on_line = split_trucks(line, key)
+            if on_line:
+                confirmed |= on_line
+            elif len(named) == 1:
+                confirmed |= named
+    return trucks, confirmed
+
+
+def _split_unconfirmed(key: str, cache: dict) -> set:
+    """The split-truck tokens of PO ``key`` not yet confirmed delivered."""
+    trucks, confirmed = _split_trucks_named(key, cache)
+    return trucks - confirmed
+
+
+# What only the server may decide about an event: whether its time is real
+# (time_known -- the quote decides, quote_has_time), whether its date is an
+# estimate, and that the server read it itself (source "server").
+_SERVER_ONLY_FIELDS = ("force", "time_known", "date_estimated", "source")
+
+
+def _apply_events(events: list, limited: bool = False, dry_run: bool = False,
+                  cache: dict = None) -> dict:
     """Verify + apply delivery events (the events route, and the server's own
-    confirmation reader). Caller holds the data lock."""
+    confirmation reader). Caller holds the data lock. ``cache`` is the thread
+    cache to verify against (default: the saved one -- a dry-run sync passes
+    the one it read without saving it)."""
     from inventory_tracker import (
         load_po_delivery, load_po_delivery_threads, save_po_delivery,
     )
     from integrations.po_delivery import apply_event, norm_po, summary
     tracking = load_po_delivery()
     ledger = _ledger_by_po()
-    cache = load_po_delivery_threads() or {}
+    if cache is None:
+        cache = load_po_delivery_threads() or {}
     now = _now()
     results, touched = [], []
     for ev in events:
@@ -868,7 +956,8 @@ def _apply_events(events: list, limited: bool = False, dry_run: bool = False) ->
             continue
         kind = str(ev.get("event") or "").strip().lower()
         if limited:
-            ev.pop("force", None)
+            for k in _SERVER_ONLY_FIELDS:
+                ev.pop(k, None)
             if kind not in ("scheduled", "rescheduled", "picked_up", "delivered",
                             "pickup_scheduled"):
                 results.append({"po_number": ev.get("po_number"), "applied": False,
@@ -880,6 +969,14 @@ def _apply_events(events: list, limited: bool = False, dry_run: bool = False) ->
             if why:
                 results.append({"po_number": ev.get("po_number"), "applied": False,
                                 "reason": why})
+                continue
+        if kind == "delivered":
+            waiting = _split_unconfirmed(key, cache)
+            if waiting:
+                results.append({"po_number": ev.get("po_number"), "applied": False,
+                                "reason": ("split delivery: Lineage named truck(s) "
+                                           + ", ".join(sorted(waiting)) + " -- held "
+                                           "until each is confirmed delivered")})
                 continue
         rec, change, err = apply_event(tracking.get(key), ev, now)
         if err:
@@ -938,7 +1035,7 @@ def _server_confirmations(tracking: dict, ledger: dict, cache: dict, now) -> lis
         HOLD_STATUSES, apply_event, awaiting_final, confirmation_lines,
         delivered_at_from, delivered_by_sent_day, delivered_date_estimated,
         dock_zone, may_confirm_delivery, names_po, on_site_at, own_text,
-        parse_dt, sender_may_report, states_a_day, wall_time,
+        parse_dt, sender_may_report, split_trucks, states_a_day, wall_time,
     )
     threads = cache.get("threads") or {}
     by_conv: dict = {}
@@ -951,6 +1048,11 @@ def _server_confirmations(tracking: dict, ledger: dict, cache: dict, now) -> lis
         awaiting = awaiting_final(rec)
         if ((rec.get("status") not in HOLD_STATUSES and not correcting
              and not awaiting) or rec.get("closed_reason")):
+            continue
+        # A PO Lineage split across trucks: held until every truck it named
+        # is confirmed, then dated by the latest truck's confirmation.
+        trucks, _done = _split_trucks_named(key, cache)
+        if trucks - _done:
             continue
         estimate_day = wall_time(rec.get("delivered_at") or "")[:10] if correcting else ""
         req = parse_dt(rec.get("requested_at") or "")
@@ -981,6 +1083,8 @@ def _server_confirmations(tracking: dict, ledger: dict, cache: dict, now) -> lis
                         ok = named == [key]
                     else:
                         ok = len(pos) == 1 or _answers_only(m, key, pos, cache)
+                    if ok and trucks:
+                        ok = bool(split_trucks(line, key) or split_trucks(own, key))
                     if not ok:
                         continue
                     if kind == "on_site":
@@ -1005,7 +1109,9 @@ def _server_confirmations(tracking: dict, ledger: dict, cache: dict, now) -> lis
                                        "sent": m.get("sent"), "quote": line}}
                     if estimated:
                         ev["date_estimated"] = True
-                    cands.append((not final, not stated, kind == "on_site", sent,
+                    # a split PO arrived with its LAST truck: newest first
+                    order = -sent.timestamp() if trucks else sent.timestamp()
+                    cands.append((not final, not stated, kind == "on_site", order,
                                   not at[1], ev))
         # Lineage / the DC before a third-party carrier; then a line that
         # states the day; then one that says "delivered"
@@ -1149,13 +1255,14 @@ def _server_pickups(tracking: dict, ledger: dict, cache: dict, now) -> list:
     return events
 
 
-def _apply_server_pickups(dry_run: bool = False) -> list:
+def _apply_server_pickups(dry_run: bool = False, cache: dict = None) -> list:
     from inventory_tracker import load_po_delivery, load_po_delivery_threads
-    events = _server_pickups(load_po_delivery(), _ledger_by_po(),
-                             load_po_delivery_threads() or {}, _now())
+    if cache is None:
+        cache = load_po_delivery_threads() or {}
+    events = _server_pickups(load_po_delivery(), _ledger_by_po(), cache, _now())
     if not events:
         return []
-    out = _apply_events(events, dry_run=dry_run)
+    out = _apply_events(events, dry_run=dry_run, cache=cache)
     return [{k: r.get(k) for k in ("po_number", "applied", "reason", "change")}
             for r in out.get("results") or []]
 
@@ -1172,94 +1279,125 @@ def _send_new_mail(sender: str, to, cc, subject: str, body_text: str) -> None:
         "saveToSentItems": True})
 
 
+def _pickup_day_end(day: str):
+    """End of a date-only pickup day in Woodside's zone (PICKUP_ORIGIN_TZ),
+    as aware UTC; None when it isn't a date."""
+    from zoneinfo import ZoneInfo
+    from integrations.po_delivery import PICKUP_ORIGIN_TZ
+    try:
+        d = datetime.fromisoformat(str(day).strip()[:10])
+    except ValueError:
+        return None
+    end = (d + timedelta(days=1)).replace(tzinfo=ZoneInfo(PICKUP_ORIGIN_TZ))
+    return end.astimezone(timezone.utc)
+
+
 def _send_pickup_notices(dry_run: bool = False) -> dict:
     """Email the bakery (po_delivery.pickup_notice_to) about every held PO
     whose Lineage pickup from Woodside is new or changed and still ahead.
-    One email per run. Caller holds the data lock. The notice is recorded
-    before the send and rolled back if the send fails, so it is never sent
-    twice and a failure retries on the next sync."""
-    from inventory_tracker import load_po_delivery, save_po_delivery
+    One email per run. Call it WITHOUT the data lock held: the notice is
+    claimed (recorded) under the lock, sent outside it -- a Graph send can
+    take 30 s and every page of the app waits on that lock -- and then
+    rolled back under the lock if the send failed, so it is never sent twice
+    and a failure retries on the next sync (the send-followups claim
+    pattern)."""
+    from inventory_tracker import data_lock, load_po_delivery, save_po_delivery
     from integrations.po_delivery import (
         FOLLOWUP_FROM, HOLD_STATUSES, parse_dt, pickup_notice, pickup_notice_to,
     )
-    tracking = load_po_delivery()
-    ledger = _ledger_by_po()
-    now = _now()
-    items = []
-    for key, rec in tracking.items():
-        at = rec.get("pickup_at") or ""
-        dt = parse_dt(at)
-        if (rec.get("status") not in HOLD_STATUSES or rec.get("closed_reason")
-                or dt is None):
-            continue
-        if len(at) <= 10:            # date only: still ahead until that day ends
-            dt = dt + timedelta(days=1)
-        if dt < now:
-            continue                 # already gone
-        told = (rec.get("pickup_notice") or {}).get("pickup_at") or ""
-        if told == at:
-            continue
-        lr = ledger.get(key) or {}
-        items.append({"key": key, "po_number": rec.get("po_number") or key,
-                      "distributor": lr.get("distributor", ""),
-                      "warehouse": lr.get("warehouse", ""),
-                      "total_cs": lr.get("total_cs", 0),
-                      "pickup_at": at, "previous": told})
-    if not items:
-        return {"sent": False, "po_numbers": []}
-    subject, body = pickup_notice(items)
-    out = {"sent": False, "po_numbers": [i["po_number"] for i in items],
-           "to": list(pickup_notice_to()), "subject": subject}
-    if dry_run:
-        out["body"] = body
-        return out
-    before = {i["key"]: tracking[i["key"]].get("pickup_notice") for i in items}
-    for i in items:
-        tracking[i["key"]] = {**tracking[i["key"]], "pickup_notice": {
-            "pickup_at": i["pickup_at"], "at": now.isoformat(),
-            "previous": i["previous"], "to": list(pickup_notice_to())}}
-    save_po_delivery(tracking)
+    with data_lock():
+        tracking = load_po_delivery()
+        ledger = _ledger_by_po()
+        now = _now()
+        items = []
+        for key, rec in tracking.items():
+            at = rec.get("pickup_at") or ""
+            dt = parse_dt(at)
+            if (rec.get("status") not in HOLD_STATUSES or rec.get("closed_reason")
+                    or dt is None):
+                continue
+            if len(at) <= 10:
+                # date only: still ahead until that day ends at Woodside
+                # (parse_dt reads a bare date as UTC midnight -- 7 PM the
+                # evening before in New York)
+                dt = _pickup_day_end(at) or dt + timedelta(days=1)
+            if dt < now:
+                continue                 # already gone
+            told = (rec.get("pickup_notice") or {}).get("pickup_at") or ""
+            if told == at:
+                continue
+            lr = ledger.get(key) or {}
+            items.append({"key": key, "po_number": rec.get("po_number") or key,
+                          "distributor": lr.get("distributor", ""),
+                          "warehouse": lr.get("warehouse", ""),
+                          "total_cs": lr.get("total_cs", 0),
+                          "pickup_at": at, "previous": told})
+        if not items:
+            return {"sent": False, "po_numbers": []}
+        subject, body = pickup_notice(items)
+        out = {"sent": False, "po_numbers": [i["po_number"] for i in items],
+               "to": list(pickup_notice_to()), "subject": subject}
+        if dry_run:
+            out["body"] = body
+            return out
+        # 1) claim under the lock: a concurrent sync now sees these as told
+        before = {i["key"]: tracking[i["key"]].get("pickup_notice") for i in items}
+        claimed = {}
+        for i in items:
+            notice = {"pickup_at": i["pickup_at"], "at": now.isoformat(),
+                      "previous": i["previous"], "to": list(pickup_notice_to())}
+            tracking[i["key"]] = {**tracking[i["key"]], "pickup_notice": notice}
+            claimed[i["key"]] = notice
+        save_po_delivery(tracking)
+    # 2) send outside the lock
     try:
         _send_new_mail(FOLLOWUP_FROM, pickup_notice_to(), (), subject, body)
         out["sent"] = True
+        return out
     except Exception as exc:  # noqa: BLE001 -- retry next sync
         _log_exc(exc, "delivery pickup notice")
+        out["error"] = _safe_err(exc)
+    # 3) the send failed: roll back the claims this run made (only where
+    #    nothing newer replaced them meanwhile)
+    with data_lock():
         tracking = load_po_delivery()
         for k, prev in before.items():
-            if k in tracking:
-                r = dict(tracking[k])
-                if prev is None:
-                    r.pop("pickup_notice", None)
-                else:
-                    r["pickup_notice"] = prev
-                tracking[k] = r
+            if k not in tracking or tracking[k].get("pickup_notice") != claimed[k]:
+                continue
+            r = dict(tracking[k])
+            if prev is None:
+                r.pop("pickup_notice", None)
+            else:
+                r["pickup_notice"] = prev
+            tracking[k] = r
         save_po_delivery(tracking)
-        out["error"] = _safe_err(exc)
     return out
 
 
-def _apply_server_schedules(dry_run: bool = False) -> list:
+def _apply_server_schedules(dry_run: bool = False, cache: dict = None) -> list:
     """Read + apply the firm appointment changes now in the thread cache.
     Caller holds the data lock. Returns the applied results."""
     from inventory_tracker import load_po_delivery, load_po_delivery_threads
-    events = _server_schedules(load_po_delivery(), _ledger_by_po(),
-                               load_po_delivery_threads() or {}, _now())
+    if cache is None:
+        cache = load_po_delivery_threads() or {}
+    events = _server_schedules(load_po_delivery(), _ledger_by_po(), cache, _now())
     if not events:
         return []
-    out = _apply_events(events, dry_run=dry_run)
+    out = _apply_events(events, dry_run=dry_run, cache=cache)
     return [{k: r.get(k) for k in ("po_number", "applied", "reason", "change")}
             for r in out.get("results") or []]
 
 
-def _apply_server_confirmations(dry_run: bool = False) -> list:
+def _apply_server_confirmations(dry_run: bool = False, cache: dict = None) -> list:
     """Read + apply the plain confirmations now in the thread cache.
     Caller holds the data lock. Returns the applied results."""
     from inventory_tracker import load_po_delivery, load_po_delivery_threads
-    events = _server_confirmations(load_po_delivery(), _ledger_by_po(),
-                                   load_po_delivery_threads() or {}, _now())
+    if cache is None:
+        cache = load_po_delivery_threads() or {}
+    events = _server_confirmations(load_po_delivery(), _ledger_by_po(), cache, _now())
     if not events:
         return []
-    out = _apply_events(events, dry_run=dry_run)
+    out = _apply_events(events, dry_run=dry_run, cache=cache)
     return [{k: r.get(k) for k in ("po_number", "applied", "reason", "change",
                                    "ledger_status_after")}
             for r in out.get("results") or []]

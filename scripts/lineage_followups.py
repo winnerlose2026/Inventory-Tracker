@@ -16,6 +16,7 @@ Environment:
     DELIVERY_API_TOKEN    the limited delivery token (falls back to
                           INVENTORY_API_TOKEN); sent as X-Inventory-Token
     FOLLOWUP_DRY_RUN=1    (or --dry-run) report what would be sent, send nothing
+                          -- both calls are dry runs, so nothing is written
     FOLLOWUP_LOOKBACK_DAYS  sync lookback, default 60
 
 Exit status (Render marks the run failed on non-zero, which is the alert):
@@ -126,8 +127,12 @@ def run(env=None, argv=None, opener=None, sleep=time.sleep, out=None) -> int:
 
     problems = []
     try:
+        # A dry run must not change anything: the sync too is asked for a
+        # dry run (no tracking writes, no pickup notice to the bakery, no
+        # Outlook labels -- it reports what it would do).
         sync = _post(opener, f"{app_url}/api/pos/delivery/sync-threads", token,
-                     {"lookback_days": lookback}, sleep=sleep)
+                     {"lookback_days": lookback, **({"dry_run": True} if dry_run else {})},
+                     sleep=sleep)
     except CallFailed as exc:
         say(f"lineage-followups: FAILED sync-threads -- {exc}")
         return 1

@@ -15,6 +15,74 @@ from core.util import _norm_po_key
 freight_bp = Blueprint("freight", __name__)
 
 
+def _num(v, kind=float):
+    """A number out of a stored / posted freight field: 2, 2.0, "2.0",
+    "1,234.50", None, "" -> kind; anything unreadable -> 0. One record with
+    pallets "2.0" used to make GET /api/freight/invoices 500 forever."""
+    if isinstance(v, bool):
+        return kind(0)
+    if isinstance(v, (int, float)):
+        x = float(v)
+    else:
+        try:
+            x = float(str(v or "0").replace(",", "").replace("$", "").strip() or 0)
+        except (TypeError, ValueError):
+            return kind(0)
+    if x != x or x in (float("inf"), float("-inf")):      # NaN / inf
+        return kind(0)
+    return kind(round(x)) if kind is int else x
+
+
+def _iso_day(v) -> str:
+    """'2026-05-15' / '2026-05-15T00:00:00' / '05/15/2026' / '5/15/26' ->
+    '2026-05-15'; '' when it isn't a date."""
+    raw = str(v or "").strip()
+    if not raw:
+        return ""
+    for fmt, n in (("%Y-%m-%d", 10), ("%m/%d/%Y", None), ("%m/%d/%y", None)):
+        try:
+            return datetime.strptime(raw[:n] if n else raw, fmt).strftime("%Y-%m-%d")
+        except ValueError:
+            continue
+    return ""
+
+
+def _clean_freight_record(rec: dict) -> dict:
+    """Coerce one invoice record's numbers and dates to the types every
+    reader assumes (total_due float, pallets / cases int, ship_date and
+    invoice_date ISO), and re-derive the per-pallet / per-case costs. A
+    record's list of POs (po_numbers) always includes po_number."""
+    rec = dict(rec)
+    rec["total_due"] = round(_num(rec.get("total_due")), 2)
+    rec["pallets"] = _num(rec.get("pallets"), int)
+    rec["cases"] = _num(rec.get("cases"), int)
+    for fld in ("ship_date", "invoice_date"):
+        if fld in rec:
+            rec[fld] = _iso_day(rec.get(fld))
+    pos = rec.get("po_numbers")
+    pos = [str(p).strip() for p in (pos if isinstance(pos, list) else []) if str(p or "").strip()]
+    first = str(rec.get("po_number") or "").strip()
+    if first and first not in pos:
+        pos.insert(0, first)
+    if pos and not first:
+        rec["po_number"] = pos[0]
+    if pos or "po_numbers" in rec:
+        rec["po_numbers"] = pos
+    t, pl, cs = rec["total_due"], rec["pallets"], rec["cases"]
+    rec["cost_per_pallet"] = round(t / pl, 2) if pl else 0
+    rec["cost_per_case"] = round(t / cs, 4) if cs else 0
+    return rec
+
+
+def _json_body():
+    """The request's JSON object, {} when there is none, or None when the
+    body is not a JSON object (the routes answer 400)."""
+    body = request.get_json(silent=True)
+    if body is None:
+        return {}
+    return body if isinstance(body, dict) else None
+
+
 @freight_bp.route("/api/freight/invoices")
 def api_freight_invoices():
     """Return all Lineage freight invoices, sorted by ship_date desc.
@@ -37,19 +105,19 @@ def api_freight_invoices():
             continue
         if dist and r.get("distributor") != dist:
             continue
-        sd = r.get("ship_date") or ""
+        sd = str(r.get("ship_date") or "")
         if since and sd and sd < since:
             continue
         if until and sd and sd > until:
             continue
         out.append(r)
-    out.sort(key=lambda x: (x.get("ship_date") or "", x.get("invoice_number") or ""),
+    out.sort(key=lambda x: (str(x.get("ship_date") or ""), str(x.get("invoice_number") or "")),
              reverse=True)
     # Also derive a few summary stats so the dashboard doesn't have to
     # recompute them client-side.
-    total_cost = sum(float(r.get("total_due") or 0) for r in out)
-    total_pallets = sum(int(r.get("pallets") or 0) for r in out)
-    total_cases = sum(int(r.get("cases") or 0) for r in out)
+    total_cost = sum(_num(r.get("total_due")) for r in out)
+    total_pallets = sum(_num(r.get("pallets"), int) for r in out)
+    total_cases = sum(_num(r.get("cases"), int) for r in out)
     # Aggregate by line-item category (Basis Item / Fuel Surcharge /
     # Lumper / Detention / ...). Each Lineage invoice breaks the total
     # into one or more line items, and operators want to see the
@@ -61,14 +129,16 @@ def api_freight_invoices():
         bd = by_dc.setdefault(dc, {"count": 0, "cost": 0.0,
                                    "pallets": 0, "cases": 0})
         bd["count"]   += 1
-        bd["cost"]    += float(r.get("total_due") or 0)
-        bd["pallets"] += int(r.get("pallets") or 0)
-        bd["cases"]   += int(r.get("cases") or 0)
+        bd["cost"]    += _num(r.get("total_due"))
+        bd["pallets"] += _num(r.get("pallets"), int)
+        bd["cases"]   += _num(r.get("cases"), int)
         for li in (r.get("line_items") or []):
-            desc = (li.get("description") or "Other").strip()
+            if not isinstance(li, dict):
+                continue
+            desc = (str(li.get("description") or "") or "Other").strip()
             bc = by_category.setdefault(desc, {"count": 0, "total": 0.0})
             bc["count"] += 1
-            bc["total"] += float(li.get("total") or 0)
+            bc["total"] += _num((li or {}).get("total") if isinstance(li, dict) else 0)
     # Round for clean transit
     for v in by_category.values():
         v["total"] = round(v["total"], 2)
@@ -116,7 +186,9 @@ def api_freight_ingest():
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False,
                         "error": _safe_err(exc, "import")}), 500
-    body = request.json or {}
+    body = _json_body()
+    if body is None:
+        return jsonify({"ok": False, "error": "body must be a JSON object"}), 400
     dry_run = bool(body.get("dry_run", False))
     source = str(body.get("source") or "external").strip() or "external"
     raw = body.get("invoices") or []
@@ -140,16 +212,10 @@ def api_freight_ingest():
             errors.append(f"invoices[{idx}]: missing invoice_number")
             skipped += 1
             continue
-        # Re-derive cost_per_pallet / cost_per_case server-side so we
-        # never trust client math. Clients may omit them entirely.
-        try:
-            total = float(rec.get("total_due") or 0)
-            pallets = int(rec.get("pallets") or 0)
-            cases = int(rec.get("cases") or 0)
-        except (TypeError, ValueError):
-            total = pallets = cases = 0
-        rec["cost_per_pallet"] = round(total / pallets, 2) if pallets else 0
-        rec["cost_per_case"]   = round(total / cases, 4) if cases else 0
+        # Coerce numbers / dates and re-derive cost_per_pallet /
+        # cost_per_case server-side so we never trust client math (or
+        # types: pallets "2.0" broke the invoice list). Clients may omit them.
+        rec = _clean_freight_record(rec)
         # Stamp ingest source + time
         rec.setdefault("source", source)
         rec["ingested_at"] = rec.get("ingested_at") or now
@@ -213,6 +279,7 @@ def api_freight_scan():
     import json as _json
     import os as _os
     import re as _re
+    import socket
     import sys as _sys
     import traceback as _tb
     import urllib.error
@@ -222,14 +289,27 @@ def api_freight_scan():
     from dataclasses import asdict
     from datetime import datetime, timezone, timedelta
 
-    body = request.json or {}
+    # A bad request answers 400 before anything runs: it is the caller's
+    # mistake, and must not mark the freight-scan feed failed.
+    body = _json_body()
+    if body is None:
+        return jsonify({"ok": False, "error": "body must be a JSON object"}), 400
     dry_run = bool(body.get("dry_run", False))
     # Optional explicit ISO date window (YYYY-MM-DD). When set, supersedes
     # lookback_days. Lets the caller batch a multi-year backfill into
     # bite-sized 6-month windows so each request fits within gunicorn's
     # 180s timeout.
+    for fld in ("since_date", "until_date", "mailboxes"):
+        if body.get(fld) is not None and not isinstance(body.get(fld), str):
+            return jsonify({"ok": False, "error": f"{fld} must be a string"}), 400
     since_date = (body.get("since_date") or "").strip()
     until_date = (body.get("until_date") or "").strip()
+    for fld, val in (("since_date", since_date), ("until_date", until_date)):
+        if val:
+            try:
+                datetime.fromisoformat(val)
+            except ValueError:
+                return jsonify({"ok": False, "error": f"bad {fld} {val!r}"}), 400
     try:
         lookback_days = int(body.get("lookback_days") or 730)
     except (TypeError, ValueError):
@@ -311,8 +391,27 @@ def api_freight_scan():
         if (urllib.parse.urlparse(url).hostname or "").lower() not in _TRUSTED_OUTBOUND_HOSTS:
             raise ValueError("refusing outbound request to untrusted host")
         req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
-        with urllib.request.urlopen(req, timeout=120) as resp:
-            return resp.read()
+        # Same retry as _graph_get: one 504 / timeout on an attachment used
+        # to fail the whole scan.
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req, timeout=120) as resp:
+                    return resp.read()
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (429, 500, 502, 503, 504) or attempt == 2:
+                    raise
+                try:
+                    wait = float(exc.headers.get("Retry-After") or 0)
+                except (TypeError, ValueError):
+                    wait = 0.0
+                _time.sleep(min(max(wait, 3.0 * (attempt + 1)), 20.0))
+            except (urllib.error.URLError, TimeoutError, socket.timeout):
+                if attempt == 2:
+                    raise
+                _time.sleep(3.0 * (attempt + 1))
+
+    _NET_ERRORS = (urllib.error.HTTPError, urllib.error.URLError, TimeoutError,
+                   socket.timeout)
 
     errors: list[str] = []
     seen = 0
@@ -408,7 +507,7 @@ def api_freight_scan():
                         atts_resp = _graph_get(token,
                             f"/users/{user}/messages/{urllib.parse.quote(mid)}/attachments"
                             "?$select=id,name,contentType,size")
-                    except urllib.error.HTTPError as exc:
+                    except _NET_ERRORS:
                         errors.append(f"{mid[:12]}.. list-att failed")
                         continue
                     for a in (atts_resp.get("value") or []):
@@ -433,7 +532,7 @@ def api_freight_scan():
                             ab = _graph_get_bytes(token,
                                 f"/users/{user}/messages/{urllib.parse.quote(mid)}"
                                 f"/attachments/{urllib.parse.quote(a.get('id') or '')}/$value")
-                        except urllib.error.HTTPError as exc:
+                        except _NET_ERRORS:
                             errors.append(f"{mid[:12]}.. fetch-att failed")
                             continue
                         pdfs: list[tuple[str, bytes]] = []
@@ -480,20 +579,31 @@ def api_freight_scan():
                             parsed_invoices.append(asdict(inv))
                 # Next page
                 list_url = page.get("@odata.nextLink")
-    except urllib.error.HTTPError as exc:
-        _log_exc(exc, "freight graph")
-        _record_freight_scan(False, f"graph error: {_safe_err(exc)}")
-        return jsonify({
-            "ok": False,
-            "error": "internal error (graph)",
-            "errors": errors,
-        }), 200
     except Exception as exc:  # noqa: BLE001
-        _log_exc(exc, "freight scan")
-        _record_freight_scan(False, _safe_err(exc))
+        graph = isinstance(exc, urllib.error.HTTPError)
+        _log_exc(exc, "freight graph" if graph else "freight scan")
+        # Keep what was already parsed: a listing that failed half-way
+        # used to throw away every invoice read before it.
+        saved = 0
+        if parsed_invoices:
+            try:
+                a, u, _t = _merge_freight_invoices(
+                    [_clean_freight_record(r) for r in parsed_invoices
+                     if str(r.get("invoice_number") or "").strip()], dry_run)
+                saved = a + u
+                if not dry_run and saved:
+                    apply_freight_ship_dates()
+            except Exception as exc2:  # noqa: BLE001
+                _log_exc(exc2, "freight partial merge")
+        if not dry_run:
+            _record_freight_scan(False, (f"graph error: {_safe_err(exc)}" if graph
+                                         else _safe_err(exc))
+                                 + (f"; kept {saved} invoice(s) parsed before it"
+                                    if saved else ""))
         return jsonify({
             "ok": False,
-            "error": "internal error",
+            "error": "internal error (graph)" if graph else "internal error",
+            "invoices_saved": saved,
             "errors": errors,
         }), 200
 
@@ -504,14 +614,7 @@ def api_freight_scan():
         ino = str(rec.get("invoice_number") or "").strip()
         if not ino:
             continue
-        try:
-            t = float(rec.get("total_due") or 0)
-            pl = int(rec.get("pallets") or 0)
-            cs = int(rec.get("cases") or 0)
-        except (TypeError, ValueError):
-            t = pl = cs = 0
-        rec["cost_per_pallet"] = round(t / pl, 2) if pl else 0
-        rec["cost_per_case"]   = round(t / cs, 4) if cs else 0
+        rec = _clean_freight_record(rec)
         rec["ingested_at"]     = rec.get("ingested_at") or now
         accepted.append(rec)
     try:
@@ -654,7 +757,8 @@ def current_lead_time_model() -> dict:
             "samples": samples, "excluded": excluded}
 
 
-def rederive_estimated_arrivals(dry_run: bool = False, model: dict = None) -> dict:
+def rederive_estimated_arrivals(dry_run: bool = False, model: dict = None,
+                                audit_source: str = "rederive-estimated-arrivals") -> dict:
     """Re-estimate every not-yet-arrived arrival that was derived from a ship
     date (ship + transit), using the current learned transit per location.
 
@@ -742,7 +846,7 @@ def rederive_estimated_arrivals(dry_run: bool = False, model: dict = None) -> di
                             continue
                         seen_a.add(k)
                         rows.append({
-                            "ts": ts, "source": "rederive-estimated-arrivals",
+                            "ts": ts, "source": audit_source,
                             "event_type": "arrival_rederived",
                             "name": f"PO {c['po_number']}",
                             "warehouse": c["warehouse"], "po_number": c["po_number"],
@@ -770,7 +874,9 @@ def rederive_estimated_arrivals(dry_run: bool = False, model: dict = None) -> di
 def api_freight_apply_ship_dates():
     """Backfill freight ship dates onto pending POs (idempotent). Runs
     automatically after every freight ingest; this is the manual trigger."""
-    body = request.json or {}
+    body = _json_body()
+    if body is None:
+        return jsonify({"ok": False, "error": "body must be a JSON object"}), 400
     try:
         return jsonify({"ok": True, **apply_freight_ship_dates(
             dry_run=bool(body.get("dry_run", False)))})
@@ -795,12 +901,17 @@ def _merge_freight_invoices(records: list, dry_run: bool) -> tuple:
     added = updated = 0
     with data_lock():
         existing = load_freight_invoices()
-        by_inv = {str(r.get("invoice_number") or ""): r
-                  for r in existing if r.get("invoice_number")}
+        # Stored records are cleaned too, so one bad value saved before the
+        # coercion existed heals on the next merge.
+        by_inv = {str(r.get("invoice_number") or ""): _clean_freight_record(r)
+                  for r in existing if isinstance(r, dict) and r.get("invoice_number")}
         for rec in records:
+            if not isinstance(rec, dict):
+                continue
             ino = str(rec.get("invoice_number") or "").strip()
             if not ino:
                 continue
+            rec = _clean_freight_record(rec)
             old = by_inv.get(ino)
             if old is not None:
                 for fld in _FREIGHT_KEEP_IF_BLANK:
@@ -809,14 +920,17 @@ def _merge_freight_invoices(records: list, dry_run: bool) -> tuple:
                         rec.setdefault("kept_from_prior", [])
                         if fld not in rec["kept_from_prior"]:
                             rec["kept_from_prior"].append(fld)
+                if not rec.get("po_numbers") and old.get("po_numbers"):
+                    rec["po_numbers"] = list(old["po_numbers"])
+                rec = _clean_freight_record(rec)
                 updated += 1
             else:
                 added += 1
             by_inv[ino] = rec
         if not dry_run and records:
             merged = sorted(by_inv.values(),
-                            key=lambda x: (x.get("ship_date") or "",
-                                           x.get("invoice_number") or ""))
+                            key=lambda x: (str(x.get("ship_date") or ""),
+                                           str(x.get("invoice_number") or "")))
             save_freight_invoices(merged)
         return added, updated, len(by_inv)
 
@@ -896,12 +1010,19 @@ def _freight_ship_date_index() -> dict:
             idx[key] = sd
 
     for inv in invoices or []:
-        sd = (inv.get("ship_date") or "").strip()
+        if not isinstance(inv, dict):
+            continue
+        sd = _iso_day(inv.get("ship_date"))
         if not sd:
             continue
-        key = _norm_po_key(inv.get("po_number") or "")
-        if key:
-            _put(key, sd)
+        # One truck can carry several POs ("PO: 1202942, PO: 1202950"):
+        # every one of them shipped that day.
+        pos = inv.get("po_numbers") if isinstance(inv.get("po_numbers"), list) else []
+        keys = [k for k in dict.fromkeys(_norm_po_key(p or "")
+                                         for p in [inv.get("po_number")] + pos) if k]
+        if keys:
+            for key in keys:
+                _put(key, sd)
             continue
         fam = _dist_family(inv.get("distributor")) or _dist_family(inv.get("consignee_name"))
         if not fam:
@@ -1033,24 +1154,11 @@ def api_freight_lead_times_apply():
     body = request.get_json(silent=True) or {}
     dry_run = body.get("dry_run", True) is not False
     try:
-        out = rederive_estimated_arrivals(dry_run=dry_run)
-        if not dry_run and out.get("changes"):
-            # One audit row per PO moved (old -> new arrival), so a re-estimate
-            # run by hand is traceable like any other inventory change.
-            try:
-                from inventory_tracker import append_inventory_audit, data_lock
-                ts = datetime.now().isoformat(timespec="seconds")
-                with data_lock():
-                    append_inventory_audit([{
-                        "ts": ts, "source": "lead-times-apply",
-                        "event_type": "arrival_estimate",
-                        "po_number": c["po_number"], "warehouse": c["warehouse"],
-                        "name": f"PO {c['po_number']} ({c['where']})",
-                        "old_arrival": c["old_arrival"], "new_arrival": c["new_arrival"],
-                        "transit_days": c["transit_days"], "basis": c["basis"]}
-                        for c in out["changes"]])
-            except Exception as exc:  # noqa: BLE001 -- audit is best-effort
-                _log_exc(exc, "lead-times apply audit")
+        # rederive_estimated_arrivals writes one audit row per PO it moves
+        # (old -> new arrival); this route used to write a second, duplicate
+        # set. The rows say it was run by hand.
+        out = rederive_estimated_arrivals(dry_run=dry_run,
+                                          audit_source="lead-times-apply")
         return jsonify({"ok": True, **out})
     except Exception as exc:  # noqa: BLE001
         _log_exc(exc, "lead-times apply")

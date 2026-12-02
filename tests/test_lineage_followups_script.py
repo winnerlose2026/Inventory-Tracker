@@ -90,8 +90,14 @@ def test_dry_run_flag_and_env():
     code, lines, calls = _run([SYNC_OK, dict(SEND_OK, sent=0, emails=[{"would_send": True}])],
                               argv=["--dry-run"])
     assert code == 0 and calls[1]["body"] == {"dry_run": True} and "DRY RUN" in lines[0]
+    # the sync is a dry run too: it used to run live (writes, pickup notice
+    # to the bakery, Outlook labels) under --dry-run
+    assert calls[0]["body"] == {"lookback_days": 60, "dry_run": True}
     _, _, calls = _run([SYNC_OK, SEND_OK], env=dict(ENV, FOLLOWUP_DRY_RUN="1"))
     assert calls[1]["body"] == {"dry_run": True}
+    assert calls[0]["body"]["dry_run"] is True
+    _, _, calls = _run([SYNC_OK, SEND_OK])
+    assert calls[0]["body"] == {"lookback_days": 60} and calls[1]["body"] == {"dry_run": False}
 
 
 def test_retries_gateway_errors_and_timeouts_twice_then_fails():

@@ -43,7 +43,8 @@ def _scheduled_past():
     rec, _, err = D.apply_event(rec, dict(
         SCHEDULED_1015, delivery_appt="2026-10-05T08:00:00-05:00",
         pickup_at="2026-10-02T13:00:00-04:00",
-        evidence=dict(SCHEDULED_1015["evidence"], sent="2026-10-02T14:49:57Z")),
+        evidence=dict(SCHEDULED_1015["evidence"], sent="2026-10-02T14:49:57Z",
+                      quote="Pickup 10/2, appointment 10/5/2026 8:00 AM PO # 393072B2")),
         NOW - timedelta(days=13))
     assert not err, err
     return rec

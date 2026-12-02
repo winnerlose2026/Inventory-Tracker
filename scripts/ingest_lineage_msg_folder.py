@@ -48,8 +48,10 @@ def _walk_msg(folder: Path) -> list[dict]:
     """Walk every .msg file in ``folder`` and return a list of parsed
     FreightInvoice dicts."""
     records: list[dict] = []
-    msg_paths = sorted(glob.glob(str(folder / "*.msg")) +
-                       glob.glob(str(folder / "**/*.msg"), recursive=True))
+    # "**/*.msg" already matches the top level too: dedupe, or every
+    # top-level file was parsed (and posted) twice.
+    msg_paths = sorted(set(glob.glob(str(folder / "*.msg")) +
+                           glob.glob(str(folder / "**/*.msg"), recursive=True)))
     for path in msg_paths:
         try:
             m = extract_msg.openMsg(path)
@@ -108,7 +110,6 @@ def _post(app_url: str, token: str, records: list[dict],
                                  headers={
                                      "Content-Type": "application/json",
                                      "X-Inventory-Token": token,
-                                     "Authorization": f"Bearer {token}",
                                  })
     with urllib.request.urlopen(req, timeout=120) as resp:
         return json.loads(resp.read().decode("utf-8"))
@@ -141,6 +142,12 @@ def main() -> int:
 
     if args.print_records:
         print(json.dumps(records, indent=2))
+        return 0
+
+    if args.dry_run:
+        # Parse only: nothing leaves this machine.
+        print(f"DRY RUN: would POST {len(records)} invoice(s); nothing sent",
+              file=sys.stderr)
         return 0
 
     if not args.app_url or not args.api_token:
