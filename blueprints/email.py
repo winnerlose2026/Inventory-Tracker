@@ -1088,7 +1088,66 @@ def api_email_send():
                                    reply_to=reply_to, content_type=content_type,
                                    attachments=attachments)
 
+        client = EmailInboxClient()
+        _tok: list = []
+
+        def _token():
+            # Fetched on first use: a plain dry run never needs Graph.
+            if not _tok:
+                _tok.append(client._ms365_token())
+            return _tok[0]
+        uq = urllib.parse.quote
+
+        def _recips(addrs):
+            return [{"emailAddress": {"address": a}} for a in addrs]
+
+        def _discard_draft(did):
+            if not did:
+                return
+            try:
+                _graph("DELETE", f"{GRAPH_BASE}/users/{uq(sender)}/messages/{uq(did)}")
+            except Exception as exc:  # noqa: BLE001 -- best effort
+                _log_exc(exc, "email send: delete orphan draft")
+
+        def _graph(method, url, data=None):
+            payload = None if data is None else _json.dumps(data).encode("utf-8")
+            headers = {"Authorization": f"Bearer {_token()}"}
+            if payload is not None:
+                headers["Content-Type"] = "application/json"
+            if (urllib.parse.urlparse(url).hostname or "").lower() not in _TRUSTED_OUTBOUND_HOSTS:
+                raise ValueError("refusing outbound request to untrusted host")
+            req = urllib.request.Request(url, data=payload, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = resp.read()
+                return resp.status, (raw.decode("utf-8", "replace") if raw else "")
+
+        _REPLY_REFUSED = ("reply_to_message_id must be a message from a "
+                          "distributor / rep address, or our own message to one")
+
+        def _reply_original_ok() -> bool:
+            # A key may only reply to (and quote) mail FROM a distributor /
+            # rep / partner: createReply copies the original thread into the
+            # draft, so replying to any message id could leak internal mail
+            # to an allowed recipient.
+            _, orig_raw = _graph(
+                "GET", f"{GRAPH_BASE}/users/{uq(sender)}/messages/{uq(reply_to)}"
+                       "?$select=from,toRecipients,ccRecipients")
+            return _reply_original_allowed(_json.loads(orig_raw or "{}"))
+
         if dry_run:
+            # The same reply-target check the real send runs, so a dry run
+            # that answers ok means the send will pass it too (it used to
+            # return before the check and say ok for a refused reply).
+            if reply_to and token_caller:
+                try:
+                    reply_ok = _reply_original_ok()
+                except urllib.error.HTTPError as exc:
+                    return jsonify({"ok": False, "dry_run": True,
+                                    "error": _safe_err(exc, "graph send"),
+                                    "detail": ""}), 200
+                if not reply_ok:
+                    return jsonify({"ok": False, "dry_run": True,
+                                    "error": _REPLY_REFUSED}), 400
             return jsonify({"ok": True, "sent": False, "dry_run": True,
                             "from": sender, "from_overridden": from_overridden,
                             "to": to, "cc": cc, "inline_images": len(attachments),
@@ -1105,52 +1164,13 @@ def api_email_send():
                                 "to": to, "cc": cc, "subject": subject,
                                 "threaded": bool(reply_to)})
 
-        client = EmailInboxClient()
-        token = client._ms365_token()
-        uq = urllib.parse.quote
-
-        def _recips(addrs):
-            return [{"emailAddress": {"address": a}} for a in addrs]
-
-        def _discard_draft(did):
-            if not did:
-                return
-            try:
-                _graph("DELETE", f"{GRAPH_BASE}/users/{uq(sender)}/messages/{uq(did)}")
-            except Exception as exc:  # noqa: BLE001 -- best effort
-                _log_exc(exc, "email send: delete orphan draft")
-
-        def _graph(method, url, data=None):
-            payload = None if data is None else _json.dumps(data).encode("utf-8")
-            headers = {"Authorization": f"Bearer {token}"}
-            if payload is not None:
-                headers["Content-Type"] = "application/json"
-            if (urllib.parse.urlparse(url).hostname or "").lower() not in _TRUSTED_OUTBOUND_HOSTS:
-                raise ValueError("refusing outbound request to untrusted host")
-            req = urllib.request.Request(url, data=payload, headers=headers, method=method)
-            with urllib.request.urlopen(req, timeout=30) as resp:
-                raw = resp.read()
-                return resp.status, (raw.decode("utf-8", "replace") if raw else "")
-
         draft_id = None
         try:
             if reply_to:
                 base = f"{GRAPH_BASE}/users/{uq(sender)}/messages/{uq(reply_to)}"
-                if token_caller:
-                    # A key may only reply to (and quote) mail FROM a
-                    # distributor / rep / partner: createReply copies the
-                    # original thread into the draft, so replying to any
-                    # message id could leak internal mail to an allowed
-                    # recipient.
-                    _, orig_raw = _graph(
-                        "GET", base + "?$select=from,toRecipients,ccRecipients")
-                    if not _reply_original_allowed(_json.loads(orig_raw or "{}")):
-                        _sent_log_finish(send_key, sent=False, force=force)
-                        return jsonify({
-                            "ok": False,
-                            "error": "reply_to_message_id must be a message "
-                                     "from a distributor / rep address, or our "
-                                     "own message to one"}), 400
+                if token_caller and not _reply_original_ok():
+                    _sent_log_finish(send_key, sent=False, force=force)
+                    return jsonify({"ok": False, "error": _REPLY_REFUSED}), 400
                 # Reply in-thread: createReply -> patch body/recipients ->
                 # attach inline images -> send. Graph always files a sent
                 # draft in Sent Items (save_to_sent_items cannot turn that off).
