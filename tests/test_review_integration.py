@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -18,7 +19,7 @@ def test_freight_scan_ignores_a_lineage_subject_from_an_outside_sender(monkeypat
 
     def urlopen(req, timeout=None):
         url = req.full_url
-        if "login.microsoftonline.com" in url:
+        if urllib.parse.urlparse(url).hostname == "login.microsoftonline.com":
             return _Resp({"access_token": "graph-tok"})
         if "/attachments" in url:
             fetched.append(url)

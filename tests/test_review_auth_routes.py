@@ -223,7 +223,9 @@ def test_html_pages_carry_a_csp_and_json_does_not(client):
     r = client.get("/login")
     csp = r.headers["Content-Security-Policy"]
     assert "default-src 'self'" in csp and "frame-ancestors 'self' https://*.myshopify.com" in csp
-    assert "https://fonts.googleapis.com" in csp and "https://fonts.gstatic.com" in csp
+    sources = {d.split()[0]: d.split()[1:] for d in csp.split("; ")}
+    assert "https://fonts.googleapis.com" in sources["style-src"]
+    assert "https://fonts.gstatic.com" in sources["font-src"]
     r = client.get("/api/warehouses", headers={"X-Inventory-Token": MASTER})
     assert r.status_code == 200 and "Content-Security-Policy" not in r.headers
 

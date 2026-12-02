@@ -19,6 +19,7 @@ import socket
 import sys
 import types
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -153,7 +154,7 @@ def test_scan_survives_attachment_timeouts_and_keeps_what_it_parsed(env, tmp_pat
 
     def urlopen(req, timeout=None):
         url = req.full_url
-        if "login.microsoftonline.com" in url:
+        if urllib.parse.urlparse(url).hostname == "login.microsoftonline.com":
             return _Resp({"access_token": "g"})
         if url.endswith("/m1/attachments/a1/$value"):
             if state["m1_fails"]:
