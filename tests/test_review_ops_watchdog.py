@@ -6,7 +6,7 @@ from datetime import datetime, timedelta, timezone
 import inventory_tracker as it
 from core import feed_health
 from integrations import backups, watchdog
-from test_watchdog import _all_green, _feed, _roomy_disk, sent  # noqa: F401
+from test_watchdog import _all_green, _roomy_disk, sent  # noqa: F401  (fixtures)
 
 NOW = datetime(2026, 11, 12, 15, 40, tzinfo=timezone.utc)
 
