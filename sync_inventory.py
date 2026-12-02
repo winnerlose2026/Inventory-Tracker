@@ -1670,6 +1670,11 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
     usage.append(entry)
 
 
+# Chefs Warehouse record fields set by the operator / ship-date paths that a
+# re-ingest of the same PO must keep alongside ship_date and arrival_date.
+_CW_CARRIED_ARRIVAL_FIELDS = ("arrival_source", "transit_days", "transit_basis")
+
+
 # Under data_lock: load -> merge -> save of chefs_warehouse_pos.json must not
 # interleave with the CW ship-date / cancel endpoints (which hold the lock).
 @with_data_lock
@@ -1790,14 +1795,21 @@ def _apply_cw_pos(cw_pos: list,
                 report["unchanged"] += 1
                 continue
         # Preserve operator-set fields on re-ingest: ship_date,
-        # arrival_date, and the ingested_at of the first booking.
+        # arrival_date with where it came from (arrival_source, transit_days,
+        # transit_basis), and the ingested_at of the first booking. Dropping
+        # arrival_source made a ship + transit ESTIMATE read as a legacy
+        # record, which the CW gate lets flip to arrived on the date alone.
         ship_date    = ""
         arrival_date = ""
         first_ingest = now_iso
+        carried: dict = {}
         if existing_rec:
             ship_date    = existing_rec.get("ship_date") or ""
             arrival_date = existing_rec.get("arrival_date") or ""
             first_ingest = existing_rec.get("ingested_at") or now_iso
+            for _k in _CW_CARRIED_ARRIVAL_FIELDS:
+                if _k in existing_rec:
+                    carried[_k] = existing_rec[_k]
 
         # DC tag from the PDF's Ship To, never the buyer-typed subject tag
         # (PO 1226111: Opa Locka ship-to, subject "MD").
@@ -1813,6 +1825,7 @@ def _apply_cw_pos(cw_pos: list,
             "eta":          eta,
             "ship_date":    ship_date,
             "arrival_date": arrival_date,
+            **carried,
             "ingested_at":  first_ingest,
             "last_synced":  now_iso,
             "last_synced_from": source,

@@ -1929,7 +1929,9 @@ def cw_arrival_source_ok(source, arrival_date) -> bool:
     ``source`` is the record's arrival_source, or None for a legacy record
     written before arrival_source existed. True for an operator-given
     arrival, a legacy record, or a ship + transit estimate dated before
-    CW_ESTIMATE_ARRIVAL_CUTOFF (grandfathered)."""
+    CW_ESTIMATE_ARRIVAL_CUTOFF (grandfathered). A re-ingest of the PO keeps
+    the stored arrival_source (sync_inventory._apply_cw_pos), so an
+    estimate never turns into a "legacy" record."""
     if source is None or (source or "") == "operator":
         return True
     if (source or "") == "ship+transit":
