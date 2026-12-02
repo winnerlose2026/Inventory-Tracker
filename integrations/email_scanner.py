@@ -183,6 +183,56 @@ def _scan_all_folders_enabled() -> bool:
     return folder == "" or folder.lower() == "inbox"
 
 
+# Graph's well-known mail folder names: usable directly in
+# /mailFolders/{name}. Anything else in MS365_FOLDER is a display name (or an
+# opaque folder id) and must be resolved -- Graph 404s on
+# /mailFolders/Distributors, which broke both the scan and the subscription.
+WELL_KNOWN_MAIL_FOLDERS = frozenset((
+    "archive", "clutter", "conflicts", "conversationhistory", "deleteditems",
+    "drafts", "inbox", "junkemail", "localfailures", "msgfolderroot", "outbox",
+    "recoverableitemsdeletions", "scheduled", "searchfolders", "sentitems",
+    "serverfailures", "syncissues",
+))
+
+# (mailbox lower, display name lower) -> folder id. Folder ids are stable, so
+# a process-lifetime cache is fine; it saves one Graph call per mailbox scan.
+_FOLDER_ID_CACHE: dict = {}
+
+
+def _looks_like_folder_id(name: str) -> bool:
+    """Graph folder ids are long opaque base64url strings (AAMkAG...=)."""
+    return (len(name) >= 60 and " " not in name
+            and bool(re.fullmatch(r"[A-Za-z0-9_\-=+/.]+", name)))
+
+
+def resolve_mail_folder(folder: str, user: str, get_json) -> str:
+    """The path segment to use in ``/users/{user}/mailFolders/{seg}``.
+
+    A well-known name or a folder id is returned unchanged; a display name is
+    looked up with ``mailFolders?$filter=displayName eq '...'`` (top-level
+    folders, then Inbox children) and cached. ``get_json(url) -> dict`` does
+    the authenticated GET. Raises LookupError when no folder has that name.
+    """
+    name = (folder or "").strip() or "Inbox"
+    if name.lower() in WELL_KNOWN_MAIL_FOLDERS or _looks_like_folder_id(name):
+        return name
+    key = (str(user).lower(), name.lower())
+    if key in _FOLDER_ID_CACHE:
+        return _FOLDER_ID_CACHE[key]
+    lit = name.replace("'", "''")
+    q = urllib.parse.urlencode({"$filter": f"displayName eq '{lit}'",
+                                "$select": "id,displayName"})
+    u = urllib.parse.quote(str(user), safe="@")
+    for base in (f"{GRAPH_BASE}/users/{u}/mailFolders",
+                 f"{GRAPH_BASE}/users/{u}/mailFolders/inbox/childFolders"):
+        rows = (get_json(f"{base}?{q}") or {}).get("value") or []
+        for r in rows:
+            if r.get("id"):
+                _FOLDER_ID_CACHE[key] = r["id"]
+                return r["id"]
+    raise LookupError(f"no mail folder named {name!r} in {user}")
+
+
 def _graph_error(verb: str, url: str, exc: "urllib.error.HTTPError") -> RuntimeError:
     """Turn an HTTPError from Graph into a RuntimeError that includes the
     response body's error code + message. urllib swallows the body otherwise,
@@ -613,6 +663,8 @@ def _sender_may_send_raw_events(from_header: str) -> bool:
 
 # Data-file extensions that could plausibly carry a distributor report or PO.
 _REPORT_ATTACHMENT_EXTS = (".xlsx", ".xls", ".xlsm", ".csv", ".tsv", ".pdf")
+_IMAGE_ATTACHMENT_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif",
+                          ".tiff")
 
 # Body markers that mean "there is a report table pasted in here." Kept narrow
 # so ordinary correspondence doesn't match: each is a column heading the DC
@@ -639,8 +691,9 @@ def _is_auto_reply(msg: Message, subject: str) -> bool:
     auto = (msg.get("Auto-Submitted") or "").strip().lower()
     if auto and auto != "no":
         return True
-    if (msg.get("X-Auto-Response-Suppress") or "").strip():
-        return True
+    # NB: X-Auto-Response-Suppress is NOT an auto-reply marker -- it is the
+    # sender asking recipients NOT to auto-reply, and Outlook / automated
+    # report senders stamp it on ordinary mail (real weekly reports included).
     return bool(msg.get("X-Autoreply") or msg.get("X-Autorespond"))
 
 
@@ -690,11 +743,23 @@ def _carries_report_payload(msg: Message, subject: str) -> bool:
     every one of those looked like a parser gap. Require an actual payload: a
     data-file attachment, or a report table pasted into the body.
     """
-    if _is_auto_reply(msg, subject):
-        return False
+    # A data-file attachment wins over any auto-reply signal: header and
+    # subject heuristics misfire on automated senders, and a report we could
+    # not read must never be hidden from the queue because of them.
+    has_image = False
     for fname, payload in _attachments(msg):
-        if payload and fname.lower().endswith(_REPORT_ATTACHMENT_EXTS):
+        if not payload:
+            continue
+        low = fname.lower()
+        if low.endswith(_REPORT_ATTACHMENT_EXTS):
             return True
+        if low.endswith(_IMAGE_ATTACHMENT_EXTS):
+            has_image = True
+    # An image (a pasted USF buyer screen / Cheney usage grid) is not by
+    # itself a payload -- every signature logo is one -- but it does mean we
+    # don't write the message off as an auto-reply; the body test decides.
+    if not has_image and _is_auto_reply(msg, subject):
+        return False
     # Only the reply's OWN part counts: the quoted thread under "I will review
     # with purchasing tomorrow" still says "weekly usage", and Ross's two
     # one-line iPhone replies (1-2 Nov) sat in the queue for two weeks on it.
@@ -1486,8 +1551,26 @@ def _trusted_sent_time(date_iso: str, received_iso: str):
     return date_iso, None
 
 
+def _message_identity(msg, message_id: Optional[str] = None) -> str:
+    """MIME Message-ID, else the caller's (Graph internetMessageId), else a
+    content hash (``<sha1-...@hash.local>``) -- never empty."""
+    mid = str(msg.get("Message-ID", "") or "").strip()
+    if mid:
+        return mid
+    mid = str(message_id or "").strip()
+    if mid:
+        return mid
+    import hashlib
+    try:
+        raw = msg.as_bytes()
+    except Exception:  # noqa: BLE001 -- odd charset: hash the string form
+        raw = str(msg).encode("utf-8", errors="replace")
+    return f"<sha1-{hashlib.sha1(raw).hexdigest()}@hash.local>"
+
+
 def parse_message_with_errors(msg, sender_address: Optional[str] = None,
-                              received_at: Optional[str] = None):
+                              received_at: Optional[str] = None,
+                              message_id: Optional[str] = None):
     """Extract events + CW POs from an email message, surfacing non-fatal issues.
 
     ``sender_address`` -- when the caller has Graph's ``from.emailAddress``
@@ -1497,6 +1580,11 @@ def parse_message_with_errors(msg, sender_address: Optional[str] = None,
     ``received_at`` -- Graph's ``receivedDateTime`` for the message, when the
     caller has it. The sender-written Date header is used for count dates and
     PO ordering only while it is plausible against this (_trusted_sent_time).
+
+    ``message_id`` -- Graph's ``internetMessageId``, when the caller has it.
+    Used when the MIME has no Message-ID header; with neither, a content hash
+    stands in, so every event still carries a stable, per-message id (an empty
+    one made unrelated messages collide in every msg-id dedup).
 
     Attachment precedence:
       1. Distributor PO PDF attachment routed by sender domain:
@@ -1512,7 +1600,7 @@ def parse_message_with_errors(msg, sender_address: Optional[str] = None,
     dicts; empty for non-CW messages.
     """
     subject = _decode_subject(msg.get("Subject", ""))
-    msg_id = str(msg.get("Message-ID", ""))
+    msg_id = _message_identity(msg, message_id)
     # Graph's from address, when the caller has it, is the sender of record:
     # the MIME header is attacker-shaped text (display names) -- see
     # rep_map.sender_address.
@@ -1925,8 +2013,7 @@ class EmailInboxClient:
         # scans that one folder, as before; MS365_SCAN_ALL_FOLDERS=off
         # restores Inbox-only.
         folder = (None if _scan_all_folders_enabled()
-                  else urllib.parse.quote(os.environ.get("MS365_FOLDER", "Inbox")
-                                          or "Inbox"))
+                  else (os.environ.get("MS365_FOLDER", "Inbox") or "Inbox").strip())
         mark_read = os.environ.get("MS365_MARK_READ") == "1"
         # Default: no $filter at all, so both read and unread messages are
         # returned (bounded by max_messages and $orderby desc). Set
@@ -2011,6 +2098,14 @@ class EmailInboxClient:
                 _k = scan_error_issue_key(folders_error(upn))
                 if _k:
                     result.resolved_keys.append(_k)
+        if folder is not None:
+            # MS365_FOLDER may be a display name ("Distributors"): Graph only
+            # takes well-known names and ids in the path. A lookup failure
+            # propagates -> mailbox failure for this UPN, not a silent 404.
+            folder = urllib.parse.quote(resolve_mail_folder(
+                folder, upn,
+                lambda url: json.loads(self._graph_get(url, token)[0].decode("utf-8"))),
+                safe="")
         q = {
             "$top": str(top),
             "$select": ("id,internetMessageId,parentFolderId,subject,from,"
@@ -2124,7 +2219,8 @@ class EmailInboxClient:
                     msg = email.message_from_bytes(mime_bytes)
                     events, errs, cw_pos = parse_message_with_errors(
                         msg, sender_address=_graph_from or None,
-                        received_at=m.get("receivedDateTime") or None)
+                        received_at=m.get("receivedDateTime") or None,
+                        message_id=m.get("internetMessageId") or None)
                 except Exception as exc:  # noqa: BLE001
                     _log_scan_exc(exc, f"ms365 message {upn}")
                     result.errors.append(
@@ -2274,8 +2370,14 @@ class EmailInboxClient:
             ids = (data[0] or b"").split()[:max_messages]
             result.messages_seen = len(ids)
             for msg_id in ids:
-                typ, msg_data = imap.fetch(msg_id, "(RFC822)")
-                if typ != "OK" or not msg_data or not msg_data[0]:
+                # BODY.PEEK[] leaves \Seen alone: RFC822 marked every fetched
+                # message read, and only un-marked the ones that parsed -- so a
+                # report that failed to parse vanished from "(UNSEEN ...)" for
+                # good after one scan.
+                typ, msg_data = imap.fetch(msg_id, "(BODY.PEEK[])")
+                if typ != "OK" or not msg_data or not msg_data[0] \
+                        or not isinstance(msg_data[0], tuple):
+                    result.errors.append(f"IMAP fetch failed for {msg_id!r}")
                     continue
                 raw = msg_data[0][1]
                 try:
@@ -2290,8 +2392,57 @@ class EmailInboxClient:
                     result.messages_parsed += 1
                     result.events.extend(events)
                     result.cw_pos.extend(cw_pos)
-                    if not mark_read:
-                        imap.store(msg_id, "-FLAGS", "\\Seen")
+                    if mark_read:
+                        try:
+                            imap.store(msg_id, "+FLAGS", "\\Seen")
+                        except Exception as exc:  # noqa: BLE001
+                            _log_scan_exc(exc, "imap mark-read")
+                            result.errors.append(
+                                f"IMAP mark-read failed for {msg_id!r}")
+                else:
+                    self._queue_unparsed(result, msg, errs, "imap:" + user)
+
+    @staticmethod
+    def _queue_unparsed(result, msg, errs, mailbox):
+        """The ms365 unparsed-queue rule for a MIME-only path (IMAP): a known
+        distributor / rep sender's report-shaped mail, or a distributor PDF
+        whose PO was dropped whole, that produced no events."""
+        from .rep_map import sender_address as _real
+        subj = _decode_subject(msg.get("Subject", ""))
+        snd = _real(str(msg.get("From", "")))
+        known = (_distributor_from_sender(snd)
+                 or _report_warehouse_for_sender(snd)[1]
+                 or _worksheet_warehouse_for_sender(snd)[1])
+        if not known:
+            return
+        try:
+            fnames = [f for f, _p in _attachments(msg)]
+            queue = bool(_is_report_shaped(snd, subj, fnames)
+                         and _carries_report_payload(msg, subj))
+        except Exception as exc:  # noqa: BLE001
+            _log_scan_exc(exc, "unparsed check")
+            fnames, queue = [], True
+        po_errs = [e for e in errs if is_po_failure(e)]
+        po_dropped = bool(po_errs and _distributor_from_sender(snd)
+                          and any((f or "").lower().endswith(".pdf")
+                                  for f in fnames))
+        held = [e for e in errs if is_report_held(e)]
+        if held:
+            queue = True
+        if not (queue or po_dropped):
+            return
+        result.unparsed.append({
+            "kind": "po" if (po_dropped and not queue) else "report",
+            "reason": (po_errs[0][:200] if po_dropped
+                       else held[0][:200] if held else "no events parsed"),
+            "id": _message_identity(msg),
+            "mailbox": mailbox,
+            "sender": snd,
+            "subject": subj,
+            "filenames": fnames,
+            "received": _received_at_from_message(msg) or "",
+            "sent": _msg_date_iso(msg),
+        })
 
     def _scan_dumps(self, result, max_messages):
         paths = sorted(self.dumps_path().glob("*.eml"))[:max_messages]
