@@ -515,6 +515,10 @@ class ProductionSheet:
     #: Plain-language reasons this sheet "needs a look" (it is still stored):
     #: header total != line sum, an unmapped variety, a blank distributor.
     warnings: list = field(default_factory=list)
+    #: Every lot on the sheet whose mfg code maps to a variety, in sheet
+    #: order -- including any no line claimed. Stored on the record so
+    #: renormalize-varieties can re-pair a line whose variety changed.
+    lots: list = field(default_factory=list)
 
     @property
     def warning(self) -> str:
@@ -1030,6 +1034,8 @@ def parse_production_text(text: str, subject: str = "",
         if not canonical:
             continue
         lots_by_variety.setdefault(canonical, []).append(lot["lot"])
+        if lot["lot"] not in sheet.lots:
+            sheet.lots.append(lot["lot"])
         sheet_lot_dates.append(lot["date_iso"])
     # Lines read off the sheet claim their lots BEFORE lines derived from an
     # assorted split. In sheet order, "24 CS ASSORTED" above "56 CS

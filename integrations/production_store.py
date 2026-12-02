@@ -142,6 +142,8 @@ def record_from_sheet(sheet, *, message_id: str, subject: str = "",
         ],
         "total_cases":        sheet.total_cases,
         "unmapped_varieties": sheet.unmapped_varieties,
+        # All of the sheet's lots (claimed or not), for lot re-pairing.
+        "sheet_lots":         list(getattr(sheet, "lots", None) or []),
         "source_message_id":  message_id,
         "source_subject":     subject,
         "source_sender":      sender,
