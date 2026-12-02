@@ -293,8 +293,8 @@ def main() -> int:
             )
             return 4
         print(
-            f"workbook was truncated (bad Dropbox write); recovered it from "
-            f"intact ZIP entries and ingesting the repaired copy",
+            "workbook was truncated (bad Dropbox write); recovered it from "
+            "intact ZIP entries and ingesting the repaired copy",
             file=sys.stderr,
         )
         ingest_target = recovered

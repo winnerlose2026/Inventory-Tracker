@@ -2,9 +2,9 @@
 """Inventory Tracker - Tkinter desktop GUI (zero extra dependencies)"""
 
 import tkinter as tk
-from tkinter import ttk, messagebox, simpledialog
+from tkinter import ttk, messagebox
 from inventory_tracker import (
-    load_inventory, load_usage, save_inventory,
+    load_inventory, load_usage,
     add_item, update_item, record_usage, restock, remove_item,
 )
 
@@ -261,9 +261,7 @@ class App(tk.Tk):
         sb.pack(side="left", fill="y", padx=(0, 14), pady=(0, 10))
         self._inv_tree = tv
 
-        # Action buttons below tree
-        act = tk.Frame(frame, bg=BG)
-        # (buttons inserted dynamically via right-click / double-click)
+        # Actions: right-click / double-click on a row.
         tv.bind("<Double-1>", self._on_inv_double)
         tv.bind("<Button-3>", self._on_inv_right)
 
