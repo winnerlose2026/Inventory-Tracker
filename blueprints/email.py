@@ -762,6 +762,40 @@ def _reply_target_allowed(addr: str) -> bool:
     return _send_recipient_allowed(addr)
 
 
+
+def _is_own_address(addr: str) -> bool:
+    addr = (addr or "").strip().lower()
+    if "@" not in addr:
+        return False
+    dom = addr.rsplit("@", 1)[1]
+    return any(dom == d or dom.endswith("." + d) for d in _OWN_DOMAINS)
+
+
+def _reply_original_allowed(msg: dict) -> bool:
+    """May an API-key caller reply in-thread to this Graph message?
+
+    * From a distributor / rep / partner address: yes.
+    * From our own domain: only when it went to at least one partner / rep
+      (a to/cc address _reply_target_allowed accepts). The Chefs Warehouse
+      ETA-replies task answers the NEWEST message in a PO thread, which is
+      often JD's own mail to MFiltidor@chefswarehouse.com; that thread is
+      already shared with the partner. Internal-only mail (jd@ -> gabo@) is
+      still refused: createReply would copy it to whoever the caller names.
+    """
+    def _addr(r):
+        return (((r or {}).get("emailAddress") or {}).get("address") or "").strip()
+
+    orig_from = _addr((msg or {}).get("from"))
+    if _reply_target_allowed(orig_from):
+        return True
+    if not _is_own_address(orig_from):
+        return False
+    recips = list((msg or {}).get("toRecipients") or []) + list(
+        (msg or {}).get("ccRecipients") or [])
+    return any(_reply_target_allowed(_addr(r)) for r in recips
+               if isinstance(r, dict))
+
+
 # --- /api/email/send duplicate protection ------------------------------------
 SEND_DEDUP_TTL = timedelta(hours=24)
 _SENT_LOG_NAME = "sent_log.json"
@@ -1108,15 +1142,15 @@ def api_email_send():
                     # original thread into the draft, so replying to any
                     # message id could leak internal mail to an allowed
                     # recipient.
-                    _, orig_raw = _graph("GET", base + "?$select=from")
-                    orig_from = (((_json.loads(orig_raw or "{}").get("from") or {})
-                                  .get("emailAddress") or {}).get("address") or "")
-                    if not _reply_target_allowed(orig_from):
+                    _, orig_raw = _graph(
+                        "GET", base + "?$select=from,toRecipients,ccRecipients")
+                    if not _reply_original_allowed(_json.loads(orig_raw or "{}")):
                         _sent_log_finish(send_key, sent=False, force=force)
                         return jsonify({
                             "ok": False,
                             "error": "reply_to_message_id must be a message "
-                                     "from a distributor / rep address"}), 400
+                                     "from a distributor / rep address, or our "
+                                     "own message to one"}), 400
                 # Reply in-thread: createReply -> patch body/recipients ->
                 # attach inline images -> send. Graph always files a sent
                 # draft in Sent Items (save_to_sent_items cannot turn that off).
@@ -1667,6 +1701,20 @@ def _api_email_ingest_events_locked():
     if not isinstance(errors, list):
         return jsonify({"ok": False, "error": "errors must be a list"}), 400
     errors = [str(x) for x in errors]
+    # Optional caller-raised problems ([{key, message, severity}]), raised
+    # into core.feed_health like the apply path's own issues. The USF
+    # screenshot OCR uses it for a dropped typed-usage line.
+    caller_issues = payload.get("issues") or []
+    if not isinstance(caller_issues, list) or not all(
+            isinstance(i, dict) and str(i.get("key") or "").strip()
+            for i in caller_issues):
+        return jsonify({"ok": False,
+                        "error": "issues must be a list of {key, message, severity}"}), 400
+    caller_issues = [{"key": "ingest:" + str(i["key"]).strip()[:190],
+                      "message": str(i.get("message") or "")[:600],
+                      "severity": (i.get("severity") if i.get("severity") in
+                                   ("info", "warn", "error") else "warn")}
+                     for i in caller_issues]
     raw_events = payload.get("events") or []
 
     if not isinstance(raw_events, list):
@@ -1778,7 +1826,7 @@ def _api_email_ingest_events_locked():
             _record_screenshot_hashes(raw_events)
         except Exception as exc:  # noqa: BLE001 -- best-effort bookkeeping
             _log_exc(exc, "record screenshot hashes")
-        _raise_scan_issues(list(report.get("issues") or []))
+        _raise_scan_issues(list(report.get("issues") or []) + caller_issues)
     return jsonify({"dry_run": dry_run, "reports": [report]})
 
 
@@ -1803,6 +1851,10 @@ def api_ingest_cheney_inventory_csv():
 
     dry_run = str(request.args.get("dry_run") or "").lower() in ("1", "true", "yes")
     filename = request.args.get("filename") or "cheney_inventory.csv"
+    # When the file was RECEIVED (the SFTP drop's modify time): dates a row
+    # that has no timestamp and no date in the filename. Without any date the
+    # apply path refuses the count rather than stamping ingest time.
+    as_of = str(request.args.get("as_of") or "").strip()
     csv_text = ""
     up = request.files.get("file") if request.files else None
     if up is not None:
@@ -1814,8 +1866,15 @@ def api_ingest_cheney_inventory_csv():
             dry_run = True
         if body.get("filename"):
             filename = str(body["filename"])
+        if body.get("as_of"):
+            as_of = str(body["as_of"]).strip()
     else:
         csv_text = request.get_data(as_text=True) or ""
+    if as_of:
+        from inventory_tracker import _parse_iso_utc
+        if _parse_iso_utc(as_of) is None:
+            return jsonify({"ok": False,
+                            "error": "as_of must be an ISO date or datetime"}), 400
 
     events_d, errors = parse_inventory_csv(csv_text, filename=filename)
     built = []
@@ -1840,6 +1899,7 @@ def api_ingest_cheney_inventory_csv():
             po_number="",
             po_revision="",
             count_date=str(e.get("count_date") or ""),
+            source_received_at=str(e.get("source_received_at") or as_of or ""),
         ))
 
     try:

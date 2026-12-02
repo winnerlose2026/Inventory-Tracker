@@ -915,6 +915,22 @@ def _iso_from_cheney_date(s: str) -> str:
     return f"{int(yyyy):04d}-{int(mm):02d}-{int(dd):02d}"
 
 
+def _imap_internaldate(resp_head) -> str:
+    """ISO-8601 UTC of an IMAP FETCH response's INTERNALDATE, or ""."""
+    try:
+        import time as _time
+        from datetime import timezone as _tz
+        if isinstance(resp_head, str):
+            resp_head = resp_head.encode("ascii", "replace")
+        tt = imaplib.Internaldate2tuple(resp_head or b"")    # local time tuple
+        if tt is None:
+            return ""
+        return datetime.fromtimestamp(_time.mktime(tt), tz=_tz.utc
+                                      ).isoformat().replace("+00:00", "Z")
+    except Exception:  # noqa: BLE001 -- never let this break a scan
+        return ""
+
+
 def _received_at_from_message(msg) -> str:
     """ISO-8601 UTC of the message's Date header, or "" if unusable.
 
@@ -1825,6 +1841,15 @@ def parse_message_with_errors(msg, sender_address: Optional[str] = None,
         for _e in events:
             if _e.event_type in ("on_hand", "usage_rate") and not _e.count_date:
                 _e.count_date = _count_iso
+    # And the email's received time on every count that lacks one: the apply
+    # path dates an otherwise undated count by it (sync_inventory.
+    # _with_count_date_fallback) and refuses a count with neither.
+    _rcv_stamp = _mailbox_received or sent_iso
+    if _rcv_stamp:
+        for _e in events:
+            if (_e.event_type in ("on_hand", "usage_rate")
+                    and not _e.source_received_at):
+                _e.source_received_at = _rcv_stamp
 
     # Only worth saying when the message actually produced something dated.
     if _date_err and (events or cw_pos):
@@ -2374,7 +2399,9 @@ class EmailInboxClient:
                 # message read, and only un-marked the ones that parsed -- so a
                 # report that failed to parse vanished from "(UNSEEN ...)" for
                 # good after one scan.
-                typ, msg_data = imap.fetch(msg_id, "(BODY.PEEK[])")
+                # INTERNALDATE is the server's receive time: the count date
+                # of last resort for a report whose Date header is missing.
+                typ, msg_data = imap.fetch(msg_id, "(INTERNALDATE BODY.PEEK[])")
                 if typ != "OK" or not msg_data or not msg_data[0] \
                         or not isinstance(msg_data[0], tuple):
                     result.errors.append(f"IMAP fetch failed for {msg_id!r}")
@@ -2382,7 +2409,8 @@ class EmailInboxClient:
                 raw = msg_data[0][1]
                 try:
                     msg = email.message_from_bytes(raw)
-                    events, errs, cw_pos = parse_message_with_errors(msg)
+                    events, errs, cw_pos = parse_message_with_errors(
+                        msg, received_at=_imap_internaldate(msg_data[0][0]) or None)
                 except Exception as exc:  # noqa: BLE001
                     _log_scan_exc(exc, "imap parse")
                     result.errors.append(f"parse failed for {msg_id!r} -- see server log")

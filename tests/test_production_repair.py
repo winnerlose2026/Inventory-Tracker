@@ -83,9 +83,13 @@ def env(tmp_path, monkeypatch):
 
 
 def _call(body):
+    import os
+    from unittest import mock
     import blueprints.production as bp
     from app import app
-    with app.test_request_context(json=body):
+    # admin route: a full-scope key counts as admin
+    with mock.patch.dict(os.environ, {"INVENTORY_API_TOKEN": "admin-key"}), \
+            app.test_request_context(json=body, headers={"X-Inventory-Token": "admin-key"}):
         return bp.api_admin_production_repair().get_json()
 
 

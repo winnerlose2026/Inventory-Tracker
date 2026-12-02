@@ -1265,9 +1265,38 @@ def _already_applied_from_message(usage: list, key: str, evt, now: str) -> bool:
     return False
 
 
+def _with_count_date_fallback(evt):
+    """A count's date, falling back to the source email's received time.
+
+    Several report parsers leave count_date empty on purpose (the Cheney xlsx
+    path, see integrations/cheney_inventory_report) and rely on the email's
+    send / received time instead. When count_date is empty and
+    source_received_at is set, the event is returned as a copy carrying
+    count_date = source_received_at; only an event with NEITHER is undated
+    (and refused for on_hand). Non-count events are returned unchanged."""
+    if getattr(evt, "event_type", "") not in ("on_hand", "usage_rate"):
+        return evt
+    if str(getattr(evt, "count_date", "") or "").strip():
+        return evt
+    rcv = str(getattr(evt, "source_received_at", "") or "").strip()
+    if not rcv:
+        return evt
+    import copy as _copy
+    import dataclasses as _dc
+    if _dc.is_dataclass(evt) and not isinstance(evt, type):
+        return _dc.replace(evt, count_date=rcv)
+    out = _copy.copy(evt)
+    try:
+        out.count_date = rcv
+    except AttributeError:
+        return evt
+    return out
+
+
 def _apply_email_event(evt, inv: dict, usage: list, now: str,
                        report: dict, dry_run: bool) -> None:
     """Apply a single EmailEvent to the inventory/usage log."""
+    evt = _with_count_date_fallback(evt)
     key = _find_local_key(inv, evt.item)
     if key is None:
         report["unmatched"].append(
@@ -1351,7 +1380,9 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
         return
 
     if evt.event_type == "on_hand":
-        # An undated count is refused. The count date anchors everything
+        # An undated count is refused (count_date AND source_received_at
+        # empty; _with_count_date_fallback already used the received time
+        # when there was one). The count date anchors everything
         # below: without it last_count_at was stamped with the ingest time
         # and _receipts_after_count / _movement_after_count saw no date, so
         # the figure overwrote on-hand and silently erased every delivery and
@@ -1360,7 +1391,8 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
         # not is a parser gap to fix, not a count to trust.
         if not str(getattr(evt, "count_date", "") or "").strip():
             report.setdefault("rejected", []).append(
-                f"{item['name']}: on_hand {amount!r} has no count date - "
+                f"{item['name']}: on_hand {amount!r} has no count date or "
+                f"received time - "
                 f"refused, the previous count stands "
                 f"(source: {getattr(evt, 'source_message_id', '') or '?'})"
             )
@@ -1854,6 +1886,9 @@ def _apply_events(events: list,
     is performed here.
     """
     errors = list(errors or [])
+    # Undated counts take the source email's received time as their date
+    # (so ordering, hold checks and the refusal below all see the same date).
+    events = [_with_count_date_fallback(e) for e in (events or [])]
     # Log raw error detail server-side only; never let it reach the HTTP
     # response (CodeQL py/stack-trace-exposure — sanitize at the source so
     # every _apply_events caller's report is exception-text-free).

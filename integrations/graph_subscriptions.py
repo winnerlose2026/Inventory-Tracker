@@ -810,7 +810,7 @@ def handle_notification(payload: dict) -> dict:
     Validates ``clientState`` on each entry, then for every notification
     that names a message resource:
       - fetch the message header from Graph
-      - qualify it (sender on hhbagels.com + subject contains
+      - qualify it (sender in PRODUCTION_SENDERS + subject contains
         "daily production")
       - download the first PDF attachment
       - store it through production_store (the same ingest_production_record
@@ -899,11 +899,15 @@ def handle_notification(payload: dict) -> dict:
         except Exception as exc:  # noqa: BLE001 -- never break production ingest
             _log_exc_gs(exc, "handle_notification scan-sender check")
 
-        dom = sender.split("@")[-1].lower() if "@" in sender else ""
-        if not (dom == "hhbagels.com" or dom.endswith(".hhbagels.com")):
+        if "daily production" not in subject.lower():
             skipped += 1
             continue
-        if "daily production" not in subject.lower():
+        # Only the bakery's named senders (core.auth PRODUCTION_SENDERS). Any
+        # hhbagels.com From used to qualify -- a header anyone can type.
+        from core.auth import production_sender_allowed
+        if not production_sender_allowed(sender):
+            summary.append({"subject": subject, "status": "sender-not-allowed",
+                            "sender": sender})
             skipped += 1
             continue
 

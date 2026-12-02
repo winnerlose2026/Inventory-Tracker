@@ -16,7 +16,9 @@ from app import app
 def _run(monkeypatch, records):
     monkeypatch.setattr(it, "load_production", lambda: records)
     monkeypatch.setattr(it, "save_production", lambda d: None)
-    with app.test_request_context(json={}):
+    # admin route: a full-scope key counts as admin
+    monkeypatch.setenv("INVENTORY_API_TOKEN", "admin-key")
+    with app.test_request_context(json={}, headers={"X-Inventory-Token": "admin-key"}):
         resp = prod.api_admin_production_renormalize_varieties()
     return resp.get_json(), records
 

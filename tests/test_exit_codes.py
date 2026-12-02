@@ -91,7 +91,10 @@ def _cheney(monkeypatch, data, events_by_wh=None, argv=("--commit",)):
 
 
 def _fac(wh):
-    return {"warehouse": wh, "count_date": "2026-11-07", "image_b64": "aGk="}
+    # The endpoint always sends the email's received time; an on_hand with no
+    # date at all is now held here (the server would refuse it).
+    return {"warehouse": wh, "count_date": "2026-11-07", "image_b64": "aGk=",
+            "received": "2026-11-09T14:00:00Z"}
 
 
 def _ev(wh):

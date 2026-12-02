@@ -173,7 +173,7 @@ def _imap(monkeypatch, mark_read):
 
 def test_imap_peeks_and_leaves_flags_alone_by_default(monkeypatch):
     res, imap = _imap(monkeypatch, mark_read=False)
-    assert imap.fetch_specs == ["(BODY.PEEK[])", "(BODY.PEEK[])"]
+    assert imap.fetch_specs == ["(INTERNALDATE BODY.PEEK[])"] * 2
     assert imap.stores == []
     assert res.messages_parsed == 1 and len(res.events) == 1
     # The report it could not read is queued, like the ms365 path.

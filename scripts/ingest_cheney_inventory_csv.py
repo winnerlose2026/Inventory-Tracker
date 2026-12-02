@@ -70,6 +70,14 @@ def main() -> int:
     text = path.read_text(encoding="utf-8-sig", errors="replace")
     events, errors = parse_inventory_csv(text, filename=path.name,
                                         allow_all_zero=args.allow_all_zero)
+    # The file's own modify time is when it was received: the server dates a
+    # row with no timestamp (and no date in the name) by it, and refuses a
+    # count with no date at all.
+    from datetime import datetime, timezone
+    _rcv = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc
+                                  ).isoformat().replace("+00:00", "Z")
+    for ev in events:
+        ev.setdefault("source_received_at", _rcv)
 
     print(f"Parsed {len(events)} on_hand event(s), {len(errors)} issue(s) from {path.name}")
     for e in errors:

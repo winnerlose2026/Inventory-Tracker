@@ -260,11 +260,15 @@ def _post(url, data_bytes, token, content_type="text/csv"):
         return 0, f"{type(e).__name__}: {e}"
 
 
-def _ingest_url(api_base: str, route: str, dry: str, filename: str) -> str:
+def _ingest_url(api_base: str, route: str, dry: str, filename: str,
+                as_of: str = "") -> str:
     """The filename is Cheney's -- quote it (a space used to crash the run
-    with InvalidURL)."""
-    return (f"{api_base}{route}?"
-            + urllib.parse.urlencode({"dry_run": dry, "filename": filename}))
+    with InvalidURL). ``as_of`` is the file's server modify time (UTC ISO):
+    the receiver dates rows that carry no timestamp by it."""
+    q = {"dry_run": dry, "filename": filename}
+    if as_of:
+        q["as_of"] = as_of
+    return f"{api_base}{route}?" + urllib.parse.urlencode(q)
 
 
 def _response_ok(status: int, body: str) -> bool:
@@ -366,6 +370,14 @@ def main() -> int:
                 continue
             bucket.append(local)
 
+        # Each file's server modify time = when Cheney dropped it.
+        mtimes: dict = {}
+        if hasattr(conn, "stat"):
+            try:
+                mtimes = {n: (mt.isoformat() + "Z" if mt else "")
+                          for n, (_sz, mt) in (conn.stat(remote_dir) or {}).items()}
+            except Exception as exc:  # noqa: BLE001 -- dating is best effort
+                print(f"  (could not read file times: {exc})")
         print(f"Pulled {len(csv_files)} CSV + {len(edi_files)} EDI file(s) "
               f"from {remote_dir} over {conn.scheme.upper()}")
 
@@ -399,7 +411,8 @@ def main() -> int:
                       f"({meta['on_hand_nonzero_rows']} non-zero row(s)) -- "
                       f"applying as a snapshot.")
             onhand += 1
-            url = _ingest_url(args.api_base, "/api/ingest/cheney-inventory-csv", dry, lp.name)
+            url = _ingest_url(args.api_base, "/api/ingest/cheney-inventory-csv", dry,
+                              lp.name, as_of=mtimes.get(lp.name, ""))
             status, resp = _post(url, lp.read_bytes(), args.token, "text/csv")
             print(f"  CSV {lp.name}: POST -> HTTP {status}  {resp[:200]}")
             if _response_ok(status, resp):

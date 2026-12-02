@@ -1871,13 +1871,35 @@ def _ledger_variety(name: str) -> str:
     return name.split(" Bagel")[0].strip() if " Bagel" in name else name
 
 
-def _date_le(iso_s: str, now) -> bool:
+def _date_le(iso_s: str, now, warehouse: str = "") -> bool:
+    """Has the stamp ``iso_s`` been reached by ``now`` (naive server-local)?
+
+    A DATE (bare "YYYY-MM-DD", or a naive stamp at exactly 00:00 -- what the
+    ship-date / arrival routes store) is a day AT THE WAREHOUSE'S DOCK: it is
+    reached at the dock's midnight, not the server's. Render runs in UTC, so
+    from ~7 pm Eastern a ship date of "tomorrow" (dock) was already "today"
+    on the server clock and the ledger called a PO that had not shipped yet
+    in_transit. Timed stamps are compared as instants, as before."""
     iso_s = (iso_s or "").strip()
     if not iso_s:
         return False
     try:
-        return _naive_dt(iso_s) <= now
+        dt = _naive_dt(iso_s)
     except (ValueError, TypeError):
+        return False
+    is_date = (len(iso_s) == 10 or (
+        "+" not in iso_s[10:] and not iso_s.upper().endswith("Z")
+        and "-" not in iso_s[10:]
+        and (dt.hour, dt.minute, dt.second, dt.microsecond) == (0, 0, 0, 0)))
+    if is_date and warehouse:
+        try:
+            from core.util import dock_midnight_naive
+            dt = dock_midnight_naive(dt, warehouse)
+        except Exception:  # noqa: BLE001 -- unknown zone: the day's own 00:00
+            pass
+    try:
+        return dt <= now
+    except TypeError:
         return False
 
 
@@ -2150,7 +2172,7 @@ def build_po_ledger() -> list:
         # (Chicago 7402733Y / Alcoa 7236706H on 10-22, shipping 10-23) is
         # pending. The Pending tab computes its own In Production / In Transit
         # display; this is what the planner and the ledger API read.
-        _shipped = _date_le(r.get("ship_date"), now)
+        _shipped = _date_le(r.get("ship_date"), now, r.get("warehouse") or "")
         _ov_cx = ov in ("cancelled", "canceled")
         _cw_src = r.pop("_cw_src", None)
         _held_line = r.pop("_held_line", False) or held
@@ -2182,14 +2204,16 @@ def build_po_ledger() -> list:
             # ever flags it.
             status = ov
         elif r["_pending"] and (r["_arrived"] or _held_line
-                                or not _date_le(r.get("arrival_date"), now)):
+                                or not _date_le(r.get("arrival_date"), now,
+                                              r.get("warehouse") or "")):
             # Lines the rollover still holds (Lineage hold or an unreadable
             # one, re-booked after a count, a not-arrived status, a trigger
             # not reached at the dock) are NOT arrived, whatever their dates
             # say. Partially-rolled POs land here too.
             status = "in_transit" if _shipped else "pending"
         elif r["_arrived"] or r["_pending"] or (
-                not held and _date_le(r.get("arrival_date"), now)
+                not held and _date_le(r.get("arrival_date"), now,
+                                     r.get("warehouse") or "")
                 # A Chefs Warehouse record flips only on an arrival the
                 # operator gave (or a legacy record), or Lineage's confirmed
                 # delivery -- a ship + transit estimate passing is not one.

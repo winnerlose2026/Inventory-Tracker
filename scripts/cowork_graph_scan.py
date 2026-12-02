@@ -1316,11 +1316,15 @@ def run(argv: list[str] | None = None) -> int:
         # onto on_hand / usage_rate events produced for THIS message, so the
         # apply path records last_count_at as the true count date rather than
         # the ingest time -- matching the server-side scan's behavior.
+        # source_received_at too: the apply path dates a count by it when
+        # count_date is empty, and refuses a count that has neither.
         if received_iso:
             for _d in events_out[events_before:]:
-                if (_d.get("event_type") in ("on_hand", "usage_rate")
-                        and not _d.get("count_date")):
-                    _d["count_date"] = received_iso
+                if _d.get("event_type") in ("on_hand", "usage_rate"):
+                    if not _d.get("count_date"):
+                        _d["count_date"] = received_iso
+                    if not _d.get("source_received_at"):
+                        _d["source_received_at"] = received_iso
 
         if any_pdf or len(events_out) > events_before:
             msgs_parsed += 1

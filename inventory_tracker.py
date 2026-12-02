@@ -2065,28 +2065,33 @@ def migrate_units_to_case(inv: dict) -> dict:
     converted = 0
     rounded = 0
     skipped_no_case_size = 0
+    already_migrated = 0
     for item in inv.values():
         case_size = float(item.get("case_size") or 0)
-        already_cs = item.get("units_migrated") or item.get("unit") == "cs"
+        if item.get("units_migrated") or item.get("unit") == "cs":
+            # Already in cases: leave it alone. Rounding it again rewrote
+            # fractional on-hand (forecast burn leaves fractions), threshold
+            # and pending PO quantities on every repeat run, untraced.
+            already_migrated += 1
+            continue
 
-        if not already_cs:
-            if case_size <= 0:
-                skipped_no_case_size += 1
-                continue
-            case_cost = float(item.get("case_cost") or 0)
-            item["quantity"] = float(item.get("quantity") or 0) / case_size
-            item["low_stock_threshold"] = (
-                float(item.get("low_stock_threshold") or 0) / case_size)
-            item["weekly_usage"] = (
-                float(item.get("weekly_usage") or 0) / case_size)
-            if case_cost > 0:
-                item["price"] = round(case_cost, 2)
-            item["unit"] = "cs"
-            # on_order qty is already in cases (PO parser unit); just relabel.
-            for o in (item.get("on_order") or []):
-                o["unit"] = "cs"
-            item["units_migrated"] = True
-            converted += 1
+        if case_size <= 0:
+            skipped_no_case_size += 1
+            continue
+        case_cost = float(item.get("case_cost") or 0)
+        item["quantity"] = float(item.get("quantity") or 0) / case_size
+        item["low_stock_threshold"] = (
+            float(item.get("low_stock_threshold") or 0) / case_size)
+        item["weekly_usage"] = (
+            float(item.get("weekly_usage") or 0) / case_size)
+        if case_cost > 0:
+            item["price"] = round(case_cost, 2)
+        item["unit"] = "cs"
+        # on_order qty is already in cases (PO parser unit); just relabel.
+        for o in (item.get("on_order") or []):
+            o["unit"] = "cs"
+        item["units_migrated"] = True
+        converted += 1
 
         # Cases are whole numbers. Round on-hand, threshold, and pending
         # on-order qty to integers; weekly_usage stays a float (it's a rate).
@@ -2105,6 +2110,7 @@ def migrate_units_to_case(inv: dict) -> dict:
         "converted": converted,
         "rounded": rounded,
         "skipped_no_case_size": skipped_no_case_size,
+        "already_migrated": already_migrated,
         "total": len(inv),
     }
 
