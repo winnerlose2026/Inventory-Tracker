@@ -169,6 +169,16 @@ def derive_secret_key() -> tuple:
         return secrets.token_hex(32), "random"
 
 
+def clear_secret_key_issue() -> None:
+    """FLASK_SECRET_KEY is set: close the session-key-not-set issue an
+    earlier process (before the variable was set) raised. Never raises."""
+    try:
+        from core import feed_health
+        feed_health.clear_issue("session-key-not-set")
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def note_secret_key_fallback(source: str) -> None:
     """Warn (stderr + a feed_health issue) that FLASK_SECRET_KEY is unset.
     Never raises."""

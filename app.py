@@ -109,6 +109,22 @@ if _ENV_SECRET:
     app.config["SECRET_KEY"] = _ENV_SECRET[0]
 else:
     app.session_interface = _DataDirKeySessionInterface()
+
+_SECRET_ISSUE_CLEARED = {"done": False}
+
+
+@app.before_request
+def _clear_session_key_issue_once():
+    """With FLASK_SECRET_KEY set, close a session-key-not-set issue left by a
+    process that ran without it -- once, at the first request (not at
+    import, which runs before tests and tools repoint DATA_DIR)."""
+    if _SECRET_ISSUE_CLEARED["done"]:
+        return None
+    _SECRET_ISSUE_CLEARED["done"] = True
+    if _ENV_SECRET:
+        from core.auth import clear_secret_key_issue
+        clear_secret_key_issue()
+    return None
 # Largest request body accepted (ingest payloads with attachments run a few
 # MB). Without a cap one oversized POST could exhaust the worker's memory.
 app.config["MAX_CONTENT_LENGTH"] = int(
