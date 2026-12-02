@@ -240,3 +240,27 @@ def test_renew_cron_exit_codes_and_timeout(monkeypatch):
     assert rc == 1
     rc, _ = _renew_cli(monkeypatch, {"ok": True, "results": [{"user": "a", "ok": False}]})
     assert rc == 1
+
+
+def test_lifecycle_reauthorize_keeps_the_subscription_on_a_transient_failure(env, monkeypatch):
+    # PR27 review f-be65d4f1: a 503 on the reauthorize PATCH used to delete
+    # the still-valid subscription and, with the recreate failing too, leave
+    # the mailbox with none and no renew issue.
+    import urllib.error
+    from core import feed_health
+    gs._save_state({"subscriptions": [
+        {"id": "s-jd", "user": "jd@hhbagels.com", "expiration_date_time": _later(2)}]})
+    calls = []
+
+    def graph(method, url, token, body=None):
+        calls.append(method)
+        raise urllib.error.HTTPError(url, 503, "Service Unavailable", {}, None)
+    monkeypatch.setattr(gs, "_graph_request", graph)
+    out = gs.handle_lifecycle_notification({"value": [
+        {"clientState": "cs", "subscriptionId": "s-jd",
+         "lifecycleEvent": "reauthorizationRequired"}]})
+    assert [a["action"] for a in out["actions"]] == ["deferred"]
+    assert calls == ["PATCH"]                      # no DELETE, no recreate
+    assert gs.list_subscriptions()[0]["id"] == "s-jd"
+    assert "graph-subscriptions:renew" in feed_health.snapshot()["issues"]
+    assert gs.renew_failure_pending()

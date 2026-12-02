@@ -1057,6 +1057,16 @@ def handle_lifecycle_notification(payload: dict, trigger_scan=None) -> dict:
                     continue
                 except Exception as exc:  # noqa: BLE001
                     _log_exc_gs(exc, "lifecycle reauthorize")
+                    if _is_transient(exc):
+                        # Microsoft is failing, not refusing: keep the still
+                        # valid subscription and let the hourly renew retry
+                        # (graph-renew-retry runs while a renew issue is open)
+                        # handle it, as renew_subscriptions does. Deleting
+                        # here during an outage left a mailbox with none.
+                        actions.append({"event": event, "subscription": sub_id,
+                                        "action": "deferred",
+                                        "error": "temporary Graph failure"})
+                        continue
                     _delete_quiet(sub_id, _token(), "lifecycle delete-before-recreate")
             rec = _create_one(user, _token(), expiration,
                               recreated_from=sub_id or None)
@@ -1069,7 +1079,22 @@ def handle_lifecycle_notification(payload: dict, trigger_scan=None) -> dict:
                             "action": "failed", "error": "see server log"})
 
     failed = [a for a in actions if a["action"] == "failed"]
+    deferred = [a for a in actions if a["action"] == "deferred"]
     now = datetime.now(timezone.utc).isoformat()
+    if failed or deferred:
+        # Open a renew issue so renew_failure_pending() turns on the hourly
+        # graph-renew-retry job; the next successful renew clears it.
+        try:
+            from core import feed_health
+            feed_health.raise_issue(
+                "graph-subscriptions:renew",
+                "Mail subscription lifecycle " +
+                ("reauthorize deferred (temporary Graph failure)" if deferred and not failed
+                 else "recreate failed") +
+                " for " + ", ".join(a["subscription"] or "?" for a in failed + deferred) +
+                "; retrying hourly.", "warn")
+        except Exception as exc:  # noqa: BLE001
+            _log_exc_gs(exc, "lifecycle renew issue")
 
     def _apply(st):
         if updates:
