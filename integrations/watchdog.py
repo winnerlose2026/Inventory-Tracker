@@ -386,13 +386,75 @@ def _check_disk() -> None:
 
 INVENTORY_DROP_FRACTION = 0.20
 INVENTORY_DROP_MIN_QTY = 100.0     # below this a 20 % swing is ordinary
+# The baseline is the high-water mark over the snapshots of the last this-
+# many hours, not just the newest one: backups run at :20 and the watchdog
+# at :40, so the newest snapshot usually already holds the loss.
+INVENTORY_BASELINE_WINDOW_H = 24
+# An open inventory-shrunk issue keeps its baseline (it does not clear just
+# because newer snapshots shrank too) until the inventory recovers, a
+# restore runs (a newer pre-restore snapshot), or this many days pass.
+INVENTORY_SHRINK_HOLD_DAYS = 7
+
+
+def _snap_counts(name: str, cache: dict) -> dict:
+    """{"skus", "total_quantity"} of one snapshot's inventory.json, from its
+    manifest (cached by snapshot name)."""
+    if name in cache:
+        return cache[name]
+    from integrations import backups
+    man = backups.read_manifest(name) or {}
+    base = ((man.get("files") or {}).get("inventory.json")) or {}
+    cache[name] = {"skus": base.get("skus"),
+                   "total_quantity": base.get("total_quantity")}
+    return cache[name]
+
+
+def _inventory_baseline(rows: list, now: datetime, cache: dict) -> dict | None:
+    """High-water SKU count and total cases over the hourly/daily snapshots of
+    the last INVENTORY_BASELINE_WINDOW_H hours (the newest one older than
+    that when there are none). pre-* snapshots are left out, and so is
+    anything before the newest pre-* snapshot: that marks a deliberate
+    change (a restore), after which the old level is no longer the norm.
+    Returns {"skus", "qty", "skus_from", "qty_from", "since_pre"} or None."""
+    def _ts(r):
+        return _parse(r.get("ts") or "")
+    pre = [t for t in (_ts(r) for r in rows
+                       if str(r.get("label") or "").startswith("pre-")) if t]
+    since_pre = max(pre) if pre else None
+    usable = [r for r in rows
+              if not str(r.get("label") or "").startswith("pre-") and _ts(r)
+              and _ts(r) <= now
+              and (since_pre is None or _ts(r) >= since_pre)]
+    if not usable:
+        return None
+    lo = now - timedelta(hours=INVENTORY_BASELINE_WINDOW_H)
+    window = [r for r in usable if _ts(r) >= lo] or [usable[0]]
+    out = {"skus": None, "qty": None, "skus_from": "", "qty_from": "",
+           "since_pre": since_pre.strftime("%Y-%m-%dT%H:%M:%SZ") if since_pre else ""}
+    for r in window:
+        c = _snap_counts(r["name"], cache)
+        if isinstance(c.get("skus"), int) and (out["skus"] is None or c["skus"] > out["skus"]):
+            out["skus"], out["skus_from"] = c["skus"], r["name"]
+        q = c.get("total_quantity")
+        if isinstance(q, (int, float)) and (out["qty"] is None or q > out["qty"]):
+            out["qty"], out["qty_from"] = q, r["name"]
+    for k in list(cache):                   # keep the cache to the window
+        if k not in {r["name"] for r in window}:
+            cache.pop(k, None)
+    return out if out["skus"] is not None else None
 
 
 def _check_inventory_vs_backup(inv: dict, inventory_missing: bool,
-                               state: dict | None = None) -> str:
-    """Compare the live inventory with the newest backup's manifest (SKU
-    count and total cases). Only an EXACTLY empty inventory used to alert;
-    losing most SKUs, or the file itself, did not."""
+                               state: dict | None = None,
+                               now: datetime | None = None) -> str:
+    """Compare the live inventory with a baseline that predates a loss: the
+    high-water mark of the recent backups' manifests (SKU count and total
+    cases). Only an EXACTLY empty inventory used to alert; then only a drop
+    against the NEWEST snapshot did -- which, taken 20 minutes before the
+    check, usually already held the loss, and the issue cleared an hour
+    later on its own."""
+    now = now or _utcnow()
+    state = {} if state is None else state
     rows = _snapshot_rows()
     if inventory_missing:
         if rows:
@@ -407,36 +469,56 @@ def _check_inventory_vs_backup(inv: dict, inventory_missing: bool,
     feed_health.clear_issue("inventory-missing")
     if not rows:
         feed_health.clear_issue("inventory-shrunk")
+        state.pop("shrink_baseline", None)
         return "no backups"
-    newest = rows[0]["name"]
-    cache = (state or {}).get("manifest_cache") or {}
-    base = cache.get("inventory") if cache.get("name") == newest else None
-    if base is None:
-        from integrations import backups
-        man = backups.read_manifest(newest) or {}
-        base = ((man.get("files") or {}).get("inventory.json")) or {}
-        if state is not None:
-            state["manifest_cache"] = {"name": newest, "inventory": base}
-    b_skus = base.get("skus")
-    b_qty = base.get("total_quantity")
-    if not isinstance(b_skus, int):
+    cache = state.get("manifest_cache")
+    if not isinstance(cache, dict) or "by_name" not in cache:
+        cache = {"by_name": {}}
+    state["manifest_cache"] = cache
+    base = _inventory_baseline(rows, now, cache["by_name"])
+    held = state.get("shrink_baseline") if isinstance(
+        state.get("shrink_baseline"), dict) else None
+    if held:
+        since = _parse(held.get("since") or "")
+        restored = bool(base and base.get("since_pre") and since
+                        and _parse(base["since_pre"]) and _parse(base["since_pre"]) > since)
+        expired = since is None or now - since > timedelta(days=INVENTORY_SHRINK_HOLD_DAYS)
+        if restored or expired:
+            held = None
+            state.pop("shrink_baseline", None)
+    if base is None and not held:
         return "backup has no inventory counts"
+    b_skus = (base or {}).get("skus")
+    b_qty = (base or {}).get("qty")
+    ref = (base or {}).get("skus_from") or ""
+    if held:
+        if not isinstance(b_skus, int) or held.get("skus", 0) > b_skus:
+            b_skus, ref = held.get("skus"), held.get("name") or ref
+        hq = held.get("qty")
+        if isinstance(hq, (int, float)) and (not isinstance(b_qty, (int, float)) or hq > b_qty):
+            b_qty = hq
     skus = len(inv)
     qty = round(sum(float((v or {}).get("quantity") or 0)
                     for v in inv.values() if isinstance(v, dict)), 2)
     problems = []
-    if b_skus > 0 and skus < b_skus * (1 - INVENTORY_DROP_FRACTION):
+    if isinstance(b_skus, int) and b_skus > 0 \
+            and skus < b_skus * (1 - INVENTORY_DROP_FRACTION):
         problems.append("%d SKUs now vs %d" % (skus, b_skus))
     if isinstance(b_qty, (int, float)) and b_qty >= INVENTORY_DROP_MIN_QTY \
             and qty < b_qty * (1 - INVENTORY_DROP_FRACTION):
         problems.append("%g cases on hand now vs %g" % (qty, b_qty))
     if problems:
+        if not held:
+            state["shrink_baseline"] = {"skus": b_skus, "qty": b_qty,
+                                        "name": ref, "since": _iso(now)}
         feed_health.raise_issue(
             "inventory-shrunk",
-            "The inventory shrank sharply since the last backup (%s): %s. "
-            "If nobody did this on purpose, restore from that backup."
-            % (newest, "; ".join(problems)), "error")
+            "The inventory shrank sharply against the backups of the last "
+            "%d hours (%s): %s. If nobody did this on purpose, restore from "
+            "that backup." % (INVENTORY_BASELINE_WINDOW_H, ref,
+                              "; ".join(problems)), "error")
     else:
+        state.pop("shrink_baseline", None)
         feed_health.clear_issue("inventory-shrunk")
     return "; ".join(problems) or "ok"
 
@@ -753,7 +835,7 @@ def _run_locked(now, *, books, digest, send) -> dict:
         feed_health.clear_issue("inventory-empty")
     if "inventory" not in problems:
         _step("inventory_vs_backup", lambda: _check_inventory_vs_backup(
-            inv, inventory_missing, state))
+            inv, inventory_missing, state, now))
 
     _step("unparsed", lambda: _check_unparsed(now))
     _step("scan_po_failures", _check_scan_po_failures)
@@ -766,12 +848,15 @@ def _run_locked(now, *, books, digest, send) -> dict:
         _step("books", _books)
         if auto_books and "books" not in problems:
             state["last_books"] = today
-    if state.get("manifest_cache") or state.get("last_books") == today:
+    if state.get("manifest_cache") or state.get("last_books") == today \
+            or "shrink_baseline" in state or "shrink_baseline" in _load_state():
         # Fresh read: _notify() loads and saves the state on its own.
         cur = _load_state()
-        for k in ("manifest_cache", "last_books"):
+        for k in ("manifest_cache", "last_books", "shrink_baseline"):
             if k in state:
                 cur[k] = state[k]
+            elif k == "shrink_baseline":
+                cur.pop(k, None)
         _save_state(cur)
     # Feeds last, with this run counted: the watchdog is alive if it got here.
     feed_health.record("watchdog", True, "checks running")
