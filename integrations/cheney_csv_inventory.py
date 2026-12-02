@@ -147,20 +147,30 @@ def _date_from_filename(filename: str) -> str:
         return ""
 
 
-def _date_undated(events: list, filename: str) -> list:
-    """Give rows with no timestamp the filename's date. With neither, the
-    row stays undated: the ingest route stamps the file's received time
-    (source_received_at), and the apply path refuses a count with neither."""
-    fd = _date_from_filename(filename)
-    if fd:
-        for ev in events:
-            if not ev.get("count_date"):
-                ev["count_date"] = fd
+def _date_undated(events: list, filename: str, received_at: str = "") -> list:
+    """Date rows that carry no timestamp of their own.
+
+    The instant the file was received (``received_at``: the SFTP drop's
+    modify time / the route's ``as_of``) wins when the caller knows it: it is
+    precise, while the filename's bare date reads as 00:00Z and would make a
+    newer snapshot look OLDER than an earlier same-day email count (the apply
+    path then drops it). Only without an instant do rows take the filename's
+    day. With neither, the row stays undated and the apply path refuses it."""
+    received_at = str(received_at or "").strip()
+    fd = "" if received_at else _date_from_filename(filename)
+    for ev in events:
+        if ev.get("count_date"):
+            continue
+        if received_at:
+            ev["count_date"] = received_at
+            ev.setdefault("source_received_at", received_at)
+        elif fd:
+            ev["count_date"] = fd
     return events
 
 
 def parse_inventory_csv(csv_text: str, *, filename: str = "cheney_inventory.csv",
-                        allow_all_zero: bool = False):
+                        allow_all_zero: bool = False, received_at: str = ""):
     """Parse a Cheney daily on-hand CSV into (events, errors).
 
     ``events`` are ``on_hand`` event dicts ready for /api/email/ingest-events.
@@ -169,6 +179,9 @@ def parse_inventory_csv(csv_text: str, *, filename: str = "cheney_inventory.csv"
     Set ``allow_all_zero=True`` only to deliberately zero out counts; by
     default a file whose on-hand column is zero on every row is refused (see
     the module docstring).
+
+    ``received_at`` (ISO UTC instant the file was received) dates rows that
+    have no timestamp column; see :func:`_date_undated`.
     """
     events: list[dict] = []
     errors: list[str] = []
@@ -194,7 +207,7 @@ def parse_inventory_csv(csv_text: str, *, filename: str = "cheney_inventory.csv"
         writable_nonzero = any((e["item"]["quantity"] or 0) > 0 for e in og_events)
         if writable_nonzero or allow_all_zero:
             shape_errors = [e for e in og_errors if "NOT an" not in e]
-            return _date_undated(og_events, filename), shape_errors + conv_errors
+            return _date_undated(og_events, filename, received_at), shape_errors + conv_errors
         head = (f"cheney inventory csv {filename}: this is Cheney's headerless "
                 f"OrderGuide export (catalog + case cost)")
         if og_events:
@@ -312,4 +325,4 @@ def parse_inventory_csv(csv_text: str, *, filename: str = "cheney_inventory.csv"
 
     if not events and not errors:
         errors.append("cheney inventory csv: parsed no on-hand rows")
-    return _date_undated(events, filename), errors
+    return _date_undated(events, filename, received_at), errors

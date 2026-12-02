@@ -1872,8 +1872,9 @@ def api_ingest_cheney_inventory_csv():
     dry_run = str(request.args.get("dry_run") or "").lower() in ("1", "true", "yes")
     filename = request.args.get("filename") or "cheney_inventory.csv"
     # When the file was RECEIVED (the SFTP drop's modify time): dates a row
-    # that has no timestamp and no date in the filename. Without any date the
-    # apply path refuses the count rather than stamping ingest time.
+    # that has no timestamp of its own -- ahead of the filename's bare date,
+    # which reads as 00:00Z. Without any date the apply path refuses the
+    # count rather than stamping ingest time.
     as_of = str(request.args.get("as_of") or "").strip()
     csv_text = ""
     up = request.files.get("file") if request.files else None
@@ -1896,7 +1897,8 @@ def api_ingest_cheney_inventory_csv():
             return jsonify({"ok": False,
                             "error": "as_of must be an ISO date or datetime"}), 400
 
-    events_d, errors = parse_inventory_csv(csv_text, filename=filename)
+    events_d, errors = parse_inventory_csv(csv_text, filename=filename,
+                                           received_at=as_of)
     built = []
     for e in events_d:
         it = e.get("item") or {}

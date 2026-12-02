@@ -148,7 +148,7 @@ def test_cheney_csv_route_stamps_as_of(tmp_path, monkeypatch):
     monkeypatch.setenv("INVENTORY_API_TOKEN", "tok")
     monkeypatch.delenv("INVENTORY_API_TOKENS", raising=False)
     import integrations.cheney_csv_inventory as C
-    monkeypatch.setattr(C, "parse_inventory_csv", lambda text, filename="": ([{
+    monkeypatch.setattr(C, "parse_inventory_csv", lambda text, filename="", **kw: ([{
         "event_type": "on_hand", "item": {"quantity": 33, "distributor": "Cheney Brothers",
                                           "variety": "Plain", "warehouse": "Ocala, FL",
                                           "unit": "cs"},

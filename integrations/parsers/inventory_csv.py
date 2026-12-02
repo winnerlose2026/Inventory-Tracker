@@ -45,11 +45,11 @@ def parse_inventory_csv(distributor: str, filename: str,
                         received_at: str = "") -> tuple[list[dict], list[str]]:
     events: list[dict] = []
     errors: list[str] = []
-    # The count's "as of" moment: a per-row as_of / snapshot column, else a
-    # date in the file name, else -- when the caller knows it -- the time the
-    # file was RECEIVED (``received_at``, the SFTP drop's MDTM time, ISO UTC):
-    # the row then goes out undated with source_received_at set and the apply
-    # path's fallback dates the count by it. Only a row with none of the
+    # The count's "as of" moment: a per-row as_of / snapshot column, else --
+    # when the caller knows it -- the time the file was RECEIVED
+    # (``received_at``, the SFTP drop's MDTM time, ISO UTC: the row goes out
+    # undated with source_received_at set and the apply path's fallback dates
+    # the count by that instant), else a date in the file name. Only a row with none of the
     # three is skipped: without its date the apply path cannot tell which
     # deliveries it already includes.
     received_at = str(received_at or "").strip()
@@ -73,7 +73,10 @@ def parse_inventory_csv(distributor: str, filename: str,
             )
             continue
 
-        count_date = parse_date_iso(_resolve(row, "as_of")) or file_date
+        # A received instant beats the filename's bare day (00:00Z), which
+        # would make this snapshot look older than an earlier same-day count.
+        count_date = (parse_date_iso(_resolve(row, "as_of"))
+                      or ("" if received_at else file_date))
         if not count_date and not received_at:
             undated += 1
             continue
