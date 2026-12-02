@@ -47,7 +47,21 @@ ON_ORDER_REPORT_MAX_AGE_DAYS = 9   # ignore a reported figure older than this
 
 # --- stale issues -------------------------------------------------------------
 STALE_ISSUE_DAYS = 15
-_APPLY_ISSUE_PREFIXES = ("onhand-rejected:", "report-held:")
+# Per-message / per-event issues: nothing re-derives them, so they close
+# after STALE_ISSUE_DAYS without a repeat (raise_issue refreshes last_seen).
+_APPLY_ISSUE_PREFIXES = (
+    "onhand-rejected:", "report-held:",
+    "onhand-undated:",       # sync_inventory: count with no date at all
+    "unit-rejected:",        # sync_inventory: quantity in a unit we can't convert
+    "sync-rejected:",        # blueprints/admin.py: a distributor sync refusal
+    "ingest:",               # /api/email/ingest-events caller issues
+    "po-gap:",               # re-raised hourly while true; a vanished DC ages out
+)
+# Issues with a shorter life of their own: {key prefix: days without a repeat}.
+_SHORT_LIVED_ISSUES = {
+    "production-sender-refused:": 7,   # core/auth.py
+    "login-global-backoff": 1,         # app.py login throttle
+}
 
 
 def _log(exc, ctx):
@@ -268,11 +282,15 @@ def expire_stale_issues(now=None) -> list:
         _log(exc, "freshness")
     closed = []
     for key, rec in issues.items():
-        if not key.startswith(_APPLY_ISSUE_PREFIXES + ("on-order-mismatch:",)):
-            continue
+        max_days = next((d for p, d in _SHORT_LIVED_ISSUES.items()
+                         if key.startswith(p)), None)
+        if max_days is None:
+            if not key.startswith(_APPLY_ISSUE_PREFIXES + ("on-order-mismatch:",)):
+                continue
+            max_days = STALE_ISSUE_DAYS
         last_seen = _dt(rec.get("last_seen"))
         first_seen = _dt(rec.get("first_seen"))
-        stale = last_seen is not None and (now - last_seen) > timedelta(days=STALE_ISSUE_DAYS)
+        stale = last_seen is not None and (now - last_seen) > timedelta(days=max_days)
         counted_since = False
         if key.startswith("report-held:"):
             wh = key.split(":", 2)[1]
