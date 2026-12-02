@@ -13,6 +13,8 @@ the SKU (case_size, case_cost, distributor_sku, weekly_usage).
 from ._common import (
     canonical_variety,
     canonical_warehouse,
+    date_from_filename,
+    parse_date_iso,
     iter_rows,
     normalize_to_cases,
     opt_float,
@@ -22,6 +24,10 @@ from ._common import (
 
 
 DISTRIBUTOR_TAG = {"Cheney Brothers": "CB", "US Foods": "USF"}
+
+#: parser_source tag on every on_hand event this parser emits
+#: (sync_inventory._onhand_source_rank / audit).
+PARSER_SOURCE = "inventory-csv"
 
 
 def _short(warehouse: str) -> str:
@@ -37,6 +43,12 @@ def parse_inventory_csv(distributor: str, filename: str,
                         content: bytes) -> tuple[list[dict], list[str]]:
     events: list[dict] = []
     errors: list[str] = []
+    # The count's "as of" moment: a per-row as_of / snapshot column, else a
+    # date in the file name. An undated count is useless -- without its date
+    # the apply path cannot tell which deliveries it already includes -- so
+    # rows with neither are skipped (and refused downstream anyway).
+    file_date = date_from_filename(filename)
+    undated = 0
     for idx, row in enumerate(iter_rows(content), start=1):
         variety_raw = _resolve(row, "variety")
         wh_raw      = _resolve(row, "warehouse")
@@ -55,9 +67,22 @@ def parse_inventory_csv(distributor: str, filename: str,
             )
             continue
 
+        count_date = parse_date_iso(_resolve(row, "as_of")) or file_date
+        if not count_date:
+            undated += 1
+            continue
+
         cs = opt_int(_resolve(row, "case_size"))
         unit_raw = _resolve(row, "unit") or "cs"
         qty_norm, unit_norm = normalize_to_cases(qty, unit_raw, cs)
+        if unit_norm not in ("cs", "each"):
+            # lb / oz / anything else: never a case count. (Eaches without a
+            # case size pass through as "each"; the apply path converts them
+            # with the SKU's case size or refuses them.)
+            errors.append(
+                f"row {idx}: {variety} {qty:g} {unit_raw!r} for {warehouse} "
+                f"is not a case or each quantity -- skipped")
+            continue
 
         item: dict = {
             "quantity": qty_norm,
@@ -91,6 +116,13 @@ def parse_inventory_csv(distributor: str, filename: str,
             "source_subject": f"SFTP inventory snapshot: {filename}",
             "po_number": "",
             "po_revision": "",
+            "count_date": count_date,
+            "parser_source": f"{PARSER_SOURCE}:{filename}",
         })
 
+    if undated:
+        errors.append(
+            f"{filename}: {undated} row(s) carry no as-of date (no as_of / "
+            f"snapshot column and no date in the file name) -- skipped; an "
+            f"undated count cannot be applied")
     return events, errors

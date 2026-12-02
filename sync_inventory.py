@@ -133,8 +133,48 @@ def _receipts_after_count(usage: list, item_key: str, count_date: str,
     return total
 
 
+def _onhand_will_apply(evt, item: dict, now: str, source: str = "") -> bool:
+    """Would _apply_email_event let this on_hand event write a count?
+
+    Mirrors its refusals and ordering skips (undated, unit, bounds, mfg code,
+    future date, older count, lower-trust source on the same date, older
+    email for the same date and source) without side effects. Used to keep
+    pre-apply bookkeeping from acting on a count that will be thrown away."""
+    cd = str(getattr(evt, "count_date", "") or "").strip()
+    if not cd:
+        return False
+    evt, unit_err = _event_in_case_units(evt, item)
+    if unit_err:
+        return False
+    amount = evt.item.quantity
+    if _onhand_bound_violation(amount, item) or _is_mfg_code_quantity(amount):
+        return False
+    cd_dt, now_dt = _count_dt(cd), _count_dt(now)
+    if cd_dt is not None and now_dt is not None \
+            and cd_dt > now_dt + COUNT_DATE_MAX_AHEAD:
+        return False
+    cur_cd = item.get("last_count_at") or ""
+    if cur_cd:
+        cmp = _stamp_cmp(cd, cur_cd)
+        if cmp < 0:
+            return False
+        if cmp == 0:
+            rank = _onhand_source_rank(getattr(evt, "parser_source", ""),
+                                       getattr(evt, "source_message_id", ""),
+                                       source)
+            cur_rank = item.get("last_count_rank")
+            if cur_rank is not None and rank < int(cur_rank):
+                return False
+            rcv = getattr(evt, "source_received_at", "") or ""
+            cur_rcv = item.get("last_count_received_at") or ""
+            if ((cur_rank is None or rank == int(cur_rank))
+                    and rcv and cur_rcv and _stamp_cmp(rcv, cur_rcv) < 0):
+                return False
+    return True
+
+
 def _mark_counts_that_missed_deliveries(events: list, inv: dict, usage: list,
-                                        report: dict) -> None:
+                                        report: dict, now: str = "") -> None:
     """Before a batch of on_hand counts is applied: stamp ``not_in_count_at``
     on CONFIRMED-delivery receipts the incoming count plainly does not contain,
     so _receipts_after_count keeps them on top of that count.
@@ -159,10 +199,14 @@ def _mark_counts_that_missed_deliveries(events: list, inv: dict, usage: list,
         if not key:
             continue
         item = inv[key]
-        if (item.get("last_count_at") or "") > cat:
-            continue            # older than what we hold -- will be skipped
+        # Only a count that will actually be applied may mark a receipt:
+        # a refused / older / lower-trust one is thrown away below, and the
+        # stamp it left would keep a receipt on top of the WRONG count.
+        if not _onhand_will_apply(evt, item, now or datetime.now().isoformat(),
+                                  report.get("source", "")):
+            continue
         prev = counts.get(key)
-        if prev and prev[0] >= cat:
+        if prev and _stamp_cmp(prev[0], cat) >= 0:
             continue
         wu = evt.item.weekly_usage
         counts[key] = (cat, float(evt.item.quantity or 0),
@@ -288,9 +332,20 @@ def _find_local_key(inv: dict, item: SyncItem) -> str | None:
 
 def _sync_one(client: DistributorClient, inv: dict, usage: list,
               dry_run: bool, prefetched=None) -> dict:
+    """Apply one distributor feed's METADATA (price, case cost, case size)
+    to ``inv`` and turn its quantities into dated on_hand events.
+
+    The quantities are NOT written here. They used to be: a raw overwrite of
+    ``quantity`` that skipped every guard the email path has (bounds, mfg-code
+    tripwire, plausibility hold, source rank, receipts after the count) and
+    never stamped last_count_at. They are returned in ``report["_events"]``
+    for sync_all() to route through _apply_events, like any other count.
+    ``usage`` is unused and kept for signature compatibility."""
+    has_live = getattr(client, "_has_live_credentials", None)
+    live = bool(has_live()) if callable(has_live) else False
     report = {
         "distributor": client.name,
-        "source": "live" if client._has_live_credentials() else "csv",
+        "source": "live" if live else "csv",
         "status": "ok",
         "fetched": 0,
         "updated": 0,
@@ -298,6 +353,7 @@ def _sync_one(client: DistributorClient, inv: dict, usage: list,
         "unmatched": [],
         "changes": [],
         "error": None,
+        "_events": [],
     }
 
     if isinstance(prefetched, NotConfiguredError):
@@ -313,7 +369,8 @@ def _sync_one(client: DistributorClient, inv: dict, usage: list,
         return report
 
     now = datetime.now().isoformat()
-    for sync_item in items:
+    from integrations.email_scanner import EmailEvent
+    for idx, sync_item in enumerate(items, start=1):
         report["fetched"] += 1
         key = _find_local_key(inv, sync_item)
         if key is None:
@@ -323,64 +380,42 @@ def _sync_one(client: DistributorClient, inv: dict, usage: list,
             continue
 
         item = inv[key]
-        old_qty = item["quantity"]
         old_price = item.get("price", 0.0)
-        new_qty = sync_item.quantity
         new_price = sync_item.price if sync_item.price is not None else old_price
-
-        qty_changed = abs(new_qty - old_qty) > 1e-9
-        price_changed = sync_item.price is not None and abs(new_price - old_price) > 1e-9
-
+        price_changed = sync_item.price is not None and abs(new_price - (old_price or 0)) > 1e-9
         case_cost_changed = (sync_item.case_cost is not None
                              and abs(sync_item.case_cost - (item.get("case_cost") or 0)) > 1e-9)
         case_size_changed = (sync_item.case_size is not None
                              and sync_item.case_size != (item.get("case_size") or 0))
-        weekly_changed = (sync_item.weekly_usage is not None
-                          and abs(sync_item.weekly_usage - (item.get("weekly_usage") or 0)) > 1e-9)
-
-        if not (qty_changed or price_changed or case_cost_changed
-                or case_size_changed or weekly_changed):
-            report["unchanged"] += 1
-            continue
-
-        change = {
-            "name": item["name"],
-            "warehouse": item.get("warehouse", ""),
-            "old_quantity": old_qty,
-            "new_quantity": new_qty,
-            "delta": round(new_qty - old_qty, 2),
-            "old_price": old_price,
-            "new_price": new_price,
-        }
-        report["changes"].append(change)
-        report["updated"] += 1
-
-        if dry_run:
-            continue
-
-        item["quantity"] = new_qty
-        if price_changed:
-            item["price"] = new_price
-        if case_cost_changed:
-            item["case_cost"] = sync_item.case_cost
-        if case_size_changed:
-            item["case_size"] = sync_item.case_size
-        if weekly_changed:
-            item["weekly_usage"] = sync_item.weekly_usage
-        item["updated"] = now
-        item["last_synced"] = now
-        item["last_synced_from"] = client.name
-
-        if qty_changed:
-            usage.append({
-                "item_key": key,
-                "item_name": item["name"],
-                "amount": round(old_qty - new_qty, 2),  # positive = consumed
-                "unit": item["unit"],
-                "note": f"Synced from {client.name}"
-                        + (f" ({report['source']})" if report["source"] != "live" else ""),
-                "timestamp": now,
+        if price_changed or case_cost_changed or case_size_changed:
+            report["changes"].append({
+                "name": item["name"],
+                "warehouse": item.get("warehouse", ""),
+                "event_type": "item_metadata",
+                "old_quantity": item["quantity"],
+                "new_quantity": item["quantity"],
+                "delta": 0,
+                "old_price": old_price,
+                "new_price": new_price,
             })
+            if not dry_run:
+                if price_changed:
+                    item["price"] = new_price
+                if case_cost_changed:
+                    item["case_cost"] = sync_item.case_cost
+                if case_size_changed:
+                    item["case_size"] = sync_item.case_size
+                item["updated"] = now
+
+        report["_events"].append(EmailEvent(
+            event_type="on_hand",
+            item=sync_item,
+            source_message_id=f"sync:{client.name}:{report['source']}:{now}#{idx}",
+            source_subject=f"{client.name} inventory sync ({report['source']})",
+            count_date=now,
+            source_received_at=now,
+            parser_source=f"distributor-sync:{client.name}:{report['source']}",
+        ))
 
     return report
 
@@ -405,6 +440,22 @@ def sync_all(clients: list[DistributorClient] | None = None,
                    for c, f in zip(clients, fetched)]
         if not dry_run:
             save_inventory_and_usage(inv, usage)
+        # Quantities go through the same apply pipeline (and guards) as every
+        # emailed count. data_lock is re-entrant, so _apply_events' own lock
+        # nests inside this one.
+        for c, r in zip(clients, reports):
+            events = r.pop("_events", [])
+            if not events:
+                continue
+            sub = _apply_events(events, dry_run=dry_run,
+                                source=f"{c.name} sync ({r['source']})")
+            r["updated"] += sub.get("updated", 0)
+            r["unchanged"] += sub.get("unchanged", 0)
+            r["unmatched"].extend(sub.get("unmatched") or [])
+            r["changes"].extend(sub.get("changes") or [])
+            for k in ("rejected", "held_reports", "stale_skipped", "issues"):
+                if sub.get(k):
+                    r.setdefault(k, []).extend(sub[k])
     return reports
 
 
@@ -416,37 +467,9 @@ from integrations.po_revision import is_newer as _po_doc_is_newer  # noqa: E402
 from integrations.po_revision import parse_dt as _po_parse_dt  # noqa: E402
 from integrations.po_revision import (  # noqa: E402
     is_internal_sender as _po_sender_is_internal,
+    rev_int as _po_rev_num,
+    _addr as _po_sender_addr,
 )
-
-# USF occasionally re-issues a PO with the literal revision token
-# "REPRINT" (an entire copy of the latest state, not a numbered rev).
-# In USF's workflow REPRINT is ALWAYS newer than any numbered revision
-# that preceded it -- so we sort it after every integer. Same treatment
-# for any other non-numeric token we might see in the future.
-_REPRINT_REV_SENTINEL = 10_000_000
-
-
-def _po_rev_int(s) -> int:
-    """Coerce a PO revision string to an int suitable for ordering.
-
-    Integer strings ('0000002', '2', '17') round-trip to their int.
-    Non-numeric tokens (USF's 'REPRINT', any other free-form revision
-    label) sort AFTER any plausible numeric revision via a fixed
-    sentinel. Missing / empty strings are treated as rev 0 (older than
-    everything) so an unrevised PO doesn't accidentally outrank a real
-    revision.
-    """
-    if not s:
-        return 0
-    raw = str(s).strip()
-    if not raw:
-        return 0
-    try:
-        return int(raw.lstrip("0") or "0")
-    except (ValueError, TypeError):
-        # Non-numeric token (REPRINT etc.) — treat as latest.
-        return _REPRINT_REV_SENTINEL
-
 
 # Usage rows tagged with a po_number that are NOT a booked receipt. (An
 # `on_order_absorbed` row IS still the record that the PO was processed, so a
@@ -487,7 +510,7 @@ def _highest_applied_rev(usage: list, po_number: str) -> tuple:
             best_rev = entry.get("po_revision")
             best_received = entry.get("source_received_at") or ""
             best_sender = entry.get("source_sender") or ""
-        rev_int = _po_rev_int(entry.get("po_revision"))
+        rev_int = _po_rev_num(entry.get("po_revision"))
         if rev_int > highest:
             highest = rev_int
         indices.append(idx)
@@ -694,7 +717,14 @@ def _apply_po_on_order(evt, item: dict, key: str, now: str,
     eta_anchor_dt = ordered_at_dt
     received_dt = _po_parse_dt(getattr(evt, "source_received_at", "") or "")
     if received_dt is not None:
-        received_local = datetime.combine(received_dt.date(), datetime.min.time())
+        # The calendar day the email arrived where the PO is received (the
+        # dock's zone, else the business zone) -- not the UTC day: a PO mailed
+        # at 9 pm Eastern is "tomorrow" in UTC and pushed the ETA a day late.
+        from core.util import _dock_tz, business_tz
+        _tz = (_dock_tz(item.get("warehouse") or evt.item.warehouse or "")
+               or business_tz())
+        received_local = datetime.combine(received_dt.astimezone(_tz).date(),
+                                          datetime.min.time())
         if received_local.date() > ordered_at_dt.date():
             eta_anchor_dt = received_local
     eta_iso = (eta_anchor_dt + timedelta(days=lead_days)).isoformat() if auto_eta else ""
@@ -910,6 +940,25 @@ def _same_content(a: dict, b: dict) -> bool:
     return all(abs(a[k] - b[k]) < 1e-6 for k in a)
 
 
+def _gain_allowed(new_rev, new_received, new_sender,
+                  stored_rev, stored_received, stored_sender) -> bool:
+    """May a copy that carries lines nothing booked has re-apply the PO?
+
+    Only when it is the SAME document as the booking (same revision token,
+    and the same instant or the same send window -- two stamps of one email
+    differ by seconds to minutes), or a newer one. An older copy's extra lines
+    are lines a later revision removed, not lines the parser newly learned."""
+    if not _po_doc_is_newer(stored_rev, stored_received, new_rev, new_received,
+                            stored_sender, new_sender):
+        return True                      # incoming is same-or-newer
+    if str(new_rev or "").strip() != str(stored_rev or "").strip():
+        return False
+    a, b = _po_parse_dt(new_received), _po_parse_dt(stored_received)
+    if a is not None and b is not None and a == b:
+        return True
+    return _same_send_window(new_received, stored_received)
+
+
 def _skus_in_group(grp) -> set:
     return {((e.item.variety or "").strip().lower(),
              (e.item.warehouse or "").strip().lower()) for e in grp}
@@ -935,13 +984,21 @@ def _remove_on_order_by_po(po_number: str, new_rev: str, inv: dict,
         same_po = [p for p in pending if p.get("po_number") == po_number]
         if not same_po:
             continue
+        # drop_same_rev (a parser-gain re-apply) also drops the rows of the
+        # SAME document so they can be re-booked whole -- but never a row
+        # from a NEWER document than the incoming copy.
         removed = [p for p in same_po
-                   if drop_same_rev
-                   or _po_doc_is_newer(new_rev, new_received,
+                   if _po_doc_is_newer(new_rev, new_received,
                                        p.get("po_revision") or "",
                                        p.get("source_received_at") or "",
                                        new_sender,
-                                       p.get("source_sender") or "")]
+                                       p.get("source_sender") or "")
+                   or (drop_same_rev
+                       and not _po_doc_is_newer(p.get("po_revision") or "",
+                                                p.get("source_received_at") or "",
+                                                new_rev, new_received,
+                                                p.get("source_sender") or "",
+                                                new_sender))]
         if not removed:
             continue
         removed_ids = {id(p) for p in removed}
@@ -990,6 +1047,38 @@ COUNT_DATE_MAX_AHEAD = timedelta(days=1)
 
 def _case_units(unit) -> bool:
     return str(unit or "cs").strip().lower() in ("cs", "case", "cases", "ca")
+
+
+_EACH_UNITS = ("each", "ea", "eaches", "unit", "units", "pc", "pcs")
+
+
+def _event_in_case_units(evt, item: dict):
+    """(event, error). Converts an each-denominated quantity to cases for a
+    SKU tracked in cases, using the event's case size, else the SKU's.
+
+    The parsers hand back eaches unchanged when a file has no case size
+    (normalize_to_cases -> (qty, "each")) and this path used to ignore
+    evt.item.unit, so 600 eaches became 600 cases. An each figure with no
+    known case size, or any other non-case unit (lb, oz), is refused."""
+    unit = str(getattr(evt.item, "unit", None) or "").strip().lower()
+    if not unit or _case_units(unit) or not _case_units(item.get("unit")):
+        return evt, ""
+    qty = evt.item.quantity
+    if unit in _EACH_UNITS:
+        size = evt.item.case_size or item.get("case_size")
+        try:
+            size = float(size or 0)
+        except (TypeError, ValueError):
+            size = 0.0
+        if size > 0:
+            from dataclasses import replace as _dc_replace
+            new_item = _dc_replace(evt.item, quantity=round(float(qty or 0) / size, 2),
+                                   unit="cs")
+            return _dc_replace(evt, item=new_item), ""
+        return evt, (f"{evt.event_type} {qty!r} is in eaches and no case size "
+                     f"is known to convert it to cases")
+    return evt, (f"{evt.event_type} {qty!r} is in {unit!r}, not cases; the "
+                 f"SKU is tracked in cases")
 
 
 def _onhand_bound_violation(amount, item: dict) -> str:
@@ -1130,15 +1219,41 @@ def _hold_implausible_counts(events: list, inv: dict, report: dict) -> list:
 REPORT_HELD_TEXT = "report held: "
 
 
+def _fallback_dedupe_key(evt, key: str) -> str:
+    """Idempotency key for a plain restock / usage event with no source
+    message id: a hash of its subject, date, SKU, quantity and kind. Without
+    one, an id-less event (an ingest-events caller that omits the id) was
+    added / subtracted again on every re-post. "" when the event carries
+    neither a subject nor a date -- then nothing distinguishes two genuine
+    identical movements, and it is applied as before."""
+    import hashlib
+    subject = (getattr(evt, "source_subject", "") or "").strip()
+    when = (getattr(evt, "source_received_at", "") or ""
+            or getattr(evt, "count_date", "") or "").strip()
+    if not subject and not when:
+        return ""
+    try:
+        qty = f"{float(evt.item.quantity or 0):.4f}"
+    except (TypeError, ValueError):
+        qty = str(evt.item.quantity)
+    blob = "|".join((evt.event_type, key, subject, when, qty))
+    return "auto:" + hashlib.sha1(blob.encode("utf-8")).hexdigest()[:20]
+
+
 def _already_applied_from_message(usage: list, key: str, evt, now: str) -> bool:
     """Is there a live ledger row for this (source message, SKU, event type)
     from an EARLIER apply? Rows written in this same apply (timestamp == now)
     don't count -- one message may legitimately carry two lines for a SKU."""
     mid = getattr(evt, "source_message_id", "") or ""
-    if not mid:
-        return False       # no key: behaves as before
+    fallback = "" if mid else _fallback_dedupe_key(evt, key)
+    if not mid and not fallback:
+        return False       # nothing to key on (no id, subject or date)
     for row in usage:
-        if row.get("source_message_id") != mid or row.get("item_key") != key:
+        if row.get("item_key") != key:
+            continue
+        if mid and row.get("source_message_id") != mid:
+            continue
+        if not mid and row.get("dedupe_key") != fallback:
             continue
         if row.get("event_type") != evt.event_type:
             continue
@@ -1160,6 +1275,17 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
         )
         return
     item = inv[key]
+    if evt.event_type in ("on_hand", "restock", "usage"):
+        evt, _unit_err = _event_in_case_units(evt, item)
+        if _unit_err:
+            report.setdefault("rejected", []).append(
+                f"{item['name']}: {_unit_err} - refused "
+                f"(source: {getattr(evt, 'source_message_id', '') or '?'})")
+            _report_issue(
+                report,
+                f"unit-rejected:{key}:{getattr(evt, 'source_message_id', '') or '?'}",
+                report["rejected"][-1], "error")
+            return
     old_qty = item["quantity"]
     amount = evt.item.quantity
     po_num = getattr(evt, "po_number", "") or ""
@@ -1225,6 +1351,24 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
         return
 
     if evt.event_type == "on_hand":
+        # An undated count is refused. The count date anchors everything
+        # below: without it last_count_at was stamped with the ingest time
+        # and _receipts_after_count / _movement_after_count saw no date, so
+        # the figure overwrote on-hand and silently erased every delivery and
+        # movement since the count was really taken. Every ingest path dates
+        # its counts (report date, workbook, email sent time); one that does
+        # not is a parser gap to fix, not a count to trust.
+        if not str(getattr(evt, "count_date", "") or "").strip():
+            report.setdefault("rejected", []).append(
+                f"{item['name']}: on_hand {amount!r} has no count date - "
+                f"refused, the previous count stands "
+                f"(source: {getattr(evt, 'source_message_id', '') or '?'})"
+            )
+            _report_issue(
+                report,
+                f"onhand-undated:{key}:{getattr(evt, 'source_message_id', '') or '?'}",
+                report["rejected"][-1], "error")
+            return
         # Bounds first (they also catch NaN / infinity, which the mfg-code
         # check below cannot round).
         _why = _onhand_bound_violation(amount, item)
@@ -1416,7 +1560,9 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
             note = f"Email restock (subject: {evt.source_subject[:60]})"
         else:
             new_qty = max(0.0, old_qty - amount)
-            delta_usage = round(amount, 2)  # positive = consumed
+            # What actually left on-hand: the clamp at 0 means a 30 cs usage
+            # against 12 on hand moves 12, and the ledger must say 12.
+            delta_usage = round(old_qty - new_qty, 2)  # positive = consumed
             note = f"Email usage report (subject: {evt.source_subject[:60]})"
     else:
         return
@@ -1467,6 +1613,11 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
     if _src_mid:
         entry["source_message_id"] = _src_mid
         entry["event_type"] = evt.event_type
+    elif evt.event_type in ("restock", "usage") and not po_num:
+        _fk = _fallback_dedupe_key(evt, key)
+        if _fk:
+            entry["dedupe_key"] = _fk
+            entry["event_type"] = evt.event_type
     # Tag with PO number/revision so a later revision of the same PO can
     # locate and reverse this entry (see _reverse_po_entries).
     po_num = getattr(evt, "po_number", "")
@@ -1805,6 +1956,28 @@ def _apply_events(events: list,
         # `_usfoods_po_to_events` sum split lines first, where the line
         # position still tells them apart. Max-per-SKU here booked that PO
         # at 152 cs before that.
+        # Sender guard, batch-wide. `is_newer` only protects a vendor copy
+        # from being OUTRANKED by an internal forward; it says nothing when
+        # the forward is picked first and the vendor copy is older by date,
+        # so a forward (jd@ re-sending the 176 cs REPRINT at 20:00) and
+        # Foley's 19:05 correction (168 cs) both survived to the max-qty
+        # collapse below and 176 won. A forward never carries information
+        # the vendor's own copy lacks: when the batch has any vendor-sent
+        # copy of this PO, drop the internal ones before choosing.
+        _vendor_copy = any(
+            _po_sender_addr(getattr(_e, "source_sender", "") or "")
+            and not _po_sender_is_internal(getattr(_e, "source_sender", "") or "")
+            for _e in grp)
+        if _vendor_copy:
+            _internal = [_e for _e in grp
+                         if _po_sender_is_internal(getattr(_e, "source_sender", "") or "")]
+            if _internal:
+                grp = [_e for _e in grp if _e not in _internal]
+                report.setdefault("dedup_dropped", []).append(
+                    f"PO {po_num}: dropped {len(_internal)} line(s) from an "
+                    f"internal forward; the distributor's own copy is in the "
+                    f"same batch.")
+
         newest_rev, newest_received, newest_sender = None, "", ""
         _seen_doc = False
         for _evt in grp:
@@ -1832,7 +2005,7 @@ def _apply_events(events: list,
                 f"{newest_rev or '(none)'} @ {newest_received or 'no date'})."
             )
 
-        best: dict[tuple, "EmailEvent"] = {}
+        best: dict[tuple, object] = {}
         for _evt in grp:
             sku_key = (
                 (_evt.item.variety or "").strip().lower(),
@@ -1858,8 +2031,7 @@ def _apply_events(events: list,
         new_rev = getattr(grp[0], "po_revision", "") or ""
         new_received = getattr(grp[0], "source_received_at", "") or ""
         new_sender = getattr(grp[0], "source_sender", "") or ""
-        new_rev_int = _po_rev_int(new_rev)
-        (existing_rev_int, active_idx, active_rev, active_received,
+        (_existing_rev_num, active_idx, active_rev, active_received,
          active_sender) = _highest_applied_rev(usage, po_num)
         # Ordering is by the source email's received time. USF amends a PO
         # without bumping the number (re-sending it "REVISED"/"REPRINT") and
@@ -1917,6 +2089,26 @@ def _apply_events(events: list,
         if gained and _po_sender_is_internal(new_sender) and _stored_sender \
                 and not _po_sender_is_internal(_stored_sender):
             gained = set()
+        # ...and NOT for an OLDER document. A superseded copy "gains" every
+        # line the newer revision removed (505876B2: rev 0000006 @17:03 had
+        # WW Everything, Foley's rev 0000003 @18:20 dropped it); treating that
+        # as a parser gain bypassed the not-newer skip, dropped the newer
+        # pending rows and re-booked the stale document. A parser gain is a
+        # re-read of the SAME document (or a newer one, which supersedes
+        # anyway).
+        if gained:
+            _stored_rev = pend_rev if pend_rev is not None else active_rev
+            _stored_received = (pend_received if pend_rev is not None
+                                else active_received)
+            if not _gain_allowed(new_rev, new_received, new_sender,
+                                 _stored_rev, _stored_received, _stored_sender):
+                report.setdefault("reparse_gain_refused", []).append(
+                    f"PO {po_num} rev {new_rev or '(none)'} "
+                    f"({new_received or 'no date'}): carries "
+                    f"{len(gained)} line(s) not booked, but it is an older "
+                    f"copy than the booked rev {_stored_rev or '(none)'} "
+                    f"({_stored_received or 'no date'}) - not re-applied.")
+                gained = set()
         if gained:
             report.setdefault("reparse_gained_skus", []).append(
                 f"PO {po_num}: re-applied, parse now resolves "
@@ -2041,8 +2233,10 @@ def _apply_events(events: list,
             _reverse_po_entries(po_num, new_rev, active_idx, inv, usage, now,
                                 report, dry_run)
             report["po_revisions_superseded"].append(
-                f"PO {po_num}: rev {existing_rev_int} superseded by rev "
-                f"{new_rev_int} ({len(active_idx)} line(s) reversed)."
+                f"PO {po_num}: rev {active_rev or '(none)'} "
+                f"({active_received or 'no date'}) superseded by rev "
+                f"{new_rev or '(none)'} ({new_received or 'no date'}) "
+                f"({len(active_idx)} line(s) reversed)."
             )
 
         # Operator-entered ship / arrival dates live on the pending rows that
@@ -2114,7 +2308,7 @@ def _apply_events(events: list,
     # not applied (see _hold_implausible_counts).
     non_po_events = _hold_implausible_counts(non_po_events, inv, report)
 
-    _mark_counts_that_missed_deliveries(non_po_events, inv, usage, report)
+    _mark_counts_that_missed_deliveries(non_po_events, inv, usage, report, now)
 
     # Apply non-PO events (on_hand, usage_rate, body usage) oldest-count
     # first, so when several reports for the same warehouse land in one scan
@@ -2214,6 +2408,8 @@ def _print_report(reports: list[dict], dry_run: bool):
         if r["status"] == "not_configured":
             print(f"    {r['error']}")
             continue
+        if r.get("error"):
+            print(f"    error     : {r['error']}")
         print(f"    fetched   : {r['fetched']}")
         print(f"    updated   : {r['updated']}")
         print(f"    unchanged : {r['unchanged']}")
@@ -2221,9 +2417,16 @@ def _print_report(reports: list[dict], dry_run: bool):
         for u in r["unmatched"]:
             print(f"      - {u}")
         for c in r["changes"][:20]:
-            sign = "+" if c["delta"] >= 0 else ""
-            print(f"      {c['name']:<48} {c['old_quantity']:>7.1f} -> "
-                  f"{c['new_quantity']:>7.1f}  ({sign}{c['delta']})")
+            # Email reports mix quantity changes with PO / CW-PO rows that
+            # carry no name/old/new/delta -- print what each row has.
+            delta = c.get("delta")
+            if not isinstance(delta, (int, float)) or c.get("name") is None:
+                label = c.get("name") or c.get("po_number") or "?"
+                print(f"      {str(label):<48} {c.get('event_type', '')}")
+                continue
+            sign = "+" if delta >= 0 else ""
+            print(f"      {c['name']:<48} {float(c.get('old_quantity') or 0):>7.1f} -> "
+                  f"{float(c.get('new_quantity') or 0):>7.1f}  ({sign}{delta})")
         if len(r["changes"]) > 20:
             print(f"      ... and {len(r['changes']) - 20} more")
     print()
@@ -2251,4 +2454,9 @@ def main():
         reports.extend(sync_all(clients, dry_run=dry_run))
         # Always offer email as an optional pass; it's silent when unconfigured.
         if "--with-email" in args:
-            report
+            reports.append(scan_email(dry_run=dry_run))
+    _print_report(reports, dry_run)
+
+
+if __name__ == "__main__":
+    main()

@@ -51,12 +51,28 @@ def test_new_message_and_two_lines_in_one_message_still_apply():
     assert inv[KEY]["quantity"] == 124.0
 
 
-def test_reversed_row_does_not_block_and_keyless_events_behave_as_before():
+def test_reversed_row_does_not_block_and_keyless_events_get_a_fallback_key():
     inv, usage = {KEY: dict(REC)}, []
     _apply(inv, usage, _evt("restock", 24), "2026-11-09T06:00:00")
     usage[0]["reversed"] = True
     _apply(inv, usage, _evt("restock", 24), "2026-11-09T12:00:00")
     assert inv[KEY]["quantity"] == 148.0
+    # No message id: keyed on subject/date/SKU/qty/kind instead (review
+    # 2026-12, item 12) -- the second post of the same event is a replay.
     _apply(inv, usage, _evt("usage", 5, mid=""), "2026-11-09T12:00:00")
-    _apply(inv, usage, _evt("usage", 5, mid=""), "2026-11-09T18:00:00")
-    assert inv[KEY]["quantity"] == 138.0
+    rep = _apply(inv, usage, _evt("usage", 5, mid=""), "2026-11-09T18:00:00")
+    assert inv[KEY]["quantity"] == 143.0 and rep["replays_skipped"]
+    assert usage[-1]["dedupe_key"].startswith("auto:")
+    # A different quantity is a different event.
+    _apply(inv, usage, _evt("usage", 3, mid=""), "2026-11-09T18:00:00")
+    assert inv[KEY]["quantity"] == 140.0
+
+
+def test_keyless_event_with_no_subject_or_date_applies_every_time():
+    inv, usage = {KEY: dict(REC)}, []
+    e = ES.EmailEvent(event_type="usage",
+                      item=SyncItem(quantity=5, distributor="Cheney Brothers",
+                                    variety="Plain", warehouse="Ocala, FL", unit="cs"))
+    _apply(inv, usage, e, "2026-11-09T12:00:00")
+    _apply(inv, usage, e, "2026-11-09T18:00:00")
+    assert inv[KEY]["quantity"] == 90.0
