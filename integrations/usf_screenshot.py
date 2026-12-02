@@ -367,11 +367,15 @@ def validate_table(table: ScreenTable, warehouse: str) -> tuple:
 
 # "1055010 – 5 cases a week", "1055010 - 5 cs/wk", "1055010: 5.5 cases per
 # week", "1055010 – 5 cases", "7095637 - 22 cs weekly", "2954526 5 cases a week".
-# After the cases word: nothing, or a weekly qualifier -- "22 cases on order"
-# is not a usage rate.
+# After the cases word: nothing, or a weekly qualifier ("a week", "per week",
+# "/wk", "every week", "weekly") followed by any free text ("... a week
+# Plain", "... a week (plain)", "... per week - plain bagels", "..., thanks").
+# A line that mentions an order / on-hand figure ("22 cases on order", "5 cs
+# on hand this week") is never a usage rate.
 _USAGE_LINE = re.compile(
-    r"^\W*(\d{7})\s*[-–—:=]*\s*(\d+(?:\.\d+)?)\s*(?:cases?|cs)\b"
-    r"(?:\s*(?:a|per|/|each)?\s*(?:week|wk)s?\b|\s*weekly\b)?\W*$",
+    r"^(?!.*\b(?:on\s+order|on\s*hand|ordered|in\s+stock|back\s*order\w*)\b)"
+    r"\W*(\d{7})\s*[-–—:=]*\s*(\d+(?:\.\d+)?)\s*(?:cases?|cs)\b"
+    r"(?:\s*(?:a|per|/|each|every)?\s*(?:week|wk)s?\b.*|\s*weekly\b.*|\W*)$",
     re.IGNORECASE)
 _ITEM_LEAD = re.compile(r"^\W*(\d{7})\b")
 

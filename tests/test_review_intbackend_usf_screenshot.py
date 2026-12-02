@@ -2,9 +2,9 @@
 
 * The October-only Pumpernickel LTO (1055066) is optional: a December screen
   without it is complete, and every other expected item is still required.
-* An unreadable typed usage line drops only that message's usage; the
-  screen's on-hand counts still apply and the problem is raised as an issue
-  through /api/email/ingest-events.
+* An unreadable typed usage line drops only THAT line (intverify): the other
+  usage lines and the screen's on-hand counts still apply, and the problem is
+  raised as an issue through /api/email/ingest-events.
 """
 import base64
 import json
@@ -61,13 +61,16 @@ def _msg(body, images=True):
             "body_text": body, "images": img}
 
 
-def test_bad_usage_line_keeps_on_hand_and_drops_usage(monkeypatch):
+def test_bad_usage_line_keeps_on_hand_and_drops_only_that_line(monkeypatch):
     monkeypatch.setattr(R, "read_screenshot", _reader(drop={"1055066"}))
     res = R.process_message(_msg(BAD_USAGE), "Houston, TX")
     assert res["status"] == "ok"
     assert [e["event_type"] for e in res["events"]] == ["on_hand"] * 12
-    assert all(e["item"].get("weekly_usage") is None for e in res["events"])
-    assert res["usage"] == {}
+    # the two readable lines still apply; only 7309056's is dropped
+    assert res["usage"] == {"1055010": 5.0, "7095637": 19.0}
+    by_item = {e["item"].get("distributor_sku"): e["item"].get("weekly_usage")
+               for e in res["events"]}
+    assert by_item.get("7309056") is None
     assert res["usage_issues"] and "7309056" in res["usage_issues"][0]
     # a clean body still carries its usage
     ok = R.process_message(_msg(GOOD_USAGE), "Houston, TX")
@@ -75,10 +78,16 @@ def test_bad_usage_line_keeps_on_hand_and_drops_usage(monkeypatch):
     assert any(e["item"].get("weekly_usage") == 19.0 for e in ok["events"])
 
 
-def test_usage_only_message_with_a_bad_line_is_blocked(monkeypatch):
+def test_usage_only_message_with_a_bad_line_keeps_the_good_lines(monkeypatch):
     res = R.process_message(_msg(BAD_USAGE, images=False), "Houston, TX")
-    assert res["status"] == "blocked" and res["events"] == []
+    assert res["status"] == "usage-only"
+    assert res["usage"] == {"1055010": 5.0, "7095637": 19.0}
+    assert len(res["events"]) == 2
     assert any("not understood" in w for w in res["warnings"])
+    # nothing readable at all: blocked
+    only_bad = R.process_message(_msg("7309056 - about twenty or so\n",
+                                      images=False), "Houston, TX")
+    assert only_bad["status"] == "blocked" and only_bad["events"] == []
 
 
 def test_main_posts_counts_and_raises_the_usage_issue(monkeypatch, capsys):

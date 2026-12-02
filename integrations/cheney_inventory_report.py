@@ -26,12 +26,12 @@ from typing import Optional
 try:  # package import
     from .hh_mfg_codes import HH_MFG_CODE_TO_VARIETY, CHENEY_ITEM_NO_TO_MFG
     from .parsers._common import (canonical_variety, normalize_to_cases,
-                                  opt_float, opt_int)
+                                  opt_float, opt_int, usage_to_cases)
     from .parsers.inventory_csv import _build_name
 except ImportError:  # pragma: no cover - standalone/test
     from hh_mfg_codes import HH_MFG_CODE_TO_VARIETY, CHENEY_ITEM_NO_TO_MFG  # type: ignore
     from parsers._common import (canonical_variety, normalize_to_cases,  # type: ignore
-                                 opt_float, opt_int)
+                                 opt_float, opt_int, usage_to_cases)
     from parsers.inventory_csv import _build_name  # type: ignore
 
 DISTRIBUTOR = "Cheney Brothers"
@@ -163,15 +163,21 @@ def _drop_duplicate_varieties(grid_events: list, errors: list, where: str) -> li
 # --- header role detection (fuzzy; headers aren't contract-fixed) -----------
 # Words that make an "on hand" heading coverage or money, not a case count:
 # "Weeks On Hand", "Days On Hand", "On Hand Value", "On Hand $", "Cost".
-_NOT_QTY = ("order", "usage", "week", "day", "value", "$", "cost", "amount",
+# NOT the bare "day" / "week": "On Hand Today", "Cases On Hand Today", "On
+# Hand Monday" and "On Hand (Sunday)" are counts; only real coverage headings
+# (_DAYS_OF_SUPPLY) are excluded.
+_NOT_QTY = ("order", "usage", "weekly", "value", "$", "cost", "amount",
             "price", "dollar")
+_DAYS_OF_SUPPLY = re.compile(
+    r"\b(?:days?|weeks?|wks?)\s*(?:on[\s-]*hand|oh|of\s+supply|supply)\b"
+    r"|\bdoh\b")
 # Exact case-count headings: preferred over a fuzzy match elsewhere on the row.
 _QTY_EXACT = ("stock", "cases on hand", "on hand quantity", "on hand",
               "qty on hand", "current on hand", "on-hand", "cs oh")
 
 
 def _is_qty(h: str) -> bool:
-    if any(w in h for w in _NOT_QTY):
+    if any(w in h for w in _NOT_QTY) or _DAYS_OF_SUPPLY.search(h):
         return False
     return ("on hand" in h or "on-hand" in h or "qoh" in h or "cs oh" in h
             or "cases on hand" in h or "cs_qty" in h or "cs qty" in h
@@ -529,7 +535,8 @@ def parse_report_xlsx(xlsx_bytes: bytes, filename: str, *,
                 "unit": unit_norm,
                 "case_size": cs,
             }
-            wu = opt_float(cell("weekly_usage"))
+            wu = usage_to_cases(opt_float(cell("weekly_usage")),
+                                unit_raw, unit_norm, cs)
             if wu is not None:
                 item["weekly_usage"] = wu
             sku = cell("distributor_sku")

@@ -591,19 +591,28 @@ def main(argv=None):
             print(f"\n=== {f} ===\n   ERROR reading/parsing: {type(exc).__name__}: {exc}")
             all_warn.append(f"{f}: {exc}"); blocked = True
             continue
-        if not a.sent and any(e.get("event_type") == "on_hand" for e in events):
-            warn = warn + [f"{wh}: on_hand rows have no date -- pass --sent "
-                           "(the email's send time); the server refuses undated counts"]
-        all_warn += warn
+        # An undated on_hand row blocks only ITSELF: it is dropped (the
+        # server would refuse it) with a note, and the facility's usage_rate
+        # events still go through. It used to block the whole facility, so
+        # --commit without --sent exited 2 even with good usage to apply.
+        undated = [e for e in events if e.get("event_type") == "on_hand"
+                   and not str(e.get("count_date") or "").strip()]
+        soft_warn = []
+        if undated:
+            events = [e for e in events if e not in undated]
+            soft_warn.append(
+                f"{wh}: {len(undated)} on_hand row(s) have no date and were "
+                "dropped -- pass --sent (the email's send time) to apply them; "
+                "the server refuses undated counts")
+        all_warn += warn + soft_warn
         print(f"\n=== {wh or f}  (count_date={cd or '?'}, {len(events)} rows) ===")
         for e in sorted(events, key=lambda z: z["item"]["variety"]):
             print(fmt_event_row(e))
         low = [e for e in events if e["_min_score"] < a.min_score]
         for n in notes:
             print("   note:", n)
-        if warn:
-            for w in warn:
-                print("   WARN:", w)
+        for w in warn + soft_warn:
+            print("   WARN:", w)
         if not events or warn or low:
             print(f"   -> facility BLOCKED from commit (rows={len(events)}, "
                   f"warnings={len(warn)}, low_score={len(low)})")

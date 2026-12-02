@@ -138,11 +138,11 @@ def process_message(msg: dict, warehouse: str) -> dict:
     # screens): logged, never read. See integrations/usf_screenshot.cids_above_quote.
     for rej in msg.get("rejected_images") or []:
         notes.append(f"{rej.get('name')}: not read -- {rej.get('reason')}")
-    # Typed-usage problems cost only this message's USAGE: the screen's
-    # on-hand counts still apply. One unreadable line used to block Tom's
-    # whole email, counts included. All usage from the message is dropped
-    # (half a week's usage list is not trusted) and the problem is raised as
-    # an issue through ingest-events.
+    # A typed-usage problem costs only THAT line: the other usage lines and
+    # the screen's on-hand counts still apply. One unreadable line used to
+    # block Tom's whole email, then (int-backend) to drop every usage line in
+    # it -- a single "... a week, thanks" wiped the week's usage. The line is
+    # warned about and raised as an issue through ingest-events.
     usage_issues = []
     if unknown:
         usage_issues.append(f"usage typed for unmapped USF item #s {sorted(unknown)} "
@@ -150,8 +150,6 @@ def process_message(msg: dict, warehouse: str) -> dict:
     for line in unparsed_usage_lines(msg.get("body_text", "")):
         usage_issues.append(f"usage line not understood: {line[:80]!r} -- type it "
                             "as '<USF item #> - N cases a week'")
-    if usage_issues:
-        usage = {}
     screens = []
     for img in msg.get("images") or []:
         raw = base64.b64decode(img.get("b64") or "")
@@ -171,7 +169,7 @@ def process_message(msg: dict, warehouse: str) -> dict:
     if not screens and not usage:
         # A big picture on the report thread that isn't a buyer screen is a
         # format change worth hearing about; anywhere else it's just mail.
-        # Usage that was typed but dropped leaves nothing to apply: blocked.
+        # Usage typed but none of it readable leaves nothing to apply: blocked.
         status = "blocked" if (usage_issues or (msg.get("images") and
                                                 _REPORT_SUBJECT.search(subject))) \
             else "skipped"
@@ -191,8 +189,8 @@ def process_message(msg: dict, warehouse: str) -> dict:
         subject=subject, sender=msg.get("sender", ""), image_name=image_name,
         image_sha256=image_sha)
     if usage_issues:
-        notes.append("typed usage NOT applied for this message (see WARN); "
-                     "on-hand counts from the screen still apply")
+        notes.append("the typed usage line(s) in WARN were NOT applied; the "
+                     "other usage lines and the screen's on-hand counts were")
     return {"status": "ok" if rows else "usage-only", "events": events,
             "warnings": usage_issues, "notes": notes, "rows": rows, "usage": usage,
             "usage_issues": usage_issues}
@@ -315,8 +313,8 @@ def main(argv=None) -> int:
             issues.append({
                 "key": f"usf-screenshot-usage:{a.warehouse}:{mid}"[:200],
                 "message": (f"{a.warehouse}: typed usage in {msg.get('sender', '')}'s "
-                            f"reply sent {msg.get('sent', '')} was NOT applied "
-                            "(on-hand counts were): "
+                            f"reply sent {msg.get('sent', '')}: these lines were "
+                            "NOT applied (the other lines and on-hand counts were): "
                             + "; ".join(res["usage_issues"]))[:600],
                 "severity": "warn"})
         to_post += res["events"]
