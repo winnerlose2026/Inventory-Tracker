@@ -149,6 +149,10 @@ class InventoryReport:
     # forecast column was recognised (USF renames columns without notice, and
     # on-hand alone used to parse with no diagnostic at all).
     warnings: list = field(default_factory=list)
+    # Rows refused for ambiguity (MFG disagrees with item #, duplicate
+    # variety) -- reported in warnings; counted so a report whose every row
+    # was refused is still returned and its warnings surfaced.
+    rows_blocked: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -199,7 +203,6 @@ def _extract_tables_html(html: str) -> list[list[list[str]]]:
 
 
 _DATE_RE = re.compile(r"(\d{1,2})/(\d{1,2})/(\d{2,4})")
-_NUM_RE = re.compile(r"-?\d+(?:\.\d+)?")
 _BARE_DATE_RE = re.compile(r"\s*\d{1,2}[/.\-]\d{1,2}[/.\-]\d{2,4}\s*")
 
 
@@ -269,19 +272,40 @@ _ON_HAND_EXACT = ("currentonhand", "casesonhand", "caseonhand", "curroh", "onhan
                   "onhandcase", "qoh", "oh", "stock", "instock", "casesinstock")
 # words that make an "...on hand" heading something else: La Mirada's "Pot
 # Forecast on Hand", "Pot weeks OH", "WOH plus next PO"; projections; orders.
+# "Days On Hand" / "Weeks On Hand" are coverage, not a count.
 _NOT_ON_HAND = ("pot", "forecast", "week", "woh", "plus", "order", "avg",
-                "average", "usage", "projected", "after", "next")
+                "average", "usage", "projected", "after", "next", "day")
 _USAGE_WORDS = ("usage", "forecast", "shipped", "demand", "movement", "sold",
                 "average", "avg", "perweek", "weekly", "wkly", "used")
+# A heading in money ("On Hand $", "OH $", "On Hand Value", "Average Cost",
+# "Avg Price", "Last Week Sold $") is never a case count or a case rate. "$"
+# is checked on the RAW heading because _norm strips it ("On Hand $" ->
+# "onhand", an exact on-hand match).
+_MONEY_WORDS = ("cost", "price", "value", "amount", "dollar", "revenue",
+                "margin", "sales")
 
 
-def looks_on_hand(n: str) -> bool:
+def _is_money(n: str, raw=None) -> bool:
+    return "$" in str(raw or "") or any(w in n for w in _MONEY_WORDS)
+
+
+def looks_on_hand(n: str, raw=None) -> bool:
+    if _is_money(n, raw):
+        return False
     if n in _ON_HAND_EXACT:
         return True
     return ("hand" in n or n.endswith("qoh")) and not any(w in n for w in _NOT_ON_HAND)
 
 
-def looks_usage(n: str) -> bool:
+def _on_hand_rank(n: str) -> int:
+    """0 for an exact on-hand heading ("Stock", "Cases On Hand", "On Hand
+    Quantity", "On Hand"), 1 for a fuzzy match -- the exact one wins."""
+    return 0 if n in _ON_HAND_EXACT else 1
+
+
+def looks_usage(n: str, raw=None) -> bool:
+    if _is_money(n, raw):
+        return False
     if n in ("cases", "forecast") or n.startswith("weeklyaveragedemand"):
         return True
     if re.match(r"^\d+week(ly)?average", n) or "averageshipped" in n:
@@ -289,6 +313,67 @@ def looks_usage(n: str) -> bool:
     if "hand" in n or "order" in n or n.startswith("pot") or "woh" in n:
         return False
     return any(w in n for w in _USAGE_WORDS)
+
+
+def _usage_rank(n: str) -> int:
+    """Lower = more certainly a weekly case-usage rate."""
+    if (n.startswith("weeklyaveragedemand") or re.match(r"^\d+week(ly)?average", n)
+            or "averageshipped" in n):
+        return 0
+    if n in ("cases", "forecast"):
+        return 1
+    if any(w in n for w in ("weekly", "perweek", "wkly", "wk")):
+        return 2
+    return 3
+
+
+def _pick_column(cands: list, rank, header: list, what: str, warnings: list):
+    """One column out of several that look like ``what``: the best-ranked,
+    leftmost on a tie. More than one candidate is reported -- values from
+    different columns must never be averaged or silently swapped."""
+    if not cands:
+        return None
+    best = min(cands, key=lambda c: (rank(_norm(header[c])), c))
+    if len(cands) > 1:
+        warnings.append(
+            f"several {what} columns ("
+            + ", ".join(repr(str(header[c]).strip()) for c in cands)
+            + f") -- used {str(header[best]).strip()!r} only")
+    return best
+
+
+def _check_item_vs_mfg(usf_item: str, mfg: str, report) -> bool:
+    """False (and a warning) when the row's Vendor#/MFG code disagrees with
+    what its USF item # crosswalks to -- one of them is mis-keyed, so which
+    variety the count belongs to is unknown."""
+    expected = USF_ITEM_NO_TO_MFG.get(usf_item, "")
+    if usf_item and mfg and expected and expected != mfg:
+        report.warnings.append(
+            f"item {usf_item} carries MFG {mfg} but item {usf_item} is MFG "
+            f"{expected} -- row not applied, the previous count stands")
+        report.rows_blocked += 1
+        return False
+    return True
+
+
+def _drop_duplicate_varieties(report) -> None:
+    """One report lists each variety once. Two rows resolving to the same
+    variety cannot both be the count: drop them all and say so, rather than
+    let whichever row is applied last win (same rule as Cheney's grids)."""
+    seen: dict = {}
+    for ln in report.lines:
+        if ln.variety:
+            seen.setdefault(ln.variety, []).append(ln)
+    dupes = {v for v, ls in seen.items() if len(ls) > 1}
+    for v in sorted(dupes):
+        report.warnings.append(
+            f"duplicate variety {v!r} ({len(seen[v])} rows: items "
+            + ", ".join(ln.usf_item_no or ln.mfg_code for ln in seen[v])
+            + ", on hand " + str([ln.cases_on_hand for ln in seen[v]])
+            + ") -- none applied, the previous count stands")
+    if dupes:
+        report.rows_blocked += sum(len(seen[v]) for v in dupes)
+        report.lines = [ln for ln in report.lines if ln.variety not in dupes]
 
 
 def item_col_by_content(rows: list, header_idx: int, skip=()) -> Optional[int]:
@@ -310,7 +395,7 @@ def item_col_by_content(rows: list, header_idx: int, skip=()) -> Optional[int]:
 def _is_report_header(row: list[str]) -> bool:
     norms = [_norm(c) for c in row]
     has_item = any(n == "item" for n in norms)
-    has_on_hand = any(looks_on_hand(n) for n in norms)
+    has_on_hand = any(looks_on_hand(n, c) for n, c in zip(norms, row))
     return has_item and has_on_hand
 
 
@@ -330,7 +415,8 @@ def _build_report_from_table(table: list[list[str]],
     header = table[header_idx]
     norms = [_norm(c) for c in header]
 
-    col_item = col_mfg = col_desc = col_oh = col_oo = None
+    col_item = col_mfg = col_desc = col_oo = None
+    oh_cands: list = []
     week_cols: list[tuple[int, Optional[date]]] = []  # (col_idx, date|None)
     for idx, (raw, n) in enumerate(zip(header, norms)):
         if n == "item" and col_item is None:
@@ -339,17 +425,20 @@ def _build_report_from_table(table: list[list[str]],
             col_mfg = idx
         elif n == "description" and col_desc is None:
             col_desc = idx
-        elif looks_on_hand(n) and col_oh is None:
-            col_oh = idx
+        elif looks_on_hand(n, raw):
+            oh_cands.append(idx)
         elif n.startswith("onorder") and col_oo is None:
             col_oo = idx
-        elif n.startswith("forecast") or _BARE_DATE_RE.fullmatch(raw or ""):
+        elif (n.startswith("forecast") and not _is_money(n, raw)) \
+                or _BARE_DATE_RE.fullmatch(raw or ""):
             # A usage week is headed "Forecast <date>" or just the date. Any
             # other heading that merely CONTAINS a date ("PO due 6/12",
             # "Updated 6/10/2026") is not a week of usage and used to be
             # averaged into weekly_usage.
             week_cols.append((idx, _parse_header_date(raw)))
 
+    pick_warn: list = []
+    col_oh = _pick_column(oh_cands, _on_hand_rank, header, "on-hand", pick_warn)
     if col_oh is None or (col_item is None and col_mfg is None):
         return None
 
@@ -367,6 +456,7 @@ def _build_report_from_table(table: list[list[str]],
 
     report = InventoryReport(distributor=distributor, warehouse=warehouse,
                              week_label=week_label)
+    report.warnings.extend(pick_warn)
     if not week_cols:
         report.warnings.append(
             "on hand was read but NO usage / forecast column was found -- "
@@ -379,6 +469,8 @@ def _build_report_from_table(table: list[list[str]],
         # Qualify a data row: it must carry a numeric item or mfg code AND a
         # numeric on-hand value. Skips header repeats, blank, and total rows.
         if not (re.fullmatch(r"\d{3,}", usf_item) or re.fullmatch(r"\d{3,}", mfg)):
+            continue
+        if not _check_item_vs_mfg(usf_item, mfg, report):
             continue
         raw_oh = r[col_oh] if col_oh < len(r) else None
         on_hand = _to_float(raw_oh)
@@ -415,7 +507,8 @@ def _build_report_from_table(table: list[list[str]],
             weekly_usage=weekly,
         ))
 
-    return report if (report.lines or report.bad_cells) else None
+    _drop_duplicate_varieties(report)
+    return report if (report.lines or report.bad_cells or report.rows_blocked) else None
 
 
 def looks_like_report(subject: str = "", body: str = "") -> bool:
@@ -584,13 +677,11 @@ def parse_report_xlsx(xlsx_bytes: bytes, *, distributor: str = "",
     _ITEM_HEADERS = ("productnumber", "productnum", "productno",
                      "usfoodsnumber", "usfnumber", "usfoodsnum", "item", "apn")
 
-    _is_on_hand = looks_on_hand
-    _is_usage = looks_usage
-
     def _find_header(sheet_rows):
         for i, row in enumerate(sheet_rows):
-            norms = [_norm(c) for c in row if c is not None]
-            if not any(_is_on_hand(n) for n in norms):
+            cells = [c for c in row if c is not None]
+            norms = [_norm(c) for c in cells]
+            if not any(looks_on_hand(n, c) for n, c in zip(norms, cells)):
                 continue
             if (any(n in _ITEM_HEADERS for n in norms)
                     or item_col_by_content(sheet_rows, i) is not None):
@@ -615,7 +706,8 @@ def parse_report_xlsx(xlsx_bytes: bytes, *, distributor: str = "",
 
     header = rows[header_idx]
     norms = [_norm(c) for c in header]
-    col_item = col_mfg = col_desc = col_oh = col_oo = None
+    col_item = col_mfg = col_desc = col_oo = None
+    oh_cands: list = []
     col_use_list = []
     week_label = ""
     for idx, (raw, n) in enumerate(zip(header, norms)):
@@ -628,17 +720,19 @@ def parse_report_xlsx(xlsx_bytes: bytes, *, distributor: str = "",
             col_mfg = idx
         elif "description" in n and col_desc is None:
             col_desc = idx
-        elif _is_on_hand(n) and col_oh is None:
-            col_oh = idx
+        elif looks_on_hand(n, raw):
+            oh_cands.append(idx)
         elif n.startswith("onorder") and col_oo is None:
             # Informational only -- the open PO is ingested from its own
             # confirmation, so it is never applied to on hand here.
             col_oo = idx
-        elif _is_usage(n):
+        elif looks_usage(n, raw):
             col_use_list.append(idx)
         if raw and "time frame" in str(raw).lower() and not week_label:
             week_label = str(raw).strip()
 
+    pick_warn: list = []
+    col_oh = _pick_column(oh_cands, _on_hand_rank, header, "on-hand", pick_warn)
     if col_item is None and col_oh is not None:
         # a renamed item heading: find the column by its contents
         col_item = item_col_by_content(rows, header_idx,
@@ -648,14 +742,19 @@ def parse_report_xlsx(xlsx_bytes: bytes, *, distributor: str = "",
             col_use_list.remove(col_item)
     if col_oh is None or col_item is None:
         return None
+    # ONE usage column. Every usage-looking heading used to be averaged
+    # together, so "Average Cost" / "Avg Price" / "Last Week Sold $" were
+    # blended into weekly_usage (148.17 cs/wk for a SKU that moves 5).
+    col_use = _pick_column(col_use_list, _usage_rank, header, "usage", pick_warn)
     # Fall back to the usage column's own header as the week label (the
     # Assortment Management Tool has no "time frame" cell).
-    if not week_label and col_use_list:
-        week_label = str(header[col_use_list[0]]).strip()
+    if not week_label and col_use is not None:
+        week_label = str(header[col_use]).strip()
 
     report = InventoryReport(distributor=distributor, warehouse=warehouse,
                              week_label=week_label)
-    if not col_use_list:
+    report.warnings.extend(pick_warn)
+    if col_use is None:
         report.warnings.append(
             "on hand was read but NO usage column was found (expected Cases / "
             "Forecast / Weekly Average Demand / <N> Week Average ...) -- "
@@ -674,14 +773,12 @@ def parse_report_xlsx(xlsx_bytes: bytes, *, distributor: str = "",
             continue
         on_order = (_to_float(r[col_oo])
                     if (col_oo is not None and col_oo < len(r)) else None)
-        _wk_vals = []
-        for _c in col_use_list:
-            if _c < len(r):
-                _v = _to_float(r[_c])
-                if _v is not None:
-                    _wk_vals.append(_v)
-        weekly = round(sum(_wk_vals) / len(_wk_vals), 2) if _wk_vals else None
+        _wv = (_to_float(r[col_use])
+               if (col_use is not None and col_use < len(r)) else None)
+        weekly = round(_wv, 2) if _wv is not None else None
         mfg = _clean_code(r[col_mfg]) if (col_mfg is not None and col_mfg < len(r)) else ""
+        if not _check_item_vs_mfg(usf_item, mfg, report):
+            continue
         desc = (str(r[col_desc]).strip()
                 if (col_desc is not None and col_desc < len(r) and r[col_desc] is not None)
                 else "")
@@ -699,7 +796,8 @@ def parse_report_xlsx(xlsx_bytes: bytes, *, distributor: str = "",
             weekly_usage=weekly,
         ))
 
-    return report if (report.lines or report.bad_cells) else None
+    _drop_duplicate_varieties(report)
+    return report if (report.lines or report.bad_cells or report.rows_blocked) else None
 
 
 __all__ = [
