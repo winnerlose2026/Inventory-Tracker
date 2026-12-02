@@ -55,15 +55,13 @@ def _ingest_lock():
 
 
 def _token_header_ok() -> bool:
-    """These mailbox-image routes demand the full API token header whenever one
-    is configured (unchanged policy). Compared in constant time -- a plain !=
-    leaks how many leading characters matched."""
-    import hmac
-    expected = os.environ.get("INVENTORY_API_TOKEN", "")
-    if not expected:
-        return True
-    got = request.headers.get("X-Inventory-Token") or ""
-    return hmac.compare_digest(got.encode("utf-8"), expected.encode("utf-8"))
+    """These mailbox-image routes need FULL access: a signed-in user or a
+    full-scope key (the master INVENTORY_API_TOKEN or a `full` named key).
+    They used to return True whenever INVENTORY_API_TOKEN was unset, and to
+    accept only the master key otherwise. A `read` key, which passes the
+    global gate for any GET, does not reach mailbox attachments."""
+    from core.auth import _has_valid_api_token, _user_logged_in
+    return _has_valid_api_token() or _user_logged_in()
 
 
 def _busy_response(what):
@@ -320,7 +318,7 @@ def _api_email_scan_locked(body: dict, trigger: str = "api"):
             try:
                 from inventory_tracker import (
                     save_scan_health, record_unparsed_reports,
-                    prune_unparsed_reports, data_lock, load_scan_health,
+                    prune_unparsed_reports, data_lock,
                 )
                 _unparsed = list(getattr(scan, "unparsed", []) or [])
                 # PO-kind entries are recorded AFTER the prune below: the
@@ -742,22 +740,59 @@ def _send_recipient_allowed(addr: str) -> bool:
     return any(dom == d or dom.endswith("." + d) for d in _send_allowed_domains())
 
 
+_OWN_DOMAINS = ("hhbagels.com",)
+
+
+def _reply_target_allowed(addr: str) -> bool:
+    """May an API-key caller reply to (and quote) a message from `addr`? Only
+    when it came from a distributor / rep (the rep registry) or a partner
+    domain on the send allowlist -- never our own mail."""
+    addr = (addr or "").strip().lower()
+    if "@" not in addr:
+        return False
+    dom = addr.rsplit("@", 1)[1]
+    if any(dom == d or dom.endswith("." + d) for d in _OWN_DOMAINS):
+        return False
+    try:
+        from integrations.rep_registry import is_known_sender
+        if is_known_sender(addr):
+            return True
+    except Exception as exc:  # noqa: BLE001
+        _log_exc(exc, "reply target check")
+    return _send_recipient_allowed(addr)
+
+
 # --- /api/email/send duplicate protection ------------------------------------
 SEND_DEDUP_TTL = timedelta(hours=24)
 _SENT_LOG_NAME = "sent_log.json"
 _SENT_LOG_MAX = 2000
 
 
-def _send_dedup_key(sender, to, subject, content, idempotency_key="") -> str:
+def _send_dedup_key(sender, to, subject, content, idempotency_key="", *,
+                    cc=(), reply_to="", content_type="", attachments=()) -> str:
+    """What makes two sends "the same". Everything that changes the mail a
+    recipient gets is in it: two replies to DIFFERENT threads with the same
+    text, a resend with a new cc, the same text as HTML vs plain, or a
+    different inline image used to be refused as duplicates."""
     import hashlib
     if idempotency_key:
         return "key:" + hashlib.sha256(
             idempotency_key.encode("utf-8", "replace")).hexdigest()
+    att = sorted(
+        "%s|%s|%s" % (str(a.get("contentId") or a.get("cid") or ""),
+                      str(a.get("contentType") or a.get("content_type") or "").lower(),
+                      hashlib.sha256(str(a.get("contentBytes") or a.get("content_b64")
+                                         or "").encode("ascii", "replace")).hexdigest())
+        for a in (attachments or []) if isinstance(a, dict))
     blob = "\x1f".join([
         (sender or "").strip().lower(),
         ",".join(sorted(a.strip().lower() for a in (to or []))),
         (subject or "").strip(),
         str(content or ""),
+        ",".join(sorted(a.strip().lower() for a in (cc or []))),
+        (reply_to or "").strip(),
+        (content_type or "").strip().lower(),
+        ";".join(att),
     ])
     return "msg:" + hashlib.sha256(blob.encode("utf-8", "replace")).hexdigest()
 
@@ -872,8 +907,11 @@ def api_email_send():
           "quote_original": false,                 # optional; with reply_to,
                                                    #   keep Outlook's quoted
                                                    #   thread under the new text
-          "save_to_sent_items": true,              # optional, default true
-          "inline_images": [                       # optional; new mail only.
+          "save_to_sent_items": true,              # optional, default true;
+                                                   #   forced true for API-key
+                                                   #   callers; replies always
+                                                   #   land in Sent Items
+          "inline_images": [                       # optional; new mail or reply.
             {"cid": "hh-logo", "name": "logo.png", # <img src="cid:hh-logo">
              "content_type": "image/png",          # png / jpeg / gif only
              "content_b64": "<base64>"}            # max 24 images, 3 MB total
@@ -886,8 +924,12 @@ def api_email_send():
                                                    #   if it is a duplicate
         }
 
+    API-key callers may only reply to a message from a distributor / rep /
+    partner address (400 otherwise); signed-in users may reply to any.
+
     Duplicate protection: without idempotency_key, a send identical in
-    (from, to, subject, body) to one made in the last 24 h returns
+    (from, to, cc, subject, body + its type, reply_to_message_id, inline
+    images) to one made in the last 24 h returns
     {"ok": true, "sent": false, "duplicate": true, "first_sent_at": ...}.
 
     Always returns a structured 200 (never a bare 500):
@@ -899,7 +941,6 @@ def api_email_send():
     allowed and the default sender was used.
     """
     import json as _json
-    import traceback as _tb
     import urllib.request
     import urllib.error
     import urllib.parse
@@ -973,8 +1014,14 @@ def api_email_send():
 
         dry_run = bool(body.get("dry_run", False))
         save_to_sent = bool(body.get("save_to_sent_items", True))
-        reply_to = (body.get("reply_to_message_id") or "").strip()
+        reply_to = str(body.get("reply_to_message_id") or "").strip()
         quote_original = bool(body.get("quote_original", False))
+        # A key (scheduled task / script) always leaves a copy in Sent Items,
+        # so nothing sent by automation is invisible to the mailbox owner.
+        from core.auth import _user_logged_in
+        token_caller = not _user_logged_in()
+        if token_caller:
+            save_to_sent = True
 
         # Sender is PINNED: a body 'from' is honoured only when it is
         # MS365_SEND_AS or listed in EMAIL_SEND_ALLOWED_FROM; anything else
@@ -1003,7 +1050,9 @@ def api_email_send():
         # bypasses. The recipient / from policy above is untouched.
         idem = str(body.get("idempotency_key") or "").strip()[:200]
         force = bool(body.get("force", False))
-        send_key = _send_dedup_key(sender, to, subject, content, idem)
+        send_key = _send_dedup_key(sender, to, subject, content, idem, cc=cc,
+                                   reply_to=reply_to, content_type=content_type,
+                                   attachments=attachments)
 
         if dry_run:
             return jsonify({"ok": True, "sent": False, "dry_run": True,
@@ -1029,6 +1078,14 @@ def api_email_send():
         def _recips(addrs):
             return [{"emailAddress": {"address": a}} for a in addrs]
 
+        def _discard_draft(did):
+            if not did:
+                return
+            try:
+                _graph("DELETE", f"{GRAPH_BASE}/users/{uq(sender)}/messages/{uq(did)}")
+            except Exception as exc:  # noqa: BLE001 -- best effort
+                _log_exc(exc, "email send: delete orphan draft")
+
         def _graph(method, url, data=None):
             payload = None if data is None else _json.dumps(data).encode("utf-8")
             headers = {"Authorization": f"Bearer {token}"}
@@ -1041,16 +1098,34 @@ def api_email_send():
                 raw = resp.read()
                 return resp.status, (raw.decode("utf-8", "replace") if raw else "")
 
+        draft_id = None
         try:
             if reply_to:
-                # Reply in-thread: createReply -> patch body/recipients -> send.
                 base = f"{GRAPH_BASE}/users/{uq(sender)}/messages/{uq(reply_to)}"
+                if token_caller:
+                    # A key may only reply to (and quote) mail FROM a
+                    # distributor / rep / partner: createReply copies the
+                    # original thread into the draft, so replying to any
+                    # message id could leak internal mail to an allowed
+                    # recipient.
+                    _, orig_raw = _graph("GET", base + "?$select=from")
+                    orig_from = (((_json.loads(orig_raw or "{}").get("from") or {})
+                                  .get("emailAddress") or {}).get("address") or "")
+                    if not _reply_target_allowed(orig_from):
+                        _sent_log_finish(send_key, sent=False, force=force)
+                        return jsonify({
+                            "ok": False,
+                            "error": "reply_to_message_id must be a message "
+                                     "from a distributor / rep address"}), 400
+                # Reply in-thread: createReply -> patch body/recipients ->
+                # attach inline images -> send. Graph always files a sent
+                # draft in Sent Items (save_to_sent_items cannot turn that off).
                 _, draft_raw = _graph("POST", base + "/createReply")
                 draft = _json.loads(draft_raw or "{}")
                 draft_id = draft.get("id")
                 if not draft_id:
                     _sent_log_finish(send_key, sent=False, force=force)
-                    return jsonify({"ok": False, "error": f"createReply returned no draft id: {draft_raw[:300]}"}), 200
+                    return jsonify({"ok": False, "error": "createReply returned no draft id"}), 200
                 if quote_original:
                     # Keep the thread: put the new text above the quoted
                     # history Graph's createReply already built (inline
@@ -1069,8 +1144,13 @@ def api_email_send():
                     patch["ccRecipients"] = _recips(cc)
                 if subject:
                     patch["subject"] = subject
-                _graph("PATCH", f"{GRAPH_BASE}/users/{uq(sender)}/messages/{uq(draft_id)}", patch)
-                _graph("POST", f"{GRAPH_BASE}/users/{uq(sender)}/messages/{uq(draft_id)}/send")
+                draft_url = f"{GRAPH_BASE}/users/{uq(sender)}/messages/{uq(draft_id)}"
+                _graph("PATCH", draft_url, patch)
+                # inline_images used to be silently dropped on a reply.
+                for att in attachments:
+                    _graph("POST", draft_url + "/attachments", att)
+                _graph("POST", draft_url + "/send")
+                draft_id = None          # sent: nothing to clean up
             else:
                 message = {"subject": subject,
                            "body": {"contentType": content_type, "content": content},
@@ -1082,16 +1162,16 @@ def api_email_send():
                 _graph("POST", f"{GRAPH_BASE}/users/{uq(sender)}/sendMail",
                        {"message": message, "saveToSentItems": save_to_sent})
         except urllib.error.HTTPError as exc:
-            try:
-                detail = exc.read().decode("utf-8", "replace")[:500]
-            except Exception:  # noqa: BLE001
-                detail = ""
+            _discard_draft(draft_id)
             _sent_log_finish(send_key, sent=False, force=force)
             return jsonify({"ok": False,
                             "error": _safe_err(exc, "graph send"),
                             "detail": ""}), 200
         except Exception:
-            # Not sent: release the reservation so a retry is not a "duplicate".
+            # Not sent: drop the half-built reply draft (it used to be left in
+            # Drafts) and release the reservation so a retry is not a
+            # "duplicate".
+            _discard_draft(draft_id)
             _sent_log_finish(send_key, sent=False, force=force)
             raise
 
@@ -1101,7 +1181,8 @@ def api_email_send():
                         "duplicate": False,
                         "from": sender, "from_overridden": from_overridden,
                         "to": to, "cc": cc, "inline_images": len(attachments),
-                        "subject": subject, "threaded": bool(reply_to)})
+                        "subject": subject, "threaded": bool(reply_to),
+                        "saved_to_sent_items": bool(reply_to) or save_to_sent})
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False, "error": _safe_err(exc),
                         "traceback": ""}), 200
@@ -1535,7 +1616,6 @@ def _api_email_ingest_events_locked():
           ]
         }
     """
-    import traceback as _tb
     try:
         from integrations import EmailEvent, SyncItem
         from sync_inventory import _apply_events
@@ -1558,16 +1638,46 @@ def _api_email_ingest_events_locked():
             }],
         })
 
-    payload = request.json or {}
+    # Malformed input is a 400 that says what is wrong -- a non-object body,
+    # a non-numeric messages_seen, events that are not objects or errors as
+    # a string used to raise outside any handler (a bare 500).
+    payload = request.get_json(silent=True)
+    if payload is None:
+        payload = {}
+    if not isinstance(payload, dict):
+        return jsonify({"ok": False, "error": "body must be a JSON object"}), 400
     dry_run = bool(payload.get("dry_run", False))
     source = str(payload.get("source") or "external").strip() or "external"
-    messages_seen = int(payload.get("messages_seen") or 0)
-    messages_parsed = int(payload.get("messages_parsed") or 0)
-    errors = list(payload.get("errors") or [])
+    counts = {}
+    for field in ("messages_seen", "messages_parsed"):
+        raw = payload.get(field)
+        try:
+            if isinstance(raw, bool) or (raw not in (None, "")
+                                         and float(raw) != int(float(raw))):
+                raise ValueError
+            counts[field] = int(float(raw or 0))
+        except (TypeError, ValueError, OverflowError):
+            return jsonify({"ok": False,
+                            "error": f"{field} must be a whole number"}), 400
+    messages_seen = counts["messages_seen"]
+    messages_parsed = counts["messages_parsed"]
+    errors = payload.get("errors") or []
+    if isinstance(errors, str):
+        errors = [errors]
+    if not isinstance(errors, list):
+        return jsonify({"ok": False, "error": "errors must be a list"}), 400
+    errors = [str(x) for x in errors]
     raw_events = payload.get("events") or []
 
     if not isinstance(raw_events, list):
         return jsonify({"ok": False, "error": "events must be a list"}), 400
+    bad = [i for i, ev in enumerate(raw_events)
+           if not isinstance(ev, dict)
+           or not isinstance(ev.get("item") or {}, dict)]
+    if bad:
+        return jsonify({"ok": False,
+                        "error": "events[%d] (and its item) must be an object"
+                                 % bad[0]}), 400
 
     # Filter out events for POs that were canceled by the operator. The
     # source emails may still live in the inbox so the scanner keeps
@@ -1632,7 +1742,7 @@ def _api_email_ingest_events_locked():
                                    if e.get("reported_on_order") is not None
                                    else None),
             ))
-        except (TypeError, ValueError, KeyError) as exc:
+        except (TypeError, ValueError, KeyError):
             build_errors.append(f"events[{idx}]: error")
 
     try:
