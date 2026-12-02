@@ -152,3 +152,23 @@ def test_fractional_qty_survives_aggregation(report):
     j = c.get("/api/report/toast-sales?period=week&top_n=0", headers=H).get_json()
     [item] = j["buckets"][0]["items"]            # top_n=0 clamps to 1
     assert item["qty"] == 1.25
+
+
+def test_hyphenated_location_name_is_not_treated_as_a_guid(report):
+    c, calls, rows, mp = report
+    mp.setattr(sales_store, "dates", lambda: ["2026-11-10"])
+    for loc in ("Palm Beach Gardens - Avenir Center", "Pinecrest"):
+        rows.append({"restaurant_guid": loc[:4], "location": loc,
+                     "business_date": "2026-11-10", "item_guid": "i",
+                     "item": loc, "menu_group": "", "qty": 1, "gross": 1, "net": 1})
+    j = c.get("/api/report/toast-sales?period=week&location=Gardens - Avenir",
+              headers=H).get_json()
+    assert [i["item"] for i in j["buckets"][0]["items"]] == [
+        "Palm Beach Gardens - Avenir Center"]
+
+
+def test_is_guid():
+    from blueprints.reporting import _is_guid
+    assert _is_guid("e3a1b2c4-1234-4abc-9def-0123456789ab")
+    assert not _is_guid("Palm Beach Gardens - Avenir Center")
+    assert not _is_guid("x" * 36)

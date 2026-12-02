@@ -4,6 +4,7 @@ PLH (productivity vs labor-hours), bakery sales, the forecast endpoints
 report-status pages, and the xlsx export. Extracted from app.py (refactor —
 see docs/REFACTOR_PLAN.md). Shared helpers come from core/."""
 import io
+import re
 import time as _time
 from datetime import datetime, timedelta
 
@@ -276,6 +277,16 @@ def _merge_toast_pull(new_rows: list, ok_pairs, fetched_at: str, final_before: s
     return len(new_rows or [])
 
 
+_GUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def _is_guid(s: str) -> bool:
+    """A Toast restaurant GUID, as opposed to a location name. "Upper-West"
+    or "Fulton Market - FiDi" contain a '-' but are names."""
+    return bool(_GUID_RE.match(s or ""))
+
+
 #: Upper bounds for /api/report/toast-sales query params.
 _TOAST_SALES_MAX_BUCKETS = 26
 _TOAST_SALES_MAX_TOP_N = 100
@@ -363,7 +374,7 @@ def api_report_toast_sales():
         one. Otherwise returns every active retail location."""
         from inventory_tracker import TOAST_RETAIL_LOCATIONS
         if loc_q:
-            if "-" in loc_q or len(loc_q) == 36:
+            if _is_guid(loc_q):
                 for L in TOAST_RETAIL_LOCATIONS:
                     if L["restaurant_guid"] == loc_q:
                         return [(L["restaurant_guid"], L["location"])]
@@ -540,7 +551,7 @@ def api_report_toast_sales():
     # Apply the location filter (after the live fetch so newly-pulled
     # rows are visible).
     if location_q:
-        if "-" in location_q or len(location_q) == 36:
+        if _is_guid(location_q):
             rows = [r for r in rows if r.get("restaurant_guid") == location_q]
         else:
             q = location_q.lower()
