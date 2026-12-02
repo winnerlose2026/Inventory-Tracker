@@ -133,8 +133,48 @@ def _receipts_after_count(usage: list, item_key: str, count_date: str,
     return total
 
 
+def _onhand_will_apply(evt, item: dict, now: str, source: str = "") -> bool:
+    """Would _apply_email_event let this on_hand event write a count?
+
+    Mirrors its refusals and ordering skips (undated, unit, bounds, mfg code,
+    future date, older count, lower-trust source on the same date, older
+    email for the same date and source) without side effects. Used to keep
+    pre-apply bookkeeping from acting on a count that will be thrown away."""
+    cd = str(getattr(evt, "count_date", "") or "").strip()
+    if not cd:
+        return False
+    evt, unit_err = _event_in_case_units(evt, item)
+    if unit_err:
+        return False
+    amount = evt.item.quantity
+    if _onhand_bound_violation(amount, item) or _is_mfg_code_quantity(amount):
+        return False
+    cd_dt, now_dt = _count_dt(cd), _count_dt(now)
+    if cd_dt is not None and now_dt is not None \
+            and cd_dt > now_dt + COUNT_DATE_MAX_AHEAD:
+        return False
+    cur_cd = item.get("last_count_at") or ""
+    if cur_cd:
+        cmp = _stamp_cmp(cd, cur_cd)
+        if cmp < 0:
+            return False
+        if cmp == 0:
+            rank = _onhand_source_rank(getattr(evt, "parser_source", ""),
+                                       getattr(evt, "source_message_id", ""),
+                                       source)
+            cur_rank = item.get("last_count_rank")
+            if cur_rank is not None and rank < int(cur_rank):
+                return False
+            rcv = getattr(evt, "source_received_at", "") or ""
+            cur_rcv = item.get("last_count_received_at") or ""
+            if ((cur_rank is None or rank == int(cur_rank))
+                    and rcv and cur_rcv and _stamp_cmp(rcv, cur_rcv) < 0):
+                return False
+    return True
+
+
 def _mark_counts_that_missed_deliveries(events: list, inv: dict, usage: list,
-                                        report: dict) -> None:
+                                        report: dict, now: str = "") -> None:
     """Before a batch of on_hand counts is applied: stamp ``not_in_count_at``
     on CONFIRMED-delivery receipts the incoming count plainly does not contain,
     so _receipts_after_count keeps them on top of that count.
@@ -159,10 +199,14 @@ def _mark_counts_that_missed_deliveries(events: list, inv: dict, usage: list,
         if not key:
             continue
         item = inv[key]
-        if (item.get("last_count_at") or "") > cat:
-            continue            # older than what we hold -- will be skipped
+        # Only a count that will actually be applied may mark a receipt:
+        # a refused / older / lower-trust one is thrown away below, and the
+        # stamp it left would keep a receipt on top of the WRONG count.
+        if not _onhand_will_apply(evt, item, now or datetime.now().isoformat(),
+                                  report.get("source", "")):
+            continue
         prev = counts.get(key)
-        if prev and prev[0] >= cat:
+        if prev and _stamp_cmp(prev[0], cat) >= 0:
             continue
         wu = evt.item.weekly_usage
         counts[key] = (cat, float(evt.item.quantity or 0),
@@ -673,7 +717,14 @@ def _apply_po_on_order(evt, item: dict, key: str, now: str,
     eta_anchor_dt = ordered_at_dt
     received_dt = _po_parse_dt(getattr(evt, "source_received_at", "") or "")
     if received_dt is not None:
-        received_local = datetime.combine(received_dt.date(), datetime.min.time())
+        # The calendar day the email arrived where the PO is received (the
+        # dock's zone, else the business zone) -- not the UTC day: a PO mailed
+        # at 9 pm Eastern is "tomorrow" in UTC and pushed the ETA a day late.
+        from core.util import _dock_tz, business_tz
+        _tz = (_dock_tz(item.get("warehouse") or evt.item.warehouse or "")
+               or business_tz())
+        received_local = datetime.combine(received_dt.astimezone(_tz).date(),
+                                          datetime.min.time())
         if received_local.date() > ordered_at_dt.date():
             eta_anchor_dt = received_local
     eta_iso = (eta_anchor_dt + timedelta(days=lead_days)).isoformat() if auto_eta else ""
@@ -1483,7 +1534,9 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
             note = f"Email restock (subject: {evt.source_subject[:60]})"
         else:
             new_qty = max(0.0, old_qty - amount)
-            delta_usage = round(amount, 2)  # positive = consumed
+            # What actually left on-hand: the clamp at 0 means a 30 cs usage
+            # against 12 on hand moves 12, and the ledger must say 12.
+            delta_usage = round(old_qty - new_qty, 2)  # positive = consumed
             note = f"Email usage report (subject: {evt.source_subject[:60]})"
     else:
         return
@@ -2224,7 +2277,7 @@ def _apply_events(events: list,
     # not applied (see _hold_implausible_counts).
     non_po_events = _hold_implausible_counts(non_po_events, inv, report)
 
-    _mark_counts_that_missed_deliveries(non_po_events, inv, usage, report)
+    _mark_counts_that_missed_deliveries(non_po_events, inv, usage, report, now)
 
     # Apply non-PO events (on_hand, usage_rate, body usage) oldest-count
     # first, so when several reports for the same warehouse land in one scan
