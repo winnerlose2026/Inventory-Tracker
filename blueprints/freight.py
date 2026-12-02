@@ -490,9 +490,14 @@ def api_freight_scan():
                     subj_check = (m.get("subject") or "").upper()
                     dom = sender.split("@", 1)[-1] if "@" in sender else ""
                     domain_seen[dom] = domain_seen.get(dom, 0) + 1
+                    # The subject alone is only trusted on an internal
+                    # forward (hhbagels.com); from any other outside sender a
+                    # "Lineage Freight ... Billable Invoice" subject could be
+                    # used to plant ship dates on pending POs.
                     looks_lineage = (
                         any(dom == d or dom.endswith("." + d) for d in LINEAGE_DOMAINS)
-                        or ("LINEAGE FREIGHT" in subj_check
+                        or (dom == "hhbagels.com"
+                            and "LINEAGE FREIGHT" in subj_check
                             and "BILLABLE INVOICE" in subj_check)
                     )
                     if not looks_lineage:

@@ -149,6 +149,38 @@ def _fingerprint(rf: _RemoteFile) -> str:
 # FTPS transport
 # ---------------------------------------------------------------------------
 
+def _allowed_suffixes() -> list[str]:
+    raw = os.environ.get("FTPS_TLS_ALLOWED_SUFFIXES", ".secureserver.net")
+    out = []
+    for part in raw.split(","):
+        part = part.strip().lower()
+        if part:
+            out.append(part if part.startswith(".") else "." + part)
+    return out
+
+
+def _cert_names_ok(cert, host: str, suffixes: list[str]) -> bool:
+    """True when a verified peer certificate names `host` (wildcards honoured)
+    or a host under one of `suffixes`."""
+    if not cert:
+        return False
+    names = [v.lower() for k, v in cert.get("subjectAltName", ()) if k == "DNS"]
+    if not names:
+        names = [v.lower() for rdn in cert.get("subject", ()) for k, v in rdn
+                 if k == "commonName"]
+    host = (host or "").strip().lower().rstrip(".")
+    for n in names:
+        n = n.rstrip(".")
+        if n == host:
+            return True
+        if n.startswith("*.") and "." in host and host.split(".", 1)[1] == n[2:]:
+            return True
+        base = n[2:] if n.startswith("*.") else n
+        if any(("." + base).endswith(sfx) for sfx in suffixes):
+            return True
+    return False
+
+
 def _connect(host: str, port: int, user: str, password: str,
              timeout: int = 60) -> ftplib.FTP_TLS:
     # GoDaddy shared cPanel hosts the FTPS listener behind a wildcard
@@ -160,14 +192,18 @@ def _connect(host: str, port: int, user: str, password: str,
     # CHAIN -- anyone on the path could present any cert and collect the FTP
     # passwords / feed fake files (review 2026-10-22). Now the chain is always
     # verified against the system CAs (CERT_REQUIRED) AND the name is always
-    # checked: against FTPS_TLS_SERVER_NAME when set (the cPanel box's own
-    # *.secureserver.net hostname), else against the connect host itself. A
-    # skipped name check accepts ANY CA-signed cert, i.e. still lets a
-    # man-in-the-middle with a cert for his own domain collect the passwords.
+    # checked (review 2026-12-01):
+    #   - FTPS_TLS_SERVER_NAME set: the standard check against that name (the
+    #     cPanel box's own *.secureserver.net hostname);
+    #   - unset: after the handshake the certificate must name the connect
+    #     host itself or a host under FTPS_TLS_ALLOWED_SUFFIXES (default
+    #     ".secureserver.net", GoDaddy's shared-hosting certs). A cert a
+    #     man-in-the-middle bought for his own domain fails either way, and the
+    #     feed keeps working without the env var.
     ctx = ssl.create_default_context()
     tls_name = (os.environ.get("FTPS_TLS_SERVER_NAME") or "").strip()
     ctx.verify_mode = ssl.CERT_REQUIRED
-    ctx.check_hostname = True
+    ctx.check_hostname = bool(tls_name)
     ftp = ftplib.FTP_TLS(context=ctx, timeout=timeout)
     ftp.connect(host=host, port=port)
     if tls_name:
@@ -178,6 +214,17 @@ def _connect(host: str, port: int, user: str, password: str,
         # use the control socket's peer IP, not self.host.
         ftp.host = tls_name
     ftp.auth()              # explicit TLS handshake
+    if not tls_name:
+        sock = getattr(ftp, "sock", None)
+        cert = sock.getpeercert() if sock is not None else None
+        if not _cert_names_ok(cert, host, _allowed_suffixes()):
+            try:
+                ftp.close()
+            finally:
+                raise ssl.SSLCertVerificationError(
+                    f"FTPS certificate for {host!r} names none of the host or "
+                    f"{', '.join(_allowed_suffixes())} (set FTPS_TLS_SERVER_NAME "
+                    "to the name on the server's certificate)")
     ftp.login(user=user, passwd=password)
     ftp.prot_p()            # encrypt the data channel too
     return ftp

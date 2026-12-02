@@ -168,12 +168,11 @@ def _apply_cors(response):
 
 # Content-Security-Policy for HTML pages (index, login). JSON API responses
 # don't get it: a CSP does nothing for JSON and the Shopify widget's CORS
-# reads must not be affected. Fonts come from Google Fonts. cdn.jsdelivr.net
-# is listed only while templates/index.html still loads Chart.js from it;
-# drop it once Chart.js is served from /static/vendor/.
+# reads must not be affected. Fonts come from Google Fonts; Chart.js is
+# served from /static/vendor/, so no third-party script host is allowed.
 CONTENT_SECURITY_POLICY = "; ".join([
     "default-src 'self'",
-    "script-src 'self' 'unsafe-inline' https://cdn.jsdelivr.net",
+    "script-src 'self' 'unsafe-inline'",
     "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "font-src 'self' https://fonts.gstatic.com data:",
     "img-src 'self' data: blob:",

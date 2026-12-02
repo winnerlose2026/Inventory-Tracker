@@ -169,9 +169,10 @@ services:
       # FTPS (Cheney / USF cPanel feed: integrations/sftp_inbox.py, used by
       # scripts/pull_sftp_inbox.py and scripts/sync_cheney_feeds.py wherever
       # they run). The TLS cert CHAIN is always verified against the system
-      # CAs; set this to the name on the server's certificate (GoDaddy shared
-      # hosting: its *.secureserver.net hostname, NOT sftp.hhbagels.com) to
-      # also check the name. Unset = chain-only verification.
+      # CAs, and its name is always checked: against FTPS_TLS_SERVER_NAME
+      # when set (GoDaddy shared hosting: its *.secureserver.net hostname, NOT
+      # sftp.hhbagels.com), else the cert must name the connect host or a host
+      # under FTPS_TLS_ALLOWED_SUFFIXES (default .secureserver.net).
       # - key: FTPS_TLS_SERVER_NAME
       #   value: <the cPanel server's own hostname>
 

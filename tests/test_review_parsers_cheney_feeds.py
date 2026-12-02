@@ -1,4 +1,5 @@
 """Review fixes for the Cheney CSV / order-guide / 810 feed parsers."""
+import pytest
 from integrations.cheney_csv_inventory import parse_inventory_csv
 from integrations.cheney_order_guide import parse_order_guide
 
@@ -92,12 +93,37 @@ class _FakeFTP:
 
 
 def test_ftps_hostname_checked_against_host_when_no_override(monkeypatch):
-    monkeypatch.setattr(S.ftplib, "FTP_TLS", _FakeFTP)
+    """Without FTPS_TLS_SERVER_NAME the certificate's name is still checked
+    (after the handshake): a cert for another domain never gets the password."""
+    class _Sock:
+        def __init__(self, name):
+            self.name = name
+
+        def getpeercert(self):
+            return {"subjectAltName": (("DNS", self.name),)}
+
+    class _Named(_FakeFTP):
+        cert_name = "evil.example"
+
+        def auth(self):
+            super().auth()
+            self.sock = _Sock(self.cert_name)
+
+        def login(self, user, passwd):
+            self.calls.append(("login", user))
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(S.ftplib, "FTP_TLS", _Named)
     monkeypatch.delenv("FTPS_TLS_SERVER_NAME", raising=False)
+    with pytest.raises(ssl.SSLCertVerificationError):
+        S._connect("sftp.hhbagels.com", 21, "u", "p")
+    _Named.cert_name = "*.prod.phx3.secureserver.net"
     ftp = S._connect("sftp.hhbagels.com", 21, "u", "p")
     assert ftp.context.verify_mode == ssl.CERT_REQUIRED
-    assert ftp.context.check_hostname is True
     assert ("auth", "sftp.hhbagels.com") in ftp.calls
+    assert ("login", "u") in ftp.calls
 
 
 def test_unsafe_remote_names_are_dropped_from_listing():
