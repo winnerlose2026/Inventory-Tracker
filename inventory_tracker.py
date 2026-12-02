@@ -3,8 +3,10 @@
 
 import contextlib
 import copy
+import errno
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -304,7 +306,11 @@ def _quarantine_corrupt(path: Path, bak: Path, exc: Exception) -> None:
                         shutil.copyfileobj(src, out)
                         out.flush()
                         os.fsync(out.fileno())
-                    os.replace(path, dest)
+                    # Keep the bad bytes as a COPY, then swap the good
+                    # contents in with one rename: moving the bad file
+                    # away first left a moment with no inventory.json at
+                    # all, which a concurrent reader takes for a first run.
+                    shutil.copyfile(path, dest)
                     os.replace(tmp_name, path)
                     _fsync_dir(path.parent)
                     moved = dest.name
@@ -379,6 +385,30 @@ def commit_state(files: dict) -> None:
         _fsync_dir(DATA_DIR)
 
 
+def _restore_from_backup(dest: Path) -> None:
+    """Atomically put ``dest``'s .bak back in its place (journal roll-back of
+    a file that was already renamed). No .bak -> left as is, logged."""
+    bak = _backup_path(dest)
+    if not bak.exists():
+        print("[data] journal recovery: no %s to roll %s back to"
+              % (bak.name, dest.name), file=sys.stderr)
+        return
+    fd, tmp_name = tempfile.mkstemp(dir=dest.parent, prefix=dest.name + ".tmp.")
+    try:
+        with os.fdopen(fd, "wb") as out, open(bak, "rb") as src:
+            shutil.copyfileobj(src, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp_name, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    _FILE_CACHE.pop(str(dest), None)
+
+
 def _recover_journal() -> str:
     """Finish (or abandon) a commit a dead process left behind. Called with
     data_lock held, so a journal seen here cannot belong to a live commit.
@@ -412,9 +442,16 @@ def _recover_journal() -> str:
                 outcome = "back"
                 break
     for dest, tmp, _size in entries:
-        if not tmp.exists():
-            continue
         try:
+            if not tmp.exists():
+                if outcome == "back":
+                    # Already renamed into place before the crash, but a
+                    # sibling's temp is unusable: rolling only the sibling
+                    # "back" left a split (new inventory, old ledger). Put
+                    # this file back too -- commit_state copied the previous
+                    # version to .bak just before the rename.
+                    _restore_from_backup(dest)
+                continue
             if outcome == "forward":
                 _keep_backup(dest)
                 os.replace(tmp, dest)
@@ -534,9 +571,16 @@ def data_lock(blocking: bool = True):
         flags = fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB)
         try:
             fcntl.flock(fh, flags)
-        except OSError:
-            yield False
-            return
+        except OSError as exc:
+            if not blocking and exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN):
+                yield False          # busy: the caller answers 409
+                return
+            # A blocking wait that FAILED (EINTR, ENOLCK, EBADF ...) used to
+            # yield False too -- and every `with data_lock():` caller ignores
+            # the value, so it ran its read-modify-write unlocked. Fail loud.
+            print("[data] data_lock: flock failed: %s: %s"
+                  % (type(exc).__name__, exc), file=sys.stderr)
+            raise
         _LOCK_STATE.depth = 1
         try:
             _on_lock_acquired()
@@ -565,13 +609,24 @@ def reconcile_inventory() -> dict:
       3. Dedup identical (po, rev, qty) entries on the same SKU.
       4. Rollover entries whose eta is in the past into the SKU's quantity.
          Must run AFTER rebase.
+
+    Reads do NOT queue on data_lock: the passes first run unlocked on this
+    caller's own copy (dry run -- nothing is written), and only when one of
+    them would change something is the lock taken, the file RE-READ and the
+    passes re-applied and saved under it. Every GET used to block behind a
+    long mailbox scan holding the lock. Serialisation and idempotence of the
+    write are unchanged: the write half is exactly the old locked pass.
+    A leftover commit journal (.txn) or a caller already holding the lock
+    goes straight to the locked path.
     """
+    if (not getattr(_LOCK_STATE, "depth", 0)
+            and not _journal_path().exists()):
+        inv = _load(INVENTORY_FILE)
+        if not _reconcile_passes(inv, dry_run=True):
+            return inv
     with data_lock():
         inv = _load(INVENTORY_FILE)
-        rebased = _rebase_ordered_at_from_subject(inv)
-        rev_collapsed = _collapse_revision_dupes(inv)
-        deduped = _dedup_on_order(inv)
-        rolled = _rollover_on_order(inv)
+        rebased, rev_collapsed, deduped, rolled = _reconcile_passes(inv)
         if rebased or rev_collapsed or deduped or rolled:
             usage = _load(USAGE_FILE) if rolled else None
             if rolled:
@@ -582,6 +637,20 @@ def reconcile_inventory() -> dict:
             else:
                 _save(INVENTORY_FILE, inv)
     return inv
+
+
+def _reconcile_passes(inv: dict, dry_run: bool = False):
+    """Run the reconcile passes on ``inv`` in place, in their required order.
+    Returns the four "changed" flags. With dry_run nothing outside ``inv``
+    is written (the stale-status cleanup in _rollover_on_order is skipped);
+    the result is only used to decide whether the locked pass is needed."""
+    rebased = _rebase_ordered_at_from_subject(inv)
+    rev_collapsed = _collapse_revision_dupes(inv)
+    deduped = _dedup_on_order(inv)
+    rolled = _rollover_on_order(inv, dry_run=dry_run)
+    if dry_run:
+        return bool(rebased or rev_collapsed or deduped or rolled)
+    return rebased, rev_collapsed, deduped, rolled
 
 
 def load_inventory() -> dict:
@@ -987,10 +1056,23 @@ def warehouse_freshness(now: Optional[datetime] = None,
         inv = load_inventory()
     now = now or datetime.now()
     latest: dict = defaultdict(str)
+    latest_dt: dict = {}
     for item in inv.values():
         wh = (item.get("distributor") or "", item.get("warehouse") or "")
         lc = item.get("last_count_at") or ""
-        if lc > latest[wh]:
+        latest[wh]                     # every warehouse gets a row
+        if not lc:
+            continue
+        # Compare INSTANTS: stamps come as "...Z", "+00:00", "-05:00", naive
+        # and bare dates, and a string compare ranked "2026-11-10" above
+        # "2026-11-10T09:00:00-05:00" (and an offset stamp by its wall time).
+        dt = _parse_iso_utc(lc)
+        if dt is None:
+            if not latest[wh]:
+                latest[wh] = lc        # unparseable: keep it only if alone
+            continue
+        if wh not in latest_dt or dt > latest_dt[wh]:
+            latest_dt[wh] = dt
             latest[wh] = lc
     rows = []
     for (dist, wh), lc in sorted(latest.items()):
@@ -1271,7 +1353,7 @@ def save_po_delivery_labels(data: dict):
     _write_json(PO_DELIVERY_LABELS_FILE, data)
 
 
-def _delivery_gate(entry: dict, tracking: dict):
+def _delivery_gate(entry: dict, tracking: dict, warehouse: str = ""):
     """How Lineage tracking changes one pending entry's rollover.
 
     Returns ("hold", None) while the PO is tracked and NOT yet confirmed
@@ -1287,6 +1369,9 @@ def _delivery_gate(entry: dict, tracking: dict):
     until we get the arrival confirmation"). La Mirada 7135734C: an 11/6
     estimate typed on 10/23 rolled 336 cs into on-hand on 11/6 while Lineage
     still had it awaiting delivery -- it had not even left on the truck.
+
+    ``warehouse`` (the SKU's) fixes the DAY of a date-only confirmation: see
+    below.
     """
     if not tracking:
         return "none", None
@@ -1307,7 +1392,14 @@ def _delivery_gate(entry: dict, tracking: dict):
             # Lineage gave a date only ("This shows it delivered 10/21."): the
             # delivery DAY at 00:00, never the 12:00 the task filled in -- a
             # made-up time must not out-rank a same-day count (review 10/22).
-            raw = wall_time(raw)[:10]
+            # The day is the DOCK's: delivered_at is often stored in UTC, and
+            # an 8:19 pm EST delivery (2026-12-02T01:19:00+00:00) read "as
+            # written" became a 12/02 trigger -- the PO stayed pending all
+            # evening. A naive stamp is already the dock's wall time.
+            from core.util import dock_local_day
+            _aware = bool(re.search(r"(?:[zZ]|[+-]\d{2}:?\d{2})$", raw.strip()))
+            raw = ((dock_local_day(raw, warehouse) if _aware and warehouse
+                    else "") or wall_time(raw)[:10])
         return "delivered", _parse_sane_dt(raw)
     return "none", None
 
@@ -1406,13 +1498,6 @@ def _parse_sane_dt(raw: str) -> "datetime | None":
     return dt
 
 
-def naive_local_iso(raw: str) -> str:
-    """Normalise an ISO date/datetime (possibly tz-aware) to the naive local
-    ISO form the data files use. Returns '' when unparseable."""
-    dt = _parse_sane_dt(raw)
-    return dt.isoformat() if dt else ""
-
-
 def _po_doc_identity(entry: dict, item: dict) -> dict:
     """Fields a rollover / absorbed usage row must inherit from its on_order
     entry so the PO's DOCUMENT identity survives arrival.
@@ -1473,11 +1558,11 @@ def _counts_that_missed_deliveries(inv: dict, tracking: dict, now) -> dict:
         if cdt is None:
             continue
         for entry in (item.get("on_order") or []):
-            gate, delivered_at = _delivery_gate(entry, tracking)
+            _wh = item.get("warehouse") or ""
+            gate, delivered_at = _delivery_gate(entry, tracking, _wh)
             if gate != "delivered" or delivered_at is None or delivered_at > now:
                 continue
-            _wh = item.get("warehouse") or ""
-            _d_day = (_dock_local_day(delivered_at.isoformat(), _wh)
+            _d_day = (_dock_local_day(delivered_at, _wh)
                       if _delivery_time_known(entry, tracking)
                       else delivered_at.date().isoformat())
             if _d_day > _dock_local_day(count_at, _wh):
@@ -1511,7 +1596,7 @@ def _counts_that_missed_deliveries(inv: dict, tracking: dict, now) -> dict:
     return missed
 
 
-def _rollover_on_order(inv: dict) -> bool:
+def _rollover_on_order(inv: dict, dry_run: bool = False) -> bool:
     """Promote on_order entries whose effective trigger has passed into
     quantity. Mutates ``inv`` in place. Returns True if any entry was
     promoted.
@@ -1521,7 +1606,10 @@ def _rollover_on_order(inv: dict) -> bool:
     arrival_date = ship_date + 7 days is stored on the entry and used
     INSTEAD of eta as the trigger. Promotion is idempotent: once an
     entry has been added to quantity and the entry removed from
-    on_order it cannot be added again."""
+    on_order it cannot be added again.
+
+    dry_run: only report whether anything would change; touch no file (see
+    reconcile_inventory)."""
     stage = _rollover_stage()
     stage["audit"] = []
     stage["absorbed"] = []
@@ -1560,7 +1648,8 @@ def _rollover_on_order(inv: dict) -> bool:
         kept = []
         for entry in pending:
             trigger = _rollover_trigger(entry)
-            gate, delivered_at = _delivery_gate(entry, tracking)
+            gate, delivered_at = _delivery_gate(entry, tracking,
+                                                item.get("warehouse") or "")
             _hold = _lineage_hold_check(entry, tracking, tracking_ok)
             if _hold == "stamp":
                 entry["lineage_hold"] = True
@@ -1639,7 +1728,7 @@ def _rollover_on_order(inv: dict) -> bool:
             # 6:15 pm CST count reads "Tuesday" and used to absorb a PO that
             # arrived Tuesday (Houston, 168 cs).
             count_date = dock_local_day(item.get("last_count_at") or "", _wh)
-            arrival_day = (dock_local_day(trigger.isoformat(), _wh) if _exact
+            arrival_day = (dock_local_day(trigger, _wh) if _exact
                            else trigger.date().isoformat())
             miss = missed.get((entry.get("po_number") or "", key))
             if (count_date and arrival_day <= count_date
@@ -1691,7 +1780,7 @@ def _rollover_on_order(inv: dict) -> bool:
     # on-hand -- the split La Mirada 7135734C showed on 10/22.
     stale = {po for po in rolled_pos
              if po and overrides.get(po) in NOT_ARRIVED_STATUSES}
-    if stale:
+    if stale and not dry_run:
         still = {_norm_po_key(o.get("po_number") or "")
                  for it in inv.values() for o in (it.get("on_order") or [])}
         stale -= still
@@ -2264,30 +2353,16 @@ def _variety_from_name(name: str) -> str:
     return name.split(" Bagel")[0].strip()
 
 
-def _record_usage(key: str, display_name: str, amount: float,
-                  unit: str, note: str,
-                  warehouse: str = "", variety: str = "",
-                  source: str = ""):
-    """Append one entry to the usage ledger.
-
-    ``warehouse`` and ``variety`` are stamped onto each new entry (when the
-    caller supplies them) so that FIFO lot accounting can attribute the
-    consumption to a (warehouse, variety) pair without parsing the display
-    name. Older entries that pre-date this stamping fall back to a lookup
-    on the inventory item; see :func:`compute_lot_fifo_state`.
-    """
-    usage = load_usage()
-    usage.append(_usage_entry(key, display_name, amount, unit, note,
-                              warehouse=warehouse, variety=variety,
-                              source=source))
-    save_usage(usage)
-
-
 def _usage_entry(key: str, display_name: str, amount: float,
                  unit: str, note: str,
                  warehouse: str = "", variety: str = "",
                  source: str = "") -> dict:
-    """Build (do not save) one ledger row -- see _record_usage."""
+    """Build (do not save) one usage-ledger row.
+
+    ``warehouse`` and ``variety`` are stamped onto the row (when the caller
+    supplies them) so FIFO lot accounting can attribute the consumption to a
+    (warehouse, variety) pair without parsing the display name; older rows
+    fall back to a lookup on the inventory item (compute_lot_fifo_state)."""
     entry = {
         "item_key": key,
         "item_name": display_name,
@@ -2397,8 +2472,14 @@ def reverse_usage(timestamp: str, item_key: Optional[str] = None,
     # amount < 0 = restock (qty was increased by `abs(amount)`). The original
     # effect on inventory is therefore -amount, so the reversal effect is
     # +amount. Clamp at 0 to keep on-hand non-negative.
-    new_qty = float(item.get("quantity", 0)) + amount
+    old_qty = float(item.get("quantity", 0))
+    new_qty = old_qty + amount
     item["quantity"] = max(0, new_qty)
+    # What the reversal ACTUALLY moved: reversing a 50 cs restock with 20 on
+    # hand takes on-hand to 0, i.e. -20, not -50. The ledger row records the
+    # applied amount so it keeps explaining on-hand; the clamp is noted.
+    applied = float(item["quantity"]) - old_qty          # = +amount unclamped
+    clamped = abs(applied - amount) > 1e-9
     now_iso = datetime.now().isoformat()
     item["updated"] = now_iso
 
@@ -2411,18 +2492,23 @@ def reverse_usage(timestamp: str, item_key: Optional[str] = None,
         reversal_note = f"Reversed [{short_ts}]: {original_note}"
     else:
         reversal_note = f"Reversed entry from {short_ts}"
+    if clamped:
+        reversal_note += (f" (only {abs(applied):g} of {abs(amount):g} "
+                          f"applied: on-hand stopped at 0)")
 
     # Reversal log entry — sign flipped from the original so the running
     # "Top Consumed/Restocked" totals stay correct.
     usage.append({
         "item_key": key,
         "item_name": target.get("item_name", item.get("name", key)),
-        "amount": -amount,
+        "amount": -applied,
         "unit": target.get("unit", item.get("unit", "")),
         "note": reversal_note,
         "timestamp": now_iso,
         "source": "reversal",
         "reverses_timestamp": target["timestamp"],
+        **({"clamped_at_zero": True, "requested_amount": -amount}
+           if clamped else {}),
     })
 
     # One commit: the on-hand change and the reversal row that explains it.
@@ -2579,15 +2665,25 @@ def compute_lot_fifo_state(warehouse: str, variety: str,
     #     its produced lots are en route (baked at origin, tagged to the
     #     destination warehouse) and must NOT count toward on-hand -- else a
     #     not-yet-arrived lot displaces a real one in the FIFO remaining.
+    #     Only THIS pair's pending lines count: a PO number still pending on
+    #     another SKU or at another warehouse (a split PO whose other lines
+    #     have not landed, or a PO re-used across DCs) said nothing about
+    #     this pair's lot, which arrived. Both sides are normalised
+    #     (_norm_po_key) so "hhb-123 " on a sheet matches "123" on the PO.
     snap = inventory_snapshot if inventory_snapshot is not None else load_inventory()
     pending_pos = set()
     for _it in (snap or {}).values():
+        if (_it.get("warehouse") or "") != warehouse:
+            continue
+        if _variety_from_name(_it.get("name") or "") != variety:
+            continue
         for _e in (_it.get("on_order") or []):
-            _po = (_e.get("po_number") or "").strip()
+            _po = _norm_po_key(_e.get("po_number") or "")
             if _po:
                 pending_pos.add(_po)
     for L in lots:
-        L["is_in_transit"] = bool((L.get("po_number") or "").strip() in pending_pos)
+        _lpo = _norm_po_key(L.get("po_number") or "")
+        L["is_in_transit"] = bool(_lpo and _lpo in pending_pos)
 
     # Reconcile on-hand against the ARRIVED lots only.
     total_produced = sum(L["cs_produced"] for L in lots if not L["is_in_transit"])

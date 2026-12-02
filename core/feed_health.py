@@ -31,7 +31,7 @@ def _now() -> str:
 
 def _load() -> dict:
     try:
-        rec = _it._read_json(_it.DATA_DIR / "feed_health.json", {})
+        rec = _it._read_json(FEED_HEALTH_FILE, {})
     except Exception as exc:  # noqa: BLE001
         print(f"[feed_health] unreadable: {type(exc).__name__}", file=sys.stderr)
         rec = {}
@@ -43,7 +43,7 @@ def _load() -> dict:
 
 
 def _save(rec: dict) -> None:
-    _it._write_json(_it.DATA_DIR / "feed_health.json", rec)
+    _it._write_json(FEED_HEALTH_FILE, rec)
 
 
 def record(feed: str, ok: bool, detail: str = "", **extra) -> None:
