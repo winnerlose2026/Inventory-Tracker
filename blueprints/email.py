@@ -762,6 +762,40 @@ def _reply_target_allowed(addr: str) -> bool:
     return _send_recipient_allowed(addr)
 
 
+
+def _is_own_address(addr: str) -> bool:
+    addr = (addr or "").strip().lower()
+    if "@" not in addr:
+        return False
+    dom = addr.rsplit("@", 1)[1]
+    return any(dom == d or dom.endswith("." + d) for d in _OWN_DOMAINS)
+
+
+def _reply_original_allowed(msg: dict) -> bool:
+    """May an API-key caller reply in-thread to this Graph message?
+
+    * From a distributor / rep / partner address: yes.
+    * From our own domain: only when it went to at least one partner / rep
+      (a to/cc address _reply_target_allowed accepts). The Chefs Warehouse
+      ETA-replies task answers the NEWEST message in a PO thread, which is
+      often JD's own mail to MFiltidor@chefswarehouse.com; that thread is
+      already shared with the partner. Internal-only mail (jd@ -> gabo@) is
+      still refused: createReply would copy it to whoever the caller names.
+    """
+    def _addr(r):
+        return (((r or {}).get("emailAddress") or {}).get("address") or "").strip()
+
+    orig_from = _addr((msg or {}).get("from"))
+    if _reply_target_allowed(orig_from):
+        return True
+    if not _is_own_address(orig_from):
+        return False
+    recips = list((msg or {}).get("toRecipients") or []) + list(
+        (msg or {}).get("ccRecipients") or [])
+    return any(_reply_target_allowed(_addr(r)) for r in recips
+               if isinstance(r, dict))
+
+
 # --- /api/email/send duplicate protection ------------------------------------
 SEND_DEDUP_TTL = timedelta(hours=24)
 _SENT_LOG_NAME = "sent_log.json"
@@ -1108,15 +1142,15 @@ def api_email_send():
                     # original thread into the draft, so replying to any
                     # message id could leak internal mail to an allowed
                     # recipient.
-                    _, orig_raw = _graph("GET", base + "?$select=from")
-                    orig_from = (((_json.loads(orig_raw or "{}").get("from") or {})
-                                  .get("emailAddress") or {}).get("address") or "")
-                    if not _reply_target_allowed(orig_from):
+                    _, orig_raw = _graph(
+                        "GET", base + "?$select=from,toRecipients,ccRecipients")
+                    if not _reply_original_allowed(_json.loads(orig_raw or "{}")):
                         _sent_log_finish(send_key, sent=False, force=force)
                         return jsonify({
                             "ok": False,
                             "error": "reply_to_message_id must be a message "
-                                     "from a distributor / rep address"}), 400
+                                     "from a distributor / rep address, or our "
+                                     "own message to one"}), 400
                 # Reply in-thread: createReply -> patch body/recipients ->
                 # attach inline images -> send. Graph always files a sent
                 # draft in Sent Items (save_to_sent_items cannot turn that off).
