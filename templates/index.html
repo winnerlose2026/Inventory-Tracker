@@ -888,7 +888,9 @@
 </style>
 </head>
 <body>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<!-- Chart.js 4.4.0, vendored from the npm package (dist/chart.umd.js) so the
+     page loads no third-party script; tests pin its sha256. -->
+<script src="{{ url_for('static', filename='vendor/chart.umd.min.js') }}"></script>
 <div class="app">
 
   <!-- Sidebar -->
