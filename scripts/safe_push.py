@@ -50,8 +50,22 @@ all text files - NO NUL BYTES. Dropbox's other corruption mode pads a file
                  with \x00 (templates/index.html carried 1,668 trailing NULs
                  on origin/main from 2026-06-10 to 2026-10-08 and served them
                  to every browser; every earlier check passed).
-all files      - line-count drop vs origin/main flagged when >5%
-                 (Dropbox truncations usually take 1-50%+ off the tail)
+all files      - line-count drop vs --ref (default origin/main) flagged
+                 when >5% (Dropbox truncations usually take 1-50%+ off the
+                 tail)
+all text files - TAIL check vs --ref: when the last 15 non-blank lines of
+                 the ref version are gone from the candidate and the only
+                 change at the end of the file is a pure cut (nothing, or a
+                 partial line, in their place), it fails -- however small
+                 the cut. A 98-line cut off a 6,000-line module is 1.6%
+                 and used to pass the size check.
+*.py           - must end with a newline (a mid-line cut never does), and a
+                 changed module must import (subprocess, repo root on
+                 sys.path, scratch cwd so nothing lands in data/). scripts/
+                 and tests/ run code at import, so they get py_compile + ast
+                 only. A missing THIRD-PARTY package is reported, not failed.
+Deliberately deleting the end of a file? --skip-size-check skips both the
+size and the tail check.
 New (untracked) files are validated too, not only files modified vs origin/main.
 """
 from __future__ import annotations
@@ -198,14 +212,20 @@ def html_check(path: Path) -> list[str]:
     return errors
 
 
-def size_drop_check(path: Path, ref: str) -> list[str]:
-    """Flag any file that's shrunk by more than 5% vs origin/main.
+def _ref_text(rel: str, ref: str):
+    """The file as it is at `ref`, or None when it does not exist there."""
+    code, out, _ = _run(["git", "show", f"{ref}:{rel}"])
+    return out if code == 0 else None
+
+
+def size_drop_check(path: Path, rel: str, ref: str = "origin/main") -> list[str]:
+    """Flag any file that's shrunk by more than 5% vs `ref`.
 
     Real edits add or remove a few percent of lines at most. A 10%+
     sudden drop is almost always Dropbox eating the tail.
     """
-    code, out, _ = _run(["git", "show", f"origin/main:{ref}"])
-    if code != 0:
+    out = _ref_text(rel, ref)
+    if out is None:
         return []  # new file, no baseline
     prev = out.count("\n")
     cur = path.read_text(encoding="utf-8", errors="replace").count("\n")
@@ -219,6 +239,145 @@ def size_drop_check(path: Path, ref: str) -> list[str]:
             "via Python script instead of the Edit tool)"
         ]
     return []
+
+
+TAIL_LINES = 15
+
+
+def _contains_run(hay: list[str], needle: list[str]) -> bool:
+    n = len(needle)
+    if not n:
+        return True
+    first = needle[0]
+    for i in range(len(hay) - n + 1):
+        if hay[i] == first and hay[i:i + n] == needle:
+            return True
+    return False
+
+
+def tail_check(path: Path, rel: str, ref: str = "origin/main") -> list[str]:
+    """Fail a cut-off tail, however small a share of the file it is.
+
+    Truncated = (a) the ref's last TAIL_LINES non-blank lines no longer
+    appear (as one run) anywhere in the candidate, AND (b) the diff's last
+    hunk is a pure cut at the end of the file: ref lines removed with
+    nothing -- or only a partial copy of the first removed line -- in their
+    place. A real edit near the end replaces or moves those lines, so (a) or
+    (b) does not hold for it."""
+    if not path.name.lower().endswith(_TEXT_SUFFIXES):
+        return []
+    old = _ref_text(rel, ref)
+    if old is None:
+        return []
+    import difflib
+    new = path.read_text(encoding="utf-8", errors="replace")
+    old_lines = [ln.rstrip("\r\n") for ln in old.splitlines()]
+    new_lines = [ln.rstrip("\r\n") for ln in new.splitlines()]
+    tail = [ln.strip() for ln in old_lines if ln.strip()][-TAIL_LINES:]
+    if not tail:
+        return []
+    cand = [ln.strip() for ln in new_lines if ln.strip()]
+    if _contains_run(cand, tail):
+        return []
+    ops = difflib.SequenceMatcher(None, old_lines, new_lines,
+                                  autojunk=False).get_opcodes()
+    if not ops:
+        return []
+    tag, i1, i2, j1, j2 = ops[-1]
+    if tag not in ("delete", "replace") or i2 != len(old_lines) \
+            or j2 != len(new_lines):
+        return []
+    added = [ln for ln in new_lines[j1:j2] if ln.strip()]
+    partial = (len(added) == 1 and old_lines[i1:i2]
+               and any(o.startswith(added[0].rstrip()) or
+                       o.strip().startswith(added[0].strip())
+                       for o in old_lines[i1:i2] if o.strip()))
+    if added and not partial:
+        return []
+    removed = sum(1 for ln in old_lines[i1:i2] if ln.strip())
+    return [f"the last {removed} non-blank line(s) of {ref}:{rel} are gone "
+            f"and nothing replaced them (file now ends at line {len(new_lines)}"
+            f" of {len(old_lines)}) -- looks like Dropbox cut the tail. If you "
+            "really meant to delete the end of the file, re-run with "
+            "--skip-size-check"]
+
+
+def py_newline_check(path: Path) -> list[str]:
+    """A Python source always ends with a newline; a mid-line cut doesn't."""
+    data = path.read_bytes()
+    if data and not data.endswith(b"\n"):
+        return ["does not end with a newline -- the last line looks cut "
+                "mid-way (Dropbox truncation?)"]
+    return []
+
+
+def _repo_root() -> Path:
+    code, out, _ = _run(["git", "rev-parse", "--show-toplevel"])
+    return Path(out.strip()) if code == 0 and out.strip() else Path.cwd()
+
+
+def _module_name(path: Path, root: Path):
+    """Dotted module name for a repo file, or None when it must not be
+    imported (outside the repo, scripts/, tests/, not a package path)."""
+    try:
+        rel = path.resolve().relative_to(root.resolve())
+    except ValueError:
+        return None
+    parts = list(rel.with_suffix("").parts)
+    if not parts or parts[0] in ("scripts", "tests", "docs") \
+            or any(p.startswith(".") for p in parts):
+        return None
+    if not all(p.isidentifier() for p in parts):
+        return None
+    if parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts) if parts else None
+
+
+def ast_check(path: Path) -> list[str]:
+    import ast
+    try:
+        ast.parse(path.read_bytes(), filename=str(path))
+        return []
+    except SyntaxError as exc:
+        return [f"does not parse: {exc}"]
+
+
+_IMPORT_PROBE = (
+    "import importlib, sys\n"
+    "sys.path.insert(0, sys.argv[1])\n"
+    "try:\n"
+    "    importlib.import_module(sys.argv[2])\n"
+    "except ModuleNotFoundError as exc:\n"
+    "    top = (exc.name or '').split('.')[0]\n"
+    "    import os\n"
+    "    local = top and (os.path.exists(os.path.join(sys.argv[1], top + '.py'))\n"
+    "                     or os.path.isdir(os.path.join(sys.argv[1], top)))\n"
+    "    if local:\n"
+    "        raise\n"
+    "    print('MISSING-THIRD-PARTY ' + (exc.name or '?'))\n"
+)
+
+
+def import_check(path: Path, root: Path | None = None) -> list[str]:
+    """Import a changed module in a fresh interpreter. A truncated module can
+    still compile (a cut at a line boundary) and only fail when a name it
+    lost is used at import time -- this is where that shows."""
+    root = root or _repo_root()
+    mod = _module_name(path, root)
+    if mod is None:
+        return ast_check(path)
+    with tempfile.TemporaryDirectory(prefix="safe_push_import_") as scratch:
+        res = subprocess.run(
+            [sys.executable, "-c", _IMPORT_PROBE, str(root.resolve()), mod],
+            capture_output=True, text=True, cwd=scratch, timeout=120)
+    if res.returncode == 0:
+        if "MISSING-THIRD-PARTY" in res.stdout:
+            print(f"  note: {path} not import-checked "
+                  f"({res.stdout.strip().split(' ', 1)[-1]} not installed here)")
+        return []
+    last = [ln for ln in res.stderr.strip().splitlines() if ln.strip()][-3:]
+    return [f"import {mod} failed:\n        " + "\n        ".join(last)]
 
 
 def main() -> int:
@@ -241,9 +400,15 @@ def main() -> int:
         help="Skip the >5%% line-count-drop check (CI on a branch that "
              "legitimately deletes code).",
     )
+    p.add_argument(
+        "--no-import-check",
+        action="store_true",
+        help="Do not import changed Python modules (py_compile + ast only).",
+    )
     args = p.parse_args()
 
     files = args.files
+    root = _repo_root()
     if not files:
         # Pull the latest origin/main so the comparison is fresh
         _run(["git", "fetch", "--quiet", "origin", "main"])
@@ -267,10 +432,20 @@ def main() -> int:
             continue
         errs: list[str] = []
         errs.extend(nul_check(path))
+        rel = f
+        try:
+            rel = path.resolve().relative_to(root.resolve()).as_posix()
+        except ValueError:
+            pass
         if not args.skip_size_check:
-            errs.extend(size_drop_check(path, f))
+            errs.extend(size_drop_check(path, rel, args.ref))
+            errs.extend(tail_check(path, rel, args.ref))
         if f.endswith(".py"):
-            errs.extend(py_compile_check(path))
+            errs.extend(py_newline_check(path))
+            compiled = py_compile_check(path)
+            errs.extend(compiled)
+            if not compiled and not args.no_import_check:
+                errs.extend(import_check(path, root))
         elif f.endswith((".html", ".htm")):
             errs.extend(html_check(path))
         elif f.endswith(".js"):

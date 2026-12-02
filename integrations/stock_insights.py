@@ -21,7 +21,7 @@ Suggested orders moved to integrations/order_plan.py (Production Planner).
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 from core.util import naive_local_dt, rollover_row_live, absorbed_row_live, absorbed_row_qty
 
@@ -180,7 +180,13 @@ def count_checks(inv: dict, usage: list, audit: list, cfg: "dict | None" = None,
                         "used": prev["used"] + w_["used"], "q0": prev["q0"],
                         "merged": True}
                 both["valid"] = both["used"] >= -max(2.0, 0.05 * both["q0"])
-                merged.append(both if both["valid"] else w_)
+                if both["valid"]:
+                    merged.append(both)
+                else:
+                    # Merging does not explain the rise: keep the earlier,
+                    # valid window and report the rise on its own (the
+                    # valid week used to be dropped from the average).
+                    merged.extend((prev, w_))
             else:
                 merged.append(w_)
         last_raw = windows[-1] if windows else None

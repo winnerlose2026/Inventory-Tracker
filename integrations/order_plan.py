@@ -339,8 +339,13 @@ def _plan_dc(wh, skus, today, lead, review, mult, pallet, horizon, min_pallets, 
         users = [s for s in skus if s["d"] > 0]
         while pad > 0 and users:
             low = min(users, key=lambda s: (pos[s["key"]] + qty.get(s["key"], 0)) / s["d"])
-            qty[low["key"]] = qty.get(low["key"], 0) + mult
-            pad -= mult
+            # The last step only tops up to the pallet: when line_multiple_cs
+            # does not divide pallet_cs a full step overshot the target, and
+            # total_cs then disagreed with the lines.
+            step = min(mult, pad)
+            qty[low["key"]] = qty.get(low["key"], 0) + step
+            pad -= step
+        target = sum(qty.values())
         arrive = date + timedelta(days=lead)
         ship = arrive - timedelta(days=transit)
         bake_by = ship - timedelta(days=1)
@@ -540,7 +545,7 @@ def daily_schedule(queue: list, plan: dict, cfg: dict, ledger: list,
     oc = dict(ORDER_DEFAULTS, **(cfg.get("ordering") or {}))
     cap_day = _cap_day(cfg)
     pallet = int(cfg.get("pallet_cs") or 56)
-    pdays = set(_prod_days(cfg))
+    pdays = set(_prod_days(cfg)) or {0, 1, 2, 3, 4}
     ledger_by_po = {r.get("po_number") or "": r for r in ledger or []}
     days, d = [], _first_bake_day(now)
     while len(days) < days_ahead:
