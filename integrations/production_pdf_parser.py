@@ -233,6 +233,19 @@ def assorted_kind(raw: str) -> str:
     return ""
 
 
+#: Spelled-out / abbreviated "whole wheat" that is unambiguous: W/W, W.W.,
+#: WHL WHT, WHL WHEAT, WHOLE WHT. Rewritten to "WW" before matching, so
+#: "WHL WHT EVERYTHING" is Whole Wheat Everything rather than fuzzy-falling
+#: through to plain Everything. A bare "WHT" (wheat? white?) is NOT here.
+_WHOLE_WHEAT_RE = re.compile(
+    r"\bW\s*[/.]\s*W\b\.?|\bWHL\.?\s*(?:WHT|WHEAT)\b\.?|\bWHOLE\s*WHT\b\.?")
+
+#: Tokens the single-token fallback may ignore: sizes and pack counts
+#: ("4OZ", "4.25", "12CT"), never a word that could change the variety.
+_FILLER_TOKEN_RE = re.compile(
+    r"^(?:\d+(?:\.\d+)?(?:OZ|Z|CT|PK|DZ|LB|LBS)?|OZ|Z|CT|PK|DZ|LB|LBS|EA|UNSL)$")
+
+
 def _fuzzy_variety(key: str) -> str:
     """Last-resort close match against the known labels.
 
@@ -326,6 +339,9 @@ def _normalize_variety(raw: str) -> tuple[str, bool]:
 
     # Strip the par-baked prefix in whatever spelling it arrived in.
     stripped = _PARBAKE_PREFIX_RE.sub("", key).strip()
+    ww = _WHOLE_WHEAT_RE.sub("WW", stripped).strip()
+    if ww != stripped:
+        return _normalize_variety(ww)
     if stripped != key and stripped in _VARIETY_ALIASES:
         return (_VARIETY_ALIASES[stripped], True)
     if stripped in _VARIETY_SHORTHAND:
@@ -362,8 +378,13 @@ def _normalize_variety(raw: str) -> tuple[str, bool]:
         return (fuzzy, True)
     # Single stray token that fuzzy-matches (e.g. "PAARB-EVERYTHING" once the
     # prefix family has been stripped down to a lone misspelling).
-    toks = [t for t in _tokens(stripped) if len(t) >= 5]
-    if len(toks) == 1:
+    # Only when every OTHER token is filler: "WHT EVERYTHING", "EGG
+    # EVERYTHING" and "PARB-WHT EVERYTHING" used to drop their short
+    # qualifier and land on plain Everything.
+    all_toks = _tokens(stripped)
+    toks = [t for t in all_toks if len(t) >= 5]
+    short = [t for t in all_toks if len(t) < 5]
+    if len(toks) == 1 and all(_FILLER_TOKEN_RE.match(t) for t in short):
         fuzzy = _fuzzy_variety(toks[0])
         if fuzzy:
             return (fuzzy, True)
