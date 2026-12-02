@@ -1171,6 +1171,66 @@ def api_report_plh():
     })
 
 
+def _num_ok(v, *, allow_none_like=()) -> bool:
+    if v is None or v == "" or v in allow_none_like:
+        return True
+    if isinstance(v, bool):
+        return False
+    try:
+        float(v)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _labor_entries_error(incoming):
+    """None, or (index, message) for the first entry _ingest_labor would
+    choke on. Checked BEFORE anything is merged, so a bad entry is a 400
+    and never a half-applied ingest."""
+    if not isinstance(incoming, list):
+        return (None, "entries must be a list")
+    for i, e in enumerate(incoming):
+        if not isinstance(e, dict):
+            return (i, "entry must be an object")
+        if e.get("date") is not None and not isinstance(e.get("date"), str):
+            return (i, "date must be a string")
+        for f in ("hours", "dollars"):
+            if not _num_ok(e.get(f)):
+                return (i, f"{f} must be a number")
+    return None
+
+
+def _bakery_sales_entries_error(incoming):
+    """Like _labor_entries_error, for _ingest_bakery_sales."""
+    if not isinstance(incoming, list):
+        return (None, "entries must be a list")
+    for i, e in enumerate(incoming):
+        if not isinstance(e, dict):
+            return (i, "entry must be an object")
+        for f in ("week_start", "week_end"):
+            if e.get(f) is not None and not isinstance(e.get(f), str):
+                return (i, f"{f} must be a string")
+        ch = e.get("channels")
+        if ch is not None and not isinstance(ch, dict):
+            return (i, "channels must be an object")
+        for k, v in (ch or {}).items():
+            if not _num_ok(v):
+                return (i, f"channels.{k} must be a number")
+        if not _num_ok(e.get("total")):
+            return (i, "total must be a number")
+        if not _num_ok(e.get("splh"), allow_none_like=("#DIV/0!",)):
+            return (i, "splh must be a number")
+    return None
+
+
+def _entries_400(err):
+    idx, msg = err
+    out = {"ok": False, "error": msg if idx is None else f"entries[{idx}]: {msg}"}
+    if idx is not None:
+        out["index"] = idx
+    return jsonify(out), 400
+
+
 def _ingest_labor(incoming: list, replace: bool) -> dict:
     """Merge labor entries into labor.json. Caller holds data_lock."""
     from inventory_tracker import load_labor, save_labor
@@ -1256,11 +1316,16 @@ def api_admin_labor_ingest():
     or manual entry can use this same endpoint. Load -> merge -> save runs
     under data_lock (two overlapping ingests used to lose one).
     """
-    body = request.json or {}
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "body must be a JSON object"}), 400
     incoming = body.get("entries") or []
     replace = bool(body.get("replace", False))
     if not incoming:
         return jsonify({"ok": False, "error": "entries required"}), 400
+    err = _labor_entries_error(incoming)
+    if err:
+        return _entries_400(err)
     return jsonify(_ingest_labor(incoming, replace))
 
 
@@ -1285,11 +1350,16 @@ def api_admin_bakery_sales_ingest():
                 (week_start, source) keeping the new entry.
     Runs under data_lock.
     """
-    body = request.json or {}
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "body must be a JSON object"}), 400
     incoming = body.get("entries") or []
     replace = bool(body.get("replace", False))
     if not incoming:
         return jsonify({"ok": False, "error": "entries required"}), 400
+    err = _bakery_sales_entries_error(incoming)
+    if err:
+        return _entries_400(err)
     return jsonify(_ingest_bakery_sales(incoming, replace))
 
 
@@ -1432,6 +1502,10 @@ def api_admin_bakery_workbook_upload():
     if not weeks:
         return _fail("No week with sales or labor was found in this workbook, "
                      "so nothing was changed.")
+    bad = _labor_entries_error(labor or []) or _bakery_sales_entries_error(weeks)
+    if bad:     # checked before the lock: never a half-saved labor/sales pair
+        return _fail(f"The workbook has a row that could not be read "
+                     f"(row {bad[0]}: {bad[1]}), so nothing was changed.")
     try:
         with data_lock():
             stored = [w for w in (load_bakery_sales() or [])

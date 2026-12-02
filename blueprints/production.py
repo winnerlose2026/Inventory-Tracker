@@ -336,7 +336,12 @@ def api_production_ingest():
         record_from_sheet, store_parsed, synth_message_id,
     )
 
-    body = request.json or {}
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "body must be a JSON object"}), 400
+    for f in ("pdf_b64", "subject", "sender", "message_id", "received_at", "ocr_text"):
+        if body.get(f) is not None and not isinstance(body.get(f), str):
+            return jsonify({"ok": False, "error": f"{f} must be a string"}), 400
     pdf_b64 = body.get("pdf_b64") or ""
     if not pdf_b64:
         return jsonify({"ok": False, "error": "pdf_b64 required"}), 400
