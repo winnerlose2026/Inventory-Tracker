@@ -117,3 +117,10 @@ def test_backup_auth_failure_is_recorded(http):
     routes["/api/admin/backup/run"] = lambda p: (200, {"ok": True, "name": "x"})
     scheduler._run_backup()
     assert "backup" in _feeds()
+
+
+def test_watchdog_already_running_is_not_a_failure(http):
+    calls, routes = http
+    routes["/api/watchdog/run"] = lambda p: (409, {"skipped": "already running"})
+    scheduler._run_watchdog()
+    assert "watchdog" not in _feeds()

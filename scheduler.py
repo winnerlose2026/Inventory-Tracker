@@ -334,6 +334,8 @@ def _run_watchdog() -> None:
     watchdog records its own feed; this only notes a run that never got
     there."""
     status, _res = _post("/api/watchdog/run", timeout=300)
+    if status == 409:
+        return              # another run is in progress; it records the feed
     if not (200 <= status < 300):
         # status 0 = the call never connected (or no token); that used to be
         # recorded nowhere, so a watchdog that could not run looked fine
