@@ -159,14 +159,27 @@ def dock_local_day(stamp, warehouse: str = "") -> str:
     that with a Tuesday delivery called the delivery already counted (168 cs
     dropped). This gives the day both sides mean.
 
-      * a bare date, or a naive stamp at exactly 00:00 -> the date as written
-        (it already IS a local date: a report's as-of date, an ETA);
+      * a bare date, or a naive STRING stamp at exactly 00:00 -> the date as
+        written (the data files' convention for a date: a report's as-of
+        date, an ETA, a ship-date arrival);
       * a tz-aware stamp -> that instant in the dock's zone;
       * a naive stamp with a time -> read as server-local (the data files'
         convention, see naive_local_dt) and converted to the dock's zone;
-      * no warehouse / unparseable -> the stamp's first 10 characters.
+      * a ``datetime`` object -> always an INSTANT (naive = server-local),
+        converted to the dock's zone even at exactly 00:00. Callers holding a
+        computed instant (a confirmed delivery time) pass the datetime itself:
+        round-tripping it through isoformat() made 00:00:00 and 00:00:01
+        land on different days;
+      * no warehouse / unparseable -> the stamp's first 10 characters (a
+        datetime: its own date).
     """
     from datetime import datetime
+    if isinstance(stamp, datetime):
+        tz = _dock_tz(warehouse)
+        if tz is None:
+            return stamp.date().isoformat()
+        dt = stamp if stamp.tzinfo is not None else stamp.astimezone()
+        return dt.astimezone(tz).strftime("%Y-%m-%d")
     s = str(stamp or "").strip()
     if not s:
         return ""

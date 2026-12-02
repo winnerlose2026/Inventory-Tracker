@@ -13,8 +13,8 @@ row), which is how La Mirada 7135734C sat "In Production" on one tab and
 app.py's after_request hook calls ``record_request`` for every POST / PUT /
 DELETE under /api/. Entries are one JSON object per line in
 ``<DATA_DIR>/activity_log.jsonl`` -- append-only, so concurrent workers never
-rewrite each other, trimmed to the newest ``KEEP_LINES`` once the file passes
-``TRIM_BYTES``. Best-effort throughout: logging must never fail a request.
+rewrite each other, trimmed to the newest ``TRIM_KEEP_BYTES`` (at most
+``KEEP_LINES`` lines) once the file passes ``TRIM_BYTES``. Best-effort throughout: logging must never fail a request.
 """
 from __future__ import annotations
 
@@ -25,6 +25,7 @@ from datetime import datetime
 
 KEEP_LINES = 20000
 TRIM_BYTES = 8 * 1024 * 1024
+TRIM_KEEP_BYTES = TRIM_BYTES // 2    # hysteresis: trim well below the cap
 
 # Endpoint -> what the operator would call it.
 LABELS = {
@@ -174,6 +175,26 @@ def summarize_response(payload) -> dict:
     return out
 
 
+def _trim(path) -> None:
+    """Keep the newest lines that fit in TRIM_KEEP_BYTES (and at most
+    KEEP_LINES). Trimming by line count alone left a file of 20,000 long
+    entries still over TRIM_BYTES, so EVERY later POST rewrote the whole
+    file; trimming to half the cap means the next trim is ~4 MiB away."""
+    with open(path, "rb") as f:
+        lines = f.readlines()
+    keep, size = [], 0
+    for ln in reversed(lines[-KEEP_LINES:]):
+        if size + len(ln) > TRIM_KEEP_BYTES:
+            break
+        keep.append(ln)
+        size += len(ln)
+    keep.reverse()
+    tmp = path.with_name(path.name + ".trim")
+    with open(tmp, "wb") as f:
+        f.writelines(keep)
+    os.replace(tmp, path)
+
+
 def record(entry: dict) -> None:
     """Append one entry. Never raises."""
     try:
@@ -184,12 +205,7 @@ def record(entry: dict) -> None:
                 f.write(line + "\n")
             try:
                 if path.stat().st_size > TRIM_BYTES:
-                    with open(path, encoding="utf-8") as f:
-                        keep = f.readlines()[-KEEP_LINES:]
-                    tmp = path.with_name(path.name + ".trim")
-                    with open(tmp, "w", encoding="utf-8") as f:
-                        f.writelines(keep)
-                    os.replace(tmp, path)
+                    _trim(path)
             except OSError:
                 pass
     except Exception as exc:  # noqa: BLE001 -- logging must never fail a request
