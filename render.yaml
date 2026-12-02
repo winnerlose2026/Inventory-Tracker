@@ -1,5 +1,6 @@
 # Render Blueprint for the Inventory-Tracker family: the bagel-inventory web
-# service, the 6-hour mailbox-scan cron and the Lineage PO follow-ups cron.
+# service, the 6-hour mailbox-scan cron, the Lineage PO follow-ups cron and
+# the 30-minute external-watchdog cron.
 #
 # WHAT IS DASHBOARD-MANAGED (read this before trusting the file):
 #   * These services were created by hand in the Render dashboard, NOT from
@@ -57,7 +58,13 @@ services:
     # in-process scheduler once via its when_ready hook.
     startCommand: gunicorn -c gunicorn.conf.py app:app
     # Shallow liveness probe (touches no data). Dashboard: Settings -> Health
-    # Check Path must say the same.
+    # Check Path must say the same. Deliberately NOT /readyz: /readyz fails
+    # on data_lock_busy (a scan or backup holding the lock), inventory_empty
+    # and a stale scheduler heartbeat. Render restarts a service whose health
+    # check keeps failing, so a long scan would get the instance killed
+    # mid-write and an empty inventory would restart-loop it -- a restart
+    # fixes none of those. /readyz is watched from outside instead, by the
+    # external-watchdog cron below.
     healthCheckPath: /healthz
     # Deploys come from the CI deploy hook only, after tests pass.
     autoDeploy: false
@@ -264,4 +271,29 @@ services:
       - key: APP_URL
         sync: false  # https://bagel-inventory.onrender.com
       - key: DELIVERY_API_TOKEN
+        sync: false
+
+  # Off-box watchdog (2026-12-01). The watchdog, heartbeat and backup all run
+  # on the web service's in-process scheduler; if it (or the service) stops,
+  # nothing inside can say so. Every 30 min this GETs /readyz and
+  # /api/feeds/health; on a stale scheduler / watchdog / backup it asks the
+  # app to email ALERT_EMAIL_TO (once a day per problem set) and exits 1, so
+  # Render emails about the failed run even when the app cannot send. NOT
+  # YET CREATED in the dashboard -- create it by hand with these settings.
+  - type: cron
+    name: external-watchdog
+    runtime: python
+    plan: starter
+    branch: main
+    region: virginia
+    schedule: "*/30 * * * *"
+    # Standard library only; nothing to install.
+    buildCommand: "true"
+    startCommand: python scripts/external_watchdog.py
+    envVars:
+      - key: APP_URL
+        sync: false  # https://bagel-inventory.onrender.com
+      - key: INVENTORY_API_TOKEN
+        sync: false  # or a named key with read+send scope
+      - key: ALERT_EMAIL_TO
         sync: false
