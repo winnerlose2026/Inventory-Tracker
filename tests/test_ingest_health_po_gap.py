@@ -69,24 +69,24 @@ def _setup(tmp_path, monkeypatch, inv):
 def test_run_checks_raises_then_clears_po_gap(tmp_path, monkeypatch):
     _setup(tmp_path, monkeypatch, _inv_with_pos([44, 37, 30, 23, 16]))
     out = IH.check_po_cadence(now=NOW)
-    assert out["Zebulon, NC"]["overdue"]
-    issue = feed_health.snapshot()["issues"]["po-gap:Zebulon, NC"]
+    assert out["US Foods|Zebulon, NC"]["overdue"]
+    issue = feed_health.snapshot()["issues"]["po-gap:US Foods|Zebulon, NC"]
     assert "no purchase order for 16 days" in issue["message"]
     # A PO arrives: the issue closes on the next check.
     it._write_json(tmp_path / "inventory.json", _inv_with_pos([44, 37, 30, 23, 16, 1]))
     it._FILE_CACHE.clear()
-    assert not IH.check_po_cadence(now=NOW)["Zebulon, NC"]["overdue"]
-    assert "po-gap:Zebulon, NC" not in feed_health.snapshot()["issues"]
+    assert not IH.check_po_cadence(now=NOW)["US Foods|Zebulon, NC"]["overdue"]
+    assert "po-gap:US Foods|Zebulon, NC" not in feed_health.snapshot()["issues"]
 
 
 def test_ignore_list_and_run_checks_never_raises(tmp_path, monkeypatch):
     _setup(tmp_path, monkeypatch, _inv_with_pos([440, 370, 300, 230, 160]))
     out = IH.run_checks()
-    assert out["ok"] is True and out["checks"]["po_cadence"]["Zebulon, NC"]["overdue"]
+    assert out["ok"] is True and out["checks"]["po_cadence"]["US Foods|Zebulon, NC"]["overdue"]
     assert feed_health.snapshot()["feeds"]["ingest-checks"]["ok"] is True
     monkeypatch.setenv("PO_GAP_IGNORE", "Alcoa, TN; zebulon, nc")
     IH.run_checks()
-    assert "po-gap:Zebulon, NC" not in feed_health.snapshot()["issues"]
+    assert "po-gap:US Foods|Zebulon, NC" not in feed_health.snapshot()["issues"]
     monkeypatch.setenv("PO_GAP_CHECK", "off")
     assert IH.run_checks()["checks"]["po_cadence"] == "disabled"
     # A check that blows up is contained and reported.

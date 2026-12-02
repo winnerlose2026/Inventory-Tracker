@@ -7,7 +7,10 @@ not, so a condition alerts once and closes itself.
 
 Checks
 ------
-po-gap:<warehouse>
+po-gap:<distributor>|<warehouse>
+    (keyed by distributor too: Chicago, IL is both a Chefs Warehouse and a US
+    Foods DC, and keyed by warehouse alone one cleared the other's alert.
+    check_po_cadence() returns {"<distributor>|<warehouse>": verdict}.)
     A warehouse that normally sends a PO every N days has sent none for more
     than twice that (and more than two weeks). A PO that never reached the
     mailbox -- or one the scanner cannot see -- produces no error anywhere;
@@ -149,13 +152,21 @@ def check_po_cadence(now=None) -> dict:
     out = {}
     ledger = build_po_ledger()
     receipts = po_receipts_by_warehouse(ledger)
+    # Issues raised before the key carried the distributor ("po-gap:<wh>")
+    # would otherwise never clear: nothing re-derives that key any more.
+    try:
+        for old_key in list((feed_health.snapshot().get("issues") or {})):
+            if old_key.startswith("po-gap:") and "|" not in old_key:
+                feed_health.clear_issue(old_key)
+    except Exception as exc:  # noqa: BLE001
+        _log(exc, "po-gap legacy keys")
     for (dist, wh), days in sorted(po_days_by_warehouse(ledger).items()):
-        key = f"po-gap:{wh}"
+        key = f"po-gap:{dist}|{wh}"
         if wh.lower() in ignore:
             feed_health.clear_issue(key)
             continue
         v = po_gap_verdict(days, today, receipts.get((dist, wh)))
-        out[wh] = v
+        out[f"{dist}|{wh}"] = v
         if v["overdue"]:
             since_arr = (f", last delivery {v['last_arrival']}"
                          if v.get("last_arrival") else "")
