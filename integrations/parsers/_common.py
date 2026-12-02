@@ -251,6 +251,22 @@ def canonical_variety(raw: str) -> str:
     return ""
 
 
+def usage_to_cases(weekly_usage, source_unit: str, unit_norm: str,
+                   case_size) -> "float | None":
+    """A row's weekly usage in the same unit as its normalized quantity.
+
+    normalize_to_cases divides an each quantity by the case size; the usage
+    figure on the same row is in the same unit, so it must be divided too or
+    a converted row carries cases on hand next to eaches a week."""
+    if weekly_usage is None:
+        return None
+    u = (source_unit or "").strip().lower()
+    if unit_norm == "cs" and u not in ("cs", "case", "cases", "ca") \
+            and case_size and case_size > 0:
+        return round(float(weekly_usage) / case_size, 2)
+    return weekly_usage
+
+
 def normalize_to_cases(qty: float, source_unit: str,
                       case_size: int | None) -> tuple[float, str]:
     """Convert a (qty, unit) reading into cases when our SKU is

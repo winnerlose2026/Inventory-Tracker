@@ -380,6 +380,39 @@ def production_senders() -> set:
     return {a.strip().lower() for a in raw.split(",") if a.strip()}
 
 
+# The M365 tenant's own domain: Graph can report a sender as
+# gabo@ms.hhbagels.com instead of gabo@hhbagels.com for the same mailbox.
+_TENANT_ALIAS_DOMAINS = {"ms.hhbagels.com": "hhbagels.com"}
+
+
 def production_sender_allowed(address: str) -> bool:
-    """May a Daily Production sheet from `address` be ingested?"""
-    return (address or "").strip().lower() in production_senders()
+    """May a Daily Production sheet from `address` be ingested?
+
+    Case-insensitive; an allowed ``name@hhbagels.com`` also allows the same
+    local part at the tenant domain (``name@ms.hhbagels.com``)."""
+    addr = (address or "").strip().lower()
+    allowed = production_senders()
+    if addr in allowed:
+        return True
+    local, at, domain = addr.rpartition("@")
+    base = _TENANT_ALIAS_DOMAINS.get(domain) if at else None
+    return bool(base and local and f"{local}@{base}" in allowed)
+
+
+def raise_production_sender_refused(sender: str, subject: str,
+                                    where: str) -> None:
+    """A "Daily Production" email whose sender is not on PRODUCTION_SENDERS
+    was not ingested: say so on the health page rather than skip it silently
+    (a new bakery address, or a tenant alias, would otherwise drop every
+    sheet without a trace)."""
+    try:
+        from core import feed_health
+        who = (sender or "").strip().lower() or "?"
+        feed_health.raise_issue(
+            f"production-sender-refused:{who}"[:200],
+            f"{where}: Daily Production email from {who!r} "
+            f"({str(subject or '')[:80]!r}) was NOT ingested -- the sender is "
+            "not on PRODUCTION_SENDERS. Add the address there if it is the "
+            "bakery's.", "warn")
+    except Exception:  # noqa: BLE001 -- never break the scan over a health note
+        pass

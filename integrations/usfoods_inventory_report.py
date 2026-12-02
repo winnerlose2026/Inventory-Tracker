@@ -272,20 +272,44 @@ _ON_HAND_EXACT = ("currentonhand", "casesonhand", "caseonhand", "curroh", "onhan
                   "onhandcase", "qoh", "oh", "stock", "instock", "casesinstock")
 # words that make an "...on hand" heading something else: La Mirada's "Pot
 # Forecast on Hand", "Pot weeks OH", "WOH plus next PO"; projections; orders.
-# "Days On Hand" / "Weeks On Hand" are coverage, not a count.
+# "Weeks On Hand" (any "week") and the days-of-supply headings below are
+# coverage, not a count. NOT the bare "day": "On Hand Today", "Cases On Hand
+# Today", "On Hand Monday" and "On Hand (Sunday)" are counts.
 _NOT_ON_HAND = ("pot", "forecast", "week", "woh", "plus", "order", "avg",
-                "average", "usage", "projected", "after", "next", "day")
+                "average", "usage", "projected", "after", "next")
+_DAYS_OF_SUPPLY_RAW = re.compile(
+    r"\b(?:days?|weeks?|wks?)\s*(?:on[\s-]*hand|oh|of\s+supply|supply)\b"
+    r"|\bdoh\b", re.IGNORECASE)
+_DAYS_OF_SUPPLY_NORM = re.compile(
+    r"^(?:days?|weeks?|wks?)(?:onhand|oh|ofsupply|supply)|^doh$")
+
+
+def _days_of_supply(n: str, raw=None) -> bool:
+    """A coverage heading ("Days On Hand", "Days OH", "DOH", "Days of
+    Supply", "Days Supply", "Weeks On Hand", "Wks On Hand"). Read on the raw
+    heading's words when there is one ("Today's OH" is a count)."""
+    if raw is not None and str(raw).strip():
+        return bool(_DAYS_OF_SUPPLY_RAW.search(str(raw)))
+    return bool(_DAYS_OF_SUPPLY_NORM.search(n))
 _USAGE_WORDS = ("usage", "forecast", "shipped", "demand", "movement", "sold",
                 "average", "avg", "perweek", "weekly", "wkly", "used")
 # A heading in money ("On Hand $", "OH $", "On Hand Value", "Average Cost",
 # "Avg Price", "Last Week Sold $") is never a case count or a case rate. "$"
 # is checked on the RAW heading because _norm strips it ("On Hand $" ->
 # "onhand", an exact on-hand match).
+# "Sales" alone is NOT money: "Weekly Sales", "Weekly Sales (Cases)" and
+# "Avg Weekly Sales" are USF's case-usage columns. A sales heading is money
+# only with $ / dollar / amount / value / revenue, and never when it names a
+# case unit (cases / cs / units).
 _MONEY_WORDS = ("cost", "price", "value", "amount", "dollar", "revenue",
-                "margin", "sales")
+                "margin")
+_CASE_UNIT_RAW = re.compile(r"\b(?:cases?|cs|units?)\b", re.IGNORECASE)
 
 
 def _is_money(n: str, raw=None) -> bool:
+    if "sales" in n and (_CASE_UNIT_RAW.search(str(raw or ""))
+                         or "case" in n or "units" in n):
+        return False
     return "$" in str(raw or "") or any(w in n for w in _MONEY_WORDS)
 
 
@@ -294,7 +318,9 @@ def looks_on_hand(n: str, raw=None) -> bool:
         return False
     if n in _ON_HAND_EXACT:
         return True
-    return ("hand" in n or n.endswith("qoh")) and not any(w in n for w in _NOT_ON_HAND)
+    return (("hand" in n or n.endswith("qoh"))
+            and not any(w in n for w in _NOT_ON_HAND)
+            and not _days_of_supply(n, raw))
 
 
 def _on_hand_rank(n: str) -> int:

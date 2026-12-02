@@ -73,6 +73,11 @@ _VARIETY_ALIASES: dict[str, str] = {
     "PLAIN":                     "Plain",
     "EVERYTHING":                "Everything",
     "SESAME":                    "Sesame",
+    # "SESAME SEED" / "EVERYTHING SALT" are how the bakery types Sesame and
+    # Everything on some sheets (both resolved there before the stricter
+    # single-token fallback; c4bf4e6). No salt bagel is made.
+    "SESAME SEED":               "Sesame",
+    "EVERYTHING SALT":           "Everything",
     "POPPY":                     "Poppy Seed",
     "POPPY SEED":                "Poppy Seed",
     "ONION":                     "Onion",

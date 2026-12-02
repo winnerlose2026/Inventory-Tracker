@@ -467,15 +467,24 @@ def _post_events(events: list[dict], source: str,
 # Orchestration
 # ---------------------------------------------------------------------------
 
+def _mtime_iso(raw: str) -> str:
+    """The MDTM / MLSD modify time as an ISO UTC stamp ("...Z"), or ""."""
+    dt = parse_mtime(raw)
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ") if dt is not None else ""
+
+
 def _parse_file(distributor: str, kind: str, name: str,
-                content: bytes) -> tuple[list[dict], list[str]]:
-    """Hand off to the right parser. Returns (events, errors)."""
+                content: bytes, mtime: str = "") -> tuple[list[dict], list[str]]:
+    """Hand off to the right parser. Returns (events, errors). ``mtime`` (the
+    file's MDTM time) dates an inventory row that has no as-of column and no
+    date in the file name -- it is when the file was received."""
     from .parsers import (
         parse_inventory_csv,
         parse_shipments_csv,
     )
     if kind == "inventory":
-        return parse_inventory_csv(distributor, name, content)
+        return parse_inventory_csv(distributor, name, content,
+                                   received_at=_mtime_iso(mtime))
     if kind == "shipments":
         return parse_shipments_csv(distributor, name, content)
     return [], [f"{name}: unknown kind {kind!r}"]
@@ -551,7 +560,8 @@ def pull_account(account: str, distributor: str, *,
                 report.errors.append(f"{rf.name}: download failed: {exc}")
                 continue
 
-            events, parse_errors = _parse_file(distributor, kind, rf.name, content)
+            events, parse_errors = _parse_file(distributor, kind, rf.name, content,
+                                               rf.mtime)
             for err in parse_errors:
                 report.errors.append(f"{rf.name}: {err}")
             if not events:

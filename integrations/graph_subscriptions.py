@@ -904,8 +904,10 @@ def handle_notification(payload: dict) -> dict:
             continue
         # Only the bakery's named senders (core.auth PRODUCTION_SENDERS). Any
         # hhbagels.com From used to qualify -- a header anyone can type.
-        from core.auth import production_sender_allowed
+        from core.auth import (production_sender_allowed,
+                               raise_production_sender_refused)
         if not production_sender_allowed(sender):
+            raise_production_sender_refused(sender, subject, "Graph webhook")
             summary.append({"subject": subject, "status": "sender-not-allowed",
                             "sender": sender})
             skipped += 1

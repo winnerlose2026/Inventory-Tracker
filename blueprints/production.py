@@ -7,7 +7,8 @@ from datetime import datetime, timedelta
 
 from flask import Blueprint, jsonify, request
 
-from core.auth import admin_required, production_sender_allowed
+from core.auth import (admin_required, production_sender_allowed,
+                       raise_production_sender_refused)
 from core.cache import _AGG_CACHE, _data_sig
 from core.errors import _log_exc, _safe_err
 from core.util import with_data_lock
@@ -719,9 +720,11 @@ def api_production_scan():
                 # Production emails: sender in PRODUCTION_SENDERS (the
                 # bakery's named senders, core.auth) + subject says "Daily
                 # Production" (case-flex). Any hhbagels.com From used to do.
-                if not production_sender_allowed(sender):
-                    continue
                 if "daily production" not in subject.lower():
+                    continue
+                if not production_sender_allowed(sender):
+                    raise_production_sender_refused(sender, subject,
+                                                    "production scan")
                     continue
                 if excluded and (m.get("parentFolderId") or "") in excluded:
                     continue
