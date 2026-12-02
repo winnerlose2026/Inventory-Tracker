@@ -32,10 +32,11 @@ that we do not want to run inside the web dyno.
 Safety
 ------
 * Runs in its own process, `python scheduler.py --serve` (run_forever),
-  started exactly once by the gunicorn arbiter's when_ready hook and
-  restarted from pre_fork if it dies (see gunicorn.conf.py). The web workers
-  do not each schedule the jobs, and the arbiter never forks with scheduler
-  threads live.
+  started by the gunicorn arbiter's when_ready hook, restarted from pre_fork
+  and from a supervisor thread in each web worker if it dies (see
+  gunicorn.conf.py). It holds an flock (core/sched_lock.py) for its life, so
+  a second copy exits at once; and serve() restarts its loop with backoff on
+  any exception. The arbiter never forks with scheduler threads live.
 * Every target endpoint is idempotent (forecast is idempotent per SKU + UTC
   date; renew is safe to call repeatedly), so even a duplicate fire -- e.g. if
   the service is ever scaled to more than one instance -- is harmless.
@@ -585,8 +586,9 @@ def _scheduler_alive(sched) -> bool:
 
 
 def run_forever(parent_pid: int | None = None, *, sleep=None,
-                getppid=os.getppid, max_loops: int | None = None) -> int:
-    """Entry point of the scheduler process (`python scheduler.py --serve`).
+                getppid=os.getppid, max_loops: int | None = None,
+                parent_alive=None) -> int:
+    """Supervision loop of the scheduler process.
 
     The scheduler used to run as threads inside gunicorn's arbiter, which
     then forked every web worker with those threads live -- a fork while a
@@ -594,10 +596,16 @@ def run_forever(parent_pid: int | None = None, *, sleep=None,
     the new worker deadlocked. Now the arbiter starts this as its own
     process (fork + exec, so the arbiter stays single-threaded), and this
     loop restarts the scheduler if it ever stops and exits when the arbiter
-    is gone. Returns the exit status."""
+    is gone. ``parent_alive`` (default: our parent is still ``parent_pid``)
+    lets a worker-started process follow the arbiter instead of the worker
+    that spawned it. A failed restart is logged and retried on the next
+    loop; it never ends the process. Returns the exit status."""
     import time as _time
     sleep = sleep or _time.sleep
     parent_pid = parent_pid or getppid()
+    if parent_alive is None:
+        def parent_alive():
+            return getppid() == parent_pid
     global _scheduler
     sched = start_scheduler()
     if sched is None:
@@ -606,7 +614,7 @@ def run_forever(parent_pid: int | None = None, *, sleep=None,
     while max_loops is None or loops < max_loops:
         loops += 1
         sleep(SUPERVISE_EVERY_S)
-        if getppid() != parent_pid:
+        if not parent_alive():
             log.info("gunicorn arbiter %s is gone; scheduler process exiting",
                      parent_pid)
             try:
@@ -616,15 +624,110 @@ def run_forever(parent_pid: int | None = None, *, sleep=None,
             return 0
         if not _scheduler_alive(sched):
             log.error("scheduler stopped running; starting it again")
-            _record("scheduler", False, "scheduler stopped; restarted")
+            try:
+                _record("scheduler", False, "scheduler stopped; restarted")
+            except Exception:  # noqa: BLE001
+                pass
             _scheduler = None
-            sched = start_scheduler() or sched
+            try:
+                sched = start_scheduler() or sched
+            except Exception as exc:  # noqa: BLE001 -- retry next loop
+                log.exception("scheduler restart failed: %s", exc)
+                _scheduler = None
     return 0
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return True
+
+
+SERVE_BACKOFF_START_S = 5
+SERVE_BACKOFF_MAX_S = 300
+
+
+def serve(parent_pid: int | None = None, *, sleep=None, getppid=os.getppid,
+          max_restarts: int | None = None, run=None) -> int:
+    """Entry point of ``python scheduler.py --serve [--parent-pid N]``.
+
+    * Exactly once: takes the scheduler flock (core.sched_lock) for the life
+      of the process; when another scheduler already holds it, exits 0 at
+      once. Whoever starts us (arbiter when_ready / pre_fork, or a worker's
+      supervisor thread) can never produce a second scheduler.
+    * Self-supervising: any exception out of run_forever restarts it with
+      exponential backoff (5 s doubling to 5 min) instead of ending the
+      process.
+    * ``parent_pid`` given explicitly (worker-started) means "the arbiter":
+      we exit when that pid is gone rather than when our direct parent
+      changes."""
+    import time as _time
+    from core import sched_lock
+    sleep = sleep or _time.sleep
+    run = run or run_forever
+    fd = sched_lock.acquire(sched_lock.sched_lock_path())
+    if fd is None:
+        log.info("another scheduler process holds %s; exiting",
+                 sched_lock.sched_lock_path())
+        return 0
+    sched_lock.write_pid()
+    if parent_pid:
+        arbiter = parent_pid
+
+        def parent_alive():
+            return _pid_alive(arbiter)
+    else:
+        parent_pid = getppid()
+        parent_alive = None
+    global _scheduler
+    backoff = SERVE_BACKOFF_START_S
+    restarts = 0
+    try:
+        while True:
+            try:
+                return run(parent_pid, sleep=sleep, getppid=getppid,
+                           parent_alive=parent_alive)
+            except Exception as exc:  # noqa: BLE001 -- keep the process up
+                restarts += 1
+                log.exception("scheduler loop crashed (%s); restarting in %ss",
+                              exc, backoff)
+                try:
+                    _record("scheduler", False,
+                            f"scheduler loop crashed: {exc}; restarting")
+                except Exception:  # noqa: BLE001
+                    pass
+                old, _scheduler = _scheduler, None
+                try:
+                    if old is not None:
+                        old.shutdown(wait=False)
+                except Exception:  # noqa: BLE001
+                    pass
+                if max_restarts is not None and restarts > max_restarts:
+                    return 1
+                sleep(backoff)
+                backoff = min(backoff * 2, SERVE_BACKOFF_MAX_S)
+    finally:
+        sched_lock.release(fd)
+
+
+def _parse_parent_pid(argv) -> int | None:
+    if "--parent-pid" in argv:
+        try:
+            return int(argv[argv.index("--parent-pid") + 1])
+        except (IndexError, ValueError):
+            return None
+    return None
 
 
 if __name__ == "__main__":
     if "--serve" in sys.argv[1:]:
-        sys.exit(run_forever())
+        sys.exit(serve(_parse_parent_pid(sys.argv[1:])))
     print("usage: python scheduler.py --serve   (started by gunicorn.conf.py)",
           file=sys.stderr)
     sys.exit(2)
