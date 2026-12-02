@@ -36,6 +36,11 @@ class DistributorClient:
 
     name: str = "Distributor"
 
+    def _has_live_credentials(self) -> bool:
+        """True when the client can reach the distributor's live API.
+        Subclasses with an API override this; the default is "no" (CSV)."""
+        return False
+
     def fetch_inventory(self) -> Iterable[SyncItem]:
         """Return current on-hand quantities (and prices) from the distributor.
 

@@ -288,9 +288,20 @@ def _find_local_key(inv: dict, item: SyncItem) -> str | None:
 
 def _sync_one(client: DistributorClient, inv: dict, usage: list,
               dry_run: bool, prefetched=None) -> dict:
+    """Apply one distributor feed's METADATA (price, case cost, case size)
+    to ``inv`` and turn its quantities into dated on_hand events.
+
+    The quantities are NOT written here. They used to be: a raw overwrite of
+    ``quantity`` that skipped every guard the email path has (bounds, mfg-code
+    tripwire, plausibility hold, source rank, receipts after the count) and
+    never stamped last_count_at. They are returned in ``report["_events"]``
+    for sync_all() to route through _apply_events, like any other count.
+    ``usage`` is unused and kept for signature compatibility."""
+    has_live = getattr(client, "_has_live_credentials", None)
+    live = bool(has_live()) if callable(has_live) else False
     report = {
         "distributor": client.name,
-        "source": "live" if client._has_live_credentials() else "csv",
+        "source": "live" if live else "csv",
         "status": "ok",
         "fetched": 0,
         "updated": 0,
@@ -298,6 +309,7 @@ def _sync_one(client: DistributorClient, inv: dict, usage: list,
         "unmatched": [],
         "changes": [],
         "error": None,
+        "_events": [],
     }
 
     if isinstance(prefetched, NotConfiguredError):
@@ -313,7 +325,8 @@ def _sync_one(client: DistributorClient, inv: dict, usage: list,
         return report
 
     now = datetime.now().isoformat()
-    for sync_item in items:
+    from integrations.email_scanner import EmailEvent
+    for idx, sync_item in enumerate(items, start=1):
         report["fetched"] += 1
         key = _find_local_key(inv, sync_item)
         if key is None:
@@ -323,64 +336,42 @@ def _sync_one(client: DistributorClient, inv: dict, usage: list,
             continue
 
         item = inv[key]
-        old_qty = item["quantity"]
         old_price = item.get("price", 0.0)
-        new_qty = sync_item.quantity
         new_price = sync_item.price if sync_item.price is not None else old_price
-
-        qty_changed = abs(new_qty - old_qty) > 1e-9
-        price_changed = sync_item.price is not None and abs(new_price - old_price) > 1e-9
-
+        price_changed = sync_item.price is not None and abs(new_price - (old_price or 0)) > 1e-9
         case_cost_changed = (sync_item.case_cost is not None
                              and abs(sync_item.case_cost - (item.get("case_cost") or 0)) > 1e-9)
         case_size_changed = (sync_item.case_size is not None
                              and sync_item.case_size != (item.get("case_size") or 0))
-        weekly_changed = (sync_item.weekly_usage is not None
-                          and abs(sync_item.weekly_usage - (item.get("weekly_usage") or 0)) > 1e-9)
-
-        if not (qty_changed or price_changed or case_cost_changed
-                or case_size_changed or weekly_changed):
-            report["unchanged"] += 1
-            continue
-
-        change = {
-            "name": item["name"],
-            "warehouse": item.get("warehouse", ""),
-            "old_quantity": old_qty,
-            "new_quantity": new_qty,
-            "delta": round(new_qty - old_qty, 2),
-            "old_price": old_price,
-            "new_price": new_price,
-        }
-        report["changes"].append(change)
-        report["updated"] += 1
-
-        if dry_run:
-            continue
-
-        item["quantity"] = new_qty
-        if price_changed:
-            item["price"] = new_price
-        if case_cost_changed:
-            item["case_cost"] = sync_item.case_cost
-        if case_size_changed:
-            item["case_size"] = sync_item.case_size
-        if weekly_changed:
-            item["weekly_usage"] = sync_item.weekly_usage
-        item["updated"] = now
-        item["last_synced"] = now
-        item["last_synced_from"] = client.name
-
-        if qty_changed:
-            usage.append({
-                "item_key": key,
-                "item_name": item["name"],
-                "amount": round(old_qty - new_qty, 2),  # positive = consumed
-                "unit": item["unit"],
-                "note": f"Synced from {client.name}"
-                        + (f" ({report['source']})" if report["source"] != "live" else ""),
-                "timestamp": now,
+        if price_changed or case_cost_changed or case_size_changed:
+            report["changes"].append({
+                "name": item["name"],
+                "warehouse": item.get("warehouse", ""),
+                "event_type": "item_metadata",
+                "old_quantity": item["quantity"],
+                "new_quantity": item["quantity"],
+                "delta": 0,
+                "old_price": old_price,
+                "new_price": new_price,
             })
+            if not dry_run:
+                if price_changed:
+                    item["price"] = new_price
+                if case_cost_changed:
+                    item["case_cost"] = sync_item.case_cost
+                if case_size_changed:
+                    item["case_size"] = sync_item.case_size
+                item["updated"] = now
+
+        report["_events"].append(EmailEvent(
+            event_type="on_hand",
+            item=sync_item,
+            source_message_id=f"sync:{client.name}:{report['source']}:{now}#{idx}",
+            source_subject=f"{client.name} inventory sync ({report['source']})",
+            count_date=now,
+            source_received_at=now,
+            parser_source=f"distributor-sync:{client.name}:{report['source']}",
+        ))
 
     return report
 
@@ -405,6 +396,22 @@ def sync_all(clients: list[DistributorClient] | None = None,
                    for c, f in zip(clients, fetched)]
         if not dry_run:
             save_inventory_and_usage(inv, usage)
+        # Quantities go through the same apply pipeline (and guards) as every
+        # emailed count. data_lock is re-entrant, so _apply_events' own lock
+        # nests inside this one.
+        for c, r in zip(clients, reports):
+            events = r.pop("_events", [])
+            if not events:
+                continue
+            sub = _apply_events(events, dry_run=dry_run,
+                                source=f"{c.name} sync ({r['source']})")
+            r["updated"] += sub.get("updated", 0)
+            r["unchanged"] += sub.get("unchanged", 0)
+            r["unmatched"].extend(sub.get("unmatched") or [])
+            r["changes"].extend(sub.get("changes") or [])
+            for k in ("rejected", "held_reports", "stale_skipped", "issues"):
+                if sub.get(k):
+                    r.setdefault(k, []).extend(sub[k])
     return reports
 
 
