@@ -6,7 +6,7 @@ from datetime import datetime
 from flask import Blueprint, jsonify, request
 
 from core.auth import admin_required, is_admin
-from core.errors import _safe_err
+from core.errors import _log_exc, _safe_err
 from core.util import append_audit_safely, with_data_lock
 from inventory_tracker import load_inventory, save_inventory
 
@@ -500,7 +500,38 @@ def api_sync():
 
     dry_run = bool((request.json or {}).get("dry_run", False))
     reports = sync_all(dry_run=dry_run)
+    if not dry_run:
+        _raise_sync_issues(reports)
     return jsonify({"dry_run": dry_run, "reports": reports})
+
+
+def _raise_sync_issues(reports: list) -> None:
+    """Raise what a distributor sync refused into core.feed_health, the way
+    /api/email/ingest-events does. sync_all's reports carry the apply path's
+    keyed `issues`; a `rejected` line with no issue of its own (none today,
+    but the list is free text) gets a stable hash key so it alerts once.
+    Never raises."""
+    import hashlib
+    try:
+        from blueprints.email import _raise_scan_issues
+        issues = []
+        for r in reports or []:
+            if not isinstance(r, dict):
+                continue
+            got = [i for i in (r.get("issues") or []) if isinstance(i, dict)]
+            issues.extend(got)
+            covered = {str(i.get("message") or "") for i in got}
+            for line in r.get("rejected") or []:
+                line = str(line or "")
+                if not line or line in covered:
+                    continue
+                h = hashlib.sha256(line.encode("utf-8", "replace")).hexdigest()[:16]
+                issues.append({"key": f"sync-rejected:{r.get('source') or '?'}:{h}",
+                               "message": line, "severity": "error"})
+        if issues:
+            _raise_scan_issues(issues)
+    except Exception as exc:  # noqa: BLE001 -- the sync itself already ran
+        _log_exc(exc, "raise sync issues")
 
 
 @admin_bp.route("/api/seed", methods=["POST"])
