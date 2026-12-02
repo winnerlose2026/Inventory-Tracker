@@ -55,6 +55,16 @@ SCHEDULED_1015 = {
                           "Appointment Confirmation #: 18021721 PO # 393072B2"}}
 
 
+def _sched_on(appt: str, **kw) -> dict:
+    """SCHEDULED_1015 moved to ``appt``, with a quote that states that day
+    (apply_event checks a schedule's date against its quote)."""
+    ev = dict(SCHEDULED_1015, delivery_appt=appt, **kw)
+    ev["evidence"] = dict(SCHEDULED_1015["evidence"], **(kw.get("evidence") or {}),
+                          quote=f"Appointment: {int(appt[5:7])}/{int(appt[8:10])}/"
+                                f"{appt[:4]} 8:00 AM PO # 393072B2")
+    return ev
+
+
 def _requested(po="393072B2", sent="2026-10-12T19:16:29Z"):
     return {"po_number": po, "event": "requested",
             "thread": {"conversation_id": "c1", "subject": "Quote and Schedule - 2 Orders"},
@@ -233,9 +243,9 @@ def test_tracked_po_is_held_past_its_date_until_confirmed(monkeypatch):
     item = _roll(monkeypatch, _inv(), {"393072B2": rec})
     assert item["quantity"] == 72.0 and len(item["on_order"]) == 1
 
-    rec, _, _ = D.apply_event(rec, dict(SCHEDULED_1015,
-                                         delivery_appt="2026-10-14T08:00:00-05:00",
-                                         pickup_at=""), NOW)
+    rec, _, err = D.apply_event(rec, _sched_on("2026-10-14T08:00:00-05:00",
+                                               pickup_at=""), NOW)
+    assert not err, err
     item = _roll(monkeypatch, _inv(eta="2026-10-14T08:00:00", source="lineage"),
                  {"393072B2": rec})
     assert item["quantity"] == 72.0, "appointment passed, nobody confirmed: hold"
@@ -451,8 +461,8 @@ def _ledger(monkeypatch, inv, tracking):
 
 def test_ledger_shows_the_appointment_and_never_calls_a_held_po_arrived(monkeypatch):
     rec, _, _ = D.apply_event(None, _requested(), NOW)
-    rec, _, _ = D.apply_event(rec, dict(SCHEDULED_1015,
-                                         delivery_appt="2026-10-14T08:00:00-05:00"), NOW)
+    rec, _, err = D.apply_event(rec, _sched_on("2026-10-14T08:00:00-05:00"), NOW)
+    assert not err, err
     inv = _inv(eta="2026-10-14T08:00:00", source="lineage")
     r = _ledger(monkeypatch, inv, {"393072B2": rec})["393072B2"]
     assert r["status"] != "arrived", "appointment passed but unconfirmed"
@@ -548,8 +558,8 @@ def test_the_delivery_key_opens_only_the_delivery_routes(monkeypatch):
 
 def test_server_sends_one_threaded_follow_up_per_thread_and_records_it(monkeypatch):
     houston, _, _ = D.apply_event(None, _requested(sent="2026-10-12T19:16:29Z"), NOW)
-    houston, _, _ = D.apply_event(houston, dict(
-        SCHEDULED_1015, delivery_appt="2026-10-15T08:00:00-05:00"), NOW)
+    houston, _, err = D.apply_event(houston, _sched_on("2026-10-15T08:00:00-05:00"), NOW)
+    assert not err, err
     cheney, _, _ = D.apply_event(None, _requested("014511763291",
                                                   sent="2026-10-12T19:16:29Z"), NOW)
     c, store = _routes(

@@ -367,6 +367,21 @@ def _evidence(ev: dict) -> dict:
             "quote": str(e.get("quote") or "").strip()[:600]}
 
 
+def _quote_date_mismatch(quote: str, raw: str, field_name: str) -> str:
+    """'' when the event's local day is one the quote states (or the quote
+    states none); else why not."""
+    local_day = wall_time(raw)[:10]
+    qd = quote_dates(quote)
+    if not (qd and local_day):
+        return ""
+    mo, dy = int(local_day[5:7]), int(local_day[8:10])
+    if any(d == dy and (m is None or m == mo) for m, d in qd):
+        return ""
+    said = ", ".join(f"{m}/{d}" if m else f"day {d}" for m, d in qd)
+    return (f"{field_name} is {mo}/{dy} but the quote says {said} "
+            "-- post the date the quote gives")
+
+
 def apply_event(rec: Optional[dict], ev: dict, now: datetime) -> tuple:
     """Apply one event to a PO's record.
 
@@ -435,6 +450,13 @@ def apply_event(rec: Optional[dict], ev: dict, now: datetime) -> tuple:
         new_ev = parse_dt(evid["sent"])
         if cur_ev and new_ev and new_ev < cur_ev:
             return rec, None, "stale: a newer message already set the appointment"
+        # The date posted must be one the quote states (when it states any)
+        # -- for every dated event, not only "delivered" (2026-12 review: a
+        # schedule / pickup quote was proven to exist, its date never checked).
+        why = _quote_date_mismatch(evid["quote"], str(ev["delivery_appt"]),
+                                   "delivery_appt")
+        if why:
+            return rec, None, why
         rec["status"] = "scheduled"
         rec["delivery_appt"] = str(ev["delivery_appt"]).strip()
         rec["appt_evidence_sent"] = evid["sent"]
@@ -465,6 +487,9 @@ def apply_event(rec: Optional[dict], ev: dict, now: datetime) -> tuple:
         new_ev = parse_dt(evid["sent"])
         if sets and new_ev and new_ev <= max(sets):
             return rec, None, "stale: a newer message already set the pickup"
+        why = _quote_date_mismatch(evid["quote"], str(ev["pickup_at"]), "pickup_at")
+        if why:
+            return rec, None, why
         new_at = str(ev["pickup_at"]).strip()
         cur = rec.get("pickup_at") or ""
         if len(new_at) <= 10 and wall_time(cur)[:10] == new_at:
@@ -483,6 +508,12 @@ def apply_event(rec: Optional[dict], ev: dict, now: datetime) -> tuple:
         dl = parse_dt(rec.get("delivered_at") or "")
         if dl and at > dl:
             return rec, None, "pickup_at is after the confirmed delivery"
+        req = parse_dt(rec.get("requested_at") or "")
+        if req and at < req - timedelta(days=1):
+            return rec, None, "pickup_at is before the PO was even sent to Lineage"
+        why = _quote_date_mismatch(evid["quote"], str(ev["pickup_at"]), "pickup_at")
+        if why:
+            return rec, None, why
         rec["pickup_at"] = str(ev["pickup_at"]).strip()
     elif kind == "delivered":
         at = parse_dt(ev.get("delivered_at") or "")
@@ -534,14 +565,10 @@ def apply_event(rec: Optional[dict], ev: dict, now: datetime) -> tuple:
         # The date posted must be a date the quote states (when it states
         # any): the evidence check proves the line exists, not that the event
         # carries its date.
-        local_day = wall_time(str(ev["delivered_at"]))[:10]
-        qd = quote_dates(evid["quote"])
-        if qd and local_day:
-            mo, dy = int(local_day[5:7]), int(local_day[8:10])
-            if not any(d == dy and (m is None or m == mo) for m, d in qd):
-                said = ", ".join(f"{m}/{d}" if m else f"day {d}" for m, d in qd)
-                return rec, None, (f"delivered_at is {mo}/{dy} but the quote says "
-                                   f"{said} -- post the date the quote gives")
+        why = _quote_date_mismatch(evid["quote"], str(ev["delivered_at"]),
+                                   "delivered_at")
+        if why:
+            return rec, None, why
         # Is the TIME real? An explicit time_known wins; otherwise the quote
         # must state one ("0800AM/19th"). A date-only confirmation keeps its
         # day but never acts as an exact time (see delivered_time_known).
@@ -737,10 +764,27 @@ def own_text(text: str) -> str:
 
 def names_po(text: str, po_key: str) -> bool:
     """Does ``text`` name the PO (as a whole token -- "PO # 393072B2",
-    "1209205-shows delivered", "HHB-1209205")?"""
+    "1209205-shows delivered", "HHB-1209205")? An all-digit PO is also named
+    by its split-truck token: Lineage bills the extra truck of CW 1202942 as
+    "1202942A" (see split_trucks)."""
     p = norm_po(po_key)
-    return bool(p) and bool(re.search(r"(?<![A-Z0-9])" + re.escape(p) + r"(?![A-Z0-9])",
-                                      (text or "").upper()))
+    if not p:
+        return False
+    suffix = "[A-Z]?" if p.isdigit() else ""
+    return bool(re.search(r"(?<![A-Z0-9])" + re.escape(p) + suffix + r"(?![A-Z0-9])",
+                          (text or "").upper()))
+
+
+def split_trucks(text: str, po_key: str) -> set:
+    """The split-truck tokens ("1202942A", "1202942B") ``text`` names for an
+    all-digit PO -- Lineage splits one PO across trucks and names each extra
+    truck <PO><letter>. Empty for a PO that isn't all digits (US Foods PO
+    numbers end in letters of their own)."""
+    p = norm_po(po_key)
+    if not p or not p.isdigit():
+        return set()
+    return set(re.findall(r"(?<![A-Z0-9])(" + re.escape(p) + r"[A-Z])(?![A-Z0-9])",
+                          (text or "").upper()))
 
 
 _US_ZONES = (("ET", "America/New_York"), ("CT", "America/Chicago"),
@@ -1117,6 +1161,15 @@ _ON_SITE = re.compile(
 _ON_SITE_HEDGE = re.compile(
     r"n't\b|\?|\b(?:not|never|no|if|whether|will|should|expected|eta|when|once|"
     r"until|before|tomorrow|tonight|yet|scheduled|appt|appointment)\b", re.I)
+# An "on site" line about the PICKUP end -- the truck at H&H's Woodside dock
+# to load ("Per dispatch, the driver is on site for pickup.", "The driver is
+# on site at Woodside to load.", "Truck is checked in at the bakery for
+# pickup") -- is not the truck at the receiving dock (2026-12 review: those
+# lines released the PO into on-hand the day it LEFT).
+_ON_SITE_PICKUP = re.compile(
+    r"\bpick(?:ed|ing)?[\s-]?ups?\b|\bto\s+load\b|\bfor\s+load(?:ing)?\b|"
+    r"\bloading\b|\bloaded\b|\bwoodside\b|\bbakery\b|\borigin\b|\bshipper\b|"
+    r"\bh\s*&\s*h\b", re.I)
 _DEPARTURE = re.compile(r"^\s*Departure\s+Time\s*:\s*\S", re.I | re.M)
 _SENTENCE = re.compile(r"[^\n.!?]+(?:[.!](?!\d)|$)", re.M)
 # A line that opens with its own PO number ("9314683Y-had to reach out ...",
@@ -1232,7 +1285,8 @@ def confirmation_lines(text: str) -> list:
     for raw in _SENTENCE.findall(own):
         line = raw.strip().strip(".!").strip()
         if (line and not _CONFIRM.search(line) and _ON_SITE.search(line)
-                and not _ON_SITE_HEDGE.search(line)):
+                and not _ON_SITE_HEDGE.search(line)
+                and not _ON_SITE_PICKUP.search(line)):
             out.append((line, "on_site"))
             continue
         if not line or not (_CONFIRM.search(line) or _NOT_YET.search(line)):
@@ -1251,6 +1305,51 @@ def confirmation_lines(text: str) -> list:
             if quote_dates(line):
                 out.append((line, "arrival"))
     return out
+
+
+def delivered_quote_problem(quote: str, text: str) -> str:
+    """Why a "delivered" event's quote can't release a PO, or "".
+
+    quote_in_text only proves the words are in the message; stitched with
+    "..." or cut out of a hedged sentence they can say the opposite ("has
+    not delivered yet. Appointment is set for 10/21" passed, 2026-12
+    review). A delivery is released only on a quote that is one contiguous
+    piece of text holding a whole line confirmation_lines() accepts in that
+    same message -- which already refuses a message that hedges or reports a
+    problem anywhere -- and that adds no hedge of its own around it."""
+    q = quote or ""
+    if re.search(r"\.\.\.+|\u2026", q):
+        return "a delivery quote must be one contiguous line (no '...' joins)"
+    nq = norm_text(q)
+    if _PROBLEM.search(nq) or _NOT_YET.search(nq):
+        return "the quote reports a problem or says it hasn't delivered"
+    core = nq.strip(" .!'\"")
+    for line, kind in confirmation_lines(text or ""):
+        nl = norm_text(line).strip(" .!'\"")
+        if not nl or not core:
+            continue
+        if nl not in nq:
+            # A piece of the line ("this shows delivered 10/07" out of "Yes,
+            # this shows delivered 10/07") still counts if it keeps what
+            # makes the line a confirmation, and every date the line gives.
+            if core not in nl or len(core) < 8:
+                continue
+            says = {"delivered": _CONFIRM, "on_site": _ON_SITE,
+                    "arrival": _ARRIVAL}.get(kind)
+            if says is not None and not says.search(core):
+                continue
+            if sorted(quote_dates(core)) != sorted(quote_dates(nl)):
+                continue
+        hedge = {"delivered": _HEDGE, "on_site": _ON_SITE_HEDGE}.get(kind)
+        if hedge is not None and hedge.search(nq):
+            continue
+        if kind == "delivered" and _NOT_FULL.search(nq):
+            continue
+        if kind == "on_site" and _ON_SITE_PICKUP.search(nq):
+            continue
+        return ""
+    return ("the quote isn't a plain delivery confirmation in that message "
+            "(hedged, partial, about a pickup, or not a whole confirmation line)")
 
 
 def delivered_at_from(line: str, sent: str, zone: str,
