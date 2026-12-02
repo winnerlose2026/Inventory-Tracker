@@ -200,3 +200,15 @@ def test_post_returns_status_zero_on_invalid_url(monkeypatch):
     status, body = BRIDGE._post("https://x/a", b"", "t")
     assert status == 0 and "ValueError" in body
     assert json  # keep import used
+
+
+# --- finding 12: CSV DC column carries a Cheney DC code ------------------
+def test_csv_dc_column_resolves_dc_codes():
+    header = "Item #,Description,DC,Cases On Hand\n"
+    body = ("10153018,BAGEL PLAIN PARBAKED,05,14\n"
+            "10153048,BAGEL EVERYTHING PARBAKED,3001,9\n"
+            "10153041,BAGEL SESAME PARBAKED,Punta Gorda,3\n")
+    events, errors = parse_inventory_csv(header + body, filename="dc.csv")
+    got = {e["item"]["variety"]: e["item"]["warehouse"] for e in events}
+    assert got == {"Plain": "Ocala, FL", "Everything": "Riviera Beach, FL",
+                   "Sesame": "Punta Gorda, FL"}, (got, errors)
