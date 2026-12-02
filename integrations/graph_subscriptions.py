@@ -30,8 +30,16 @@ Env vars
     needs ``Mail.Read`` (application) **already granted**, which it has.
 ``MS365_USER`` —
     comma-separated UPN list (mailboxes to watch).
-``MS365_FOLDER`` —
-    folder name (defaults to ``Inbox``).
+``MS365_FOLDER`` / ``MS365_SCAN_ALL_FOLDERS`` —
+    same meaning as for the scan: by default the subscription watches every
+    folder (``users/{u}/messages``; Sent/Drafts/Deleted/Junk/Outbox are
+    dropped per notification). A folder override (display name or id) is
+    resolved to its id.
+``GRAPH_SUB_LIFECYCLE`` —
+    ``on`` (default): subscriptions carry a ``lifecycleNotificationUrl`` at
+    ``/webhooks/graph/lifecycle`` (handled by handle_lifecycle_notification).
+    The route MUST answer the validationToken handshake or Graph refuses the
+    create; ``off`` drops the URL.
 ``GRAPH_WEBHOOK_BASE`` —
     public HTTPS base URL of the Render service, e.g.
     ``https://bagel-inventory.onrender.com``. Used to compose the
@@ -238,7 +246,7 @@ def _folder() -> str:
     return os.environ.get("MS365_FOLDER", "Inbox")
 
 
-def _webhook_url() -> str:
+def _webhook_base() -> str:
     base = (os.environ.get("GRAPH_WEBHOOK_BASE") or "").strip().rstrip("/")
     if not base:
         raise RuntimeError(
@@ -250,7 +258,26 @@ def _webhook_url() -> str:
             f"GRAPH_WEBHOOK_BASE must start with https:// (got {base!r}). "
             "Graph rejects http and self-signed certs."
         )
-    return f"{base}/webhooks/graph/notifications"
+    return base
+
+
+def _webhook_url() -> str:
+    return f"{_webhook_base()}/webhooks/graph/notifications"
+
+
+# Graph POSTs subscription lifecycle events here (reauthorizationRequired,
+# subscriptionRemoved, missed). Without it a subscription Graph drops or
+# throttles simply goes quiet until the next daily renew notices.
+LIFECYCLE_PATH = "/webhooks/graph/lifecycle"
+
+
+def _lifecycle_enabled() -> bool:
+    return (os.environ.get("GRAPH_SUB_LIFECYCLE", "on").strip().lower()
+            not in ("off", "0", "false", "no"))
+
+
+def _lifecycle_url() -> Optional[str]:
+    return f"{_webhook_base()}{LIFECYCLE_PATH}" if _lifecycle_enabled() else None
 
 
 def _client_state() -> str:
@@ -269,11 +296,101 @@ def _expiration_iso(hours: int = SUBSCRIPTION_LIFETIME_HOURS) -> str:
     return when.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def _resource_for(user: str) -> str:
-    # Subscribing to a specific folder narrows the noise. The folder name is
-    # URL-encoded inside the OData literal.
-    folder = _folder().replace("'", "''")
+def _resource_for(user: str, token: Optional[str] = None) -> str:
+    """The Graph resource to watch for one mailbox -- the same scope the
+    mailbox scan reads.
+
+    All-folder scanning (the default): ``users/{u}/messages``, so mail an
+    Outlook rule files into a subfolder still notifies (an Inbox-only
+    subscription never saw it). Notifications from Sent / Drafts / Junk /
+    Deleted are dropped in handle_notification. Single-folder mode
+    (MS365_FOLDER set, or MS365_SCAN_ALL_FOLDERS=off): that folder, with a
+    display name resolved to its id (needs ``token``).
+    """
+    from .email_scanner import _scan_all_folders_enabled, resolve_mail_folder
+    if _scan_all_folders_enabled():
+        return f"users/{user}/messages"
+    name = _folder()
+    if token is not None:
+        name = resolve_mail_folder(
+            name, user,
+            lambda url: _graph_request("GET", url, token))
+    folder = name.replace("'", "''")
     return f"users/{user}/mailFolders('{folder}')/messages"
+
+
+def _subscription_body(resource: str, expiration: str) -> dict:
+    body = {
+        "changeType": "created",
+        "notificationUrl": _webhook_url(),
+        "resource": resource,
+        "expirationDateTime": expiration,
+        "clientState": _client_state(),
+    }
+    lc = _lifecycle_url()
+    if lc:
+        body["lifecycleNotificationUrl"] = lc
+    return body
+
+
+def _create_one(user: str, token: str, expiration: str,
+                resource: Optional[str] = None, **extra) -> dict:
+    """POST one subscription; returns the local record. Raises on failure."""
+    body = _subscription_body(resource or _resource_for(user, token), expiration)
+    created = _graph_request("POST", f"{GRAPH_BASE}/subscriptions", token,
+                             body=body)
+    rec = {
+        "id": created.get("id"),
+        "user": user,
+        "resource": created.get("resource") or body["resource"],
+        "expiration_date_time": created.get("expirationDateTime"),
+        "notification_url": body["notificationUrl"],
+        "lifecycle_notification_url": body.get("lifecycleNotificationUrl") or "",
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    }
+    rec.update(extra)
+    return rec
+
+
+def _delete_quiet(sub_id: str, token: str, ctx: str) -> None:
+    """DELETE a subscription we are replacing; 404 / any failure is logged
+    only (it expires on its own within ~70 h at worst)."""
+    if not sub_id:
+        return
+    try:
+        _graph_request("DELETE",
+                       f"{GRAPH_BASE}/subscriptions/{urllib.parse.quote(sub_id)}",
+                       token)
+    except Exception as exc:  # noqa: BLE001
+        _log_exc_gs(exc, ctx)
+
+
+def _merge_subscriptions(st: dict, updates: dict) -> None:
+    """Apply per-mailbox results to the FRESHLY loaded state (inside
+    _update_state's lock): ``updates`` maps user -> record (None = drop).
+    Mailboxes this call did not touch keep whatever is on file now -- a
+    concurrent create / delete / lifecycle recreate is not overwritten by a
+    snapshot taken before our Graph calls."""
+    by_user = {s.get("user"): s for s in st.get("subscriptions") or []}
+    for user, rec in updates.items():
+        if rec is None:
+            by_user.pop(user, None)
+        else:
+            by_user[user] = rec
+    st["subscriptions"] = list(by_user.values())
+
+
+def _needs_migration(sub: dict, resource: str) -> bool:
+    """A tracked subscription created with an older shape (Inbox-only
+    resource, no lifecycle URL). Graph can't PATCH either field, so it is
+    replaced. Records without a stored resource are left alone."""
+    have = (sub.get("resource") or "").strip()
+    if not have:
+        return False
+    if have.lower() != resource.lower():
+        return True
+    want_lc = _lifecycle_url() or ""
+    return (sub.get("lifecycle_notification_url") or "") != want_lc
 
 
 # --------------------------------------------------------------------------- #
@@ -283,53 +400,39 @@ def _resource_for(user: str) -> str:
 def create_subscriptions() -> dict:
     """Create a subscription per mailbox in MS365_USER.
 
-    Idempotent in the sense that existing local subscription records for the
-    same mailbox are *replaced* — Graph will end up with two live subscriptions
-    if you call this twice without renewing, but the duplicate just sends
-    duplicate notifications which the production ingest path dedupes by
-    message id.
+    A mailbox that already has a tracked subscription gets the new one
+    first, then the old one is DELETEd on Graph -- re-running this used to
+    leave the old subscription live and untracked (duplicate notifications
+    until it expired). State is merged under the lock, per mailbox.
     """
     client = EmailInboxClient()
     token = client._ms365_token()
 
-    notification_url = _webhook_url()
-    client_state = _client_state()
+    _webhook_url()        # fail fast on missing config, before any POST
+    _client_state()
     expiration = _expiration_iso()
 
-    state = _load_state()
-    by_user = {s.get("user"): s for s in state.get("subscriptions") or []}
+    prior = {s.get("user"): s for s in _load_state().get("subscriptions") or []}
     results = []
+    updates: dict = {}
 
     for user in _users():
-        body = {
-            "changeType": "created",
-            "notificationUrl": notification_url,
-            "resource": _resource_for(user),
-            "expirationDateTime": expiration,
-            "clientState": client_state,
-        }
         try:
-            resp = _graph_request(
-                "POST", f"{GRAPH_BASE}/subscriptions", token, body=body,
-            )
+            rec = _create_one(user, token, expiration)
         except Exception as exc:  # noqa: BLE001
             _log_exc_gs(exc, "create_subscriptions")
             results.append({"user": user, "ok": False, "error": "subscribe failed (see server log)"})
             continue
-        rec = {
-            "id": resp.get("id"),
-            "user": user,
-            "resource": resp.get("resource"),
-            "expiration_date_time": resp.get("expirationDateTime"),
-            "notification_url": notification_url,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-        }
-        by_user[user] = rec
+        old_id = (prior.get(user) or {}).get("id")
+        if old_id and old_id != rec.get("id"):
+            _delete_quiet(old_id, token, "create_subscriptions delete-prior")
+            rec["replaced"] = old_id
+        updates[user] = rec
         results.append({"user": user, "ok": True, "subscription": rec})
 
-    new_subs = list(by_user.values())
-    state = _update_state(lambda st: st.update(subscriptions=new_subs))
-    return {"ok": True, "results": results, "subscriptions": state["subscriptions"]}
+    state = _update_state(lambda st: _merge_subscriptions(st, updates))
+    return {"ok": True,
+            "results": results, "subscriptions": state["subscriptions"]}
 
 
 _TRANSIENT_RE = re.compile(r"failed: (5\d\d|429)\b")
@@ -388,6 +491,11 @@ def renew_subscriptions() -> dict:
     is recreated for that mailbox. Only recreating on 404 is how a
     subscription could sit dead for months (no webhook ingest after
     2026-06-10) while this endpoint kept answering ok.
+
+    A subscription of an older shape (Inbox-only resource, no lifecycle URL)
+    is replaced rather than PATCHed (see _needs_migration). All Graph I/O
+    runs before the state write, and results are merged per mailbox into the
+    freshly loaded state under the lock.
     """
     client = EmailInboxClient()
     token = client._ms365_token()
@@ -411,9 +519,17 @@ def renew_subscriptions() -> dict:
 
     new_expiration = _expiration_iso()
     results = []
-    by_user = {s.get("user"): s for s in subs}
+    updates: dict = {}
     import time as _time
     started = _time.monotonic()
+
+    def _patch(sub_id):
+        return _graph_request(
+            "PATCH",
+            f"{GRAPH_BASE}/subscriptions/{urllib.parse.quote(sub_id)}",
+            token,
+            body={"expirationDateTime": new_expiration},
+        )
 
     for sub in subs:
         sub_id = sub.get("id")
@@ -421,14 +537,29 @@ def renew_subscriptions() -> dict:
         if not sub_id:
             results.append({"user": user, "ok": False, "error": "missing id"})
             continue
+        sub = dict(sub)
+        # Older-shape subscription: replace it (new first, then delete the
+        # old). If the create fails the old one is still valid -- renew it.
+        try:
+            resource = _resource_for(user, token)
+        except Exception as exc:  # noqa: BLE001
+            _log_exc_gs(exc, "renew_subscriptions resource")
+            resource = None
+        if resource and _needs_migration(sub, resource):
+            try:
+                rec = _create_one(user, token, new_expiration, resource,
+                                  recreated_from=sub_id)
+            except Exception as exc:  # noqa: BLE001
+                _log_exc_gs(exc, "renew_subscriptions migrate")
+            else:
+                _delete_quiet(sub_id, token, "renew_subscriptions migrate delete")
+                updates[user] = rec
+                results.append({"user": user, "ok": True, "subscription": rec,
+                                "note": "replaced to watch " + resource})
+                continue
         try:
             try:
-                resp = _graph_request(
-                    "PATCH",
-                    f"{GRAPH_BASE}/subscriptions/{urllib.parse.quote(sub_id)}",
-                    token,
-                    body={"expirationDateTime": new_expiration},
-                )
+                resp = _patch(sub_id)
             except Exception as exc_first:  # noqa: BLE001
                 # One more try after a short pause when Microsoft is having a
                 # moment and there is time left in this request.
@@ -437,17 +568,12 @@ def renew_subscriptions() -> dict:
                     raise
                 _log_exc_gs(exc_first, "renew_subscriptions patch (will retry)")
                 _time.sleep(_RETRY_PAUSE_S)
-                resp = _graph_request(
-                    "PATCH",
-                    f"{GRAPH_BASE}/subscriptions/{urllib.parse.quote(sub_id)}",
-                    token,
-                    body={"expirationDateTime": new_expiration},
-                )
+                resp = _patch(sub_id)
             sub["expiration_date_time"] = resp.get(
                 "expirationDateTime", new_expiration,
             )
             sub["renewed_at"] = datetime.now(timezone.utc).isoformat()
-            by_user[user] = sub
+            updates[user] = sub
             results.append({"user": user, "ok": True, "subscription": sub})
         except Exception as exc:  # noqa: BLE001
             _log_exc_gs(exc, "renew_subscriptions patch")
@@ -469,36 +595,13 @@ def renew_subscriptions() -> dict:
             if not ("404" in msg or "ResourceNotFound" in msg):
                 # Still exists but won't renew (403/400/5xx): drop it so the
                 # recreate below doesn't leave two live subscriptions.
-                try:
-                    _graph_request(
-                        "DELETE",
-                        f"{GRAPH_BASE}/subscriptions/{urllib.parse.quote(sub_id)}",
-                        token,
-                    )
-                except Exception as exc_del:  # noqa: BLE001
-                    _log_exc_gs(exc_del, "renew_subscriptions delete-before-recreate")
+                _delete_quiet(sub_id, token,
+                              "renew_subscriptions delete-before-recreate")
             # Expired, deleted server-side, or refusing renewal. Recreate.
             try:
-                body = {
-                    "changeType": "created",
-                    "notificationUrl": _webhook_url(),
-                    "resource": _resource_for(user),
-                    "expirationDateTime": new_expiration,
-                    "clientState": _client_state(),
-                }
-                created = _graph_request(
-                    "POST", f"{GRAPH_BASE}/subscriptions", token, body=body,
-                )
-                rec = {
-                    "id": created.get("id"),
-                    "user": user,
-                    "resource": created.get("resource"),
-                    "expiration_date_time": created.get("expirationDateTime"),
-                    "notification_url": _webhook_url(),
-                    "created_at": datetime.now(timezone.utc).isoformat(),
-                    "recreated_from": sub_id,
-                }
-                by_user[user] = rec
+                rec = _create_one(user, token, new_expiration, resource,
+                                  recreated_from=sub_id)
+                updates[user] = rec
                 results.append({
                     "user": user, "ok": True, "subscription": rec,
                     "note": "recreated after failed renew",
@@ -512,26 +615,9 @@ def renew_subscriptions() -> dict:
 
     # Create subscriptions for mailboxes we don't yet cover.
     for user in missing_users:
-        body = {
-            "changeType": "created",
-            "notificationUrl": _webhook_url(),
-            "resource": _resource_for(user),
-            "expirationDateTime": new_expiration,
-            "clientState": _client_state(),
-        }
         try:
-            created = _graph_request(
-                "POST", f"{GRAPH_BASE}/subscriptions", token, body=body,
-            )
-            rec = {
-                "id": created.get("id"),
-                "user": user,
-                "resource": created.get("resource"),
-                "expiration_date_time": created.get("expirationDateTime"),
-                "notification_url": _webhook_url(),
-                "created_at": datetime.now(timezone.utc).isoformat(),
-            }
-            by_user[user] = rec
+            rec = _create_one(user, token, new_expiration)
+            updates[user] = rec
             results.append({
                 "user": user, "ok": True, "subscription": rec,
                 "note": "newly covered mailbox",
@@ -540,7 +626,6 @@ def renew_subscriptions() -> dict:
             _log_exc_gs(exc, "renew_subscriptions add mailbox")
             results.append({"user": user, "ok": False, "error": "subscribe failed (see server log)"})
 
-    new_subs = list(by_user.values())
     failed = [r for r in results if not r.get("ok")]
     renew_err = ("; ".join(f"{r.get('user')}: {r.get('error')}" for r in failed)
                  if failed else "")
@@ -548,7 +633,7 @@ def renew_subscriptions() -> dict:
     now_iso = datetime.now(timezone.utc).isoformat()
 
     def _apply(st):
-        st["subscriptions"] = new_subs
+        _merge_subscriptions(st, updates)
         st["last_renew_at"] = now_iso
         st["last_renew_error"] = renew_err
         if state_error:
@@ -559,15 +644,14 @@ def renew_subscriptions() -> dict:
     # anything else (refused, recreate failed, < 24 h left) is an error.
     soft = bool(failed) and all(
         r.get("transient") and (r.get("hours_left") or 0) > 24 for r in failed)
-    _report_renew_health(not failed, renew_err, state_error, len(new_subs),
+    _report_renew_health(not failed, renew_err, state_error,
+                         len(state["subscriptions"]),
                          severity="warn" if soft else "error")
     out = {"ok": not failed, "results": results,
            "subscriptions": state["subscriptions"]}
     if state_error:
         out["state_error"] = state_error
     return out
-
-
 def _report_renew_health(ok: bool, renew_err: str, state_error: str, n: int,
                          severity: str = "error") -> None:
     """Shared feed record + issues for the daily renew. Never raises."""
@@ -623,9 +707,35 @@ def _fetch_message(user: str, message_graph_id: str, token: str) -> dict:
     url = (
         f"{GRAPH_BASE}/users/{urllib.parse.quote(user)}/messages/"
         f"{urllib.parse.quote(message_graph_id)}"
-        "?$select=id,subject,from,receivedDateTime,hasAttachments,internetMessageId"
+        "?$select=id,subject,from,receivedDateTime,hasAttachments,internetMessageId,"
+        "parentFolderId"
     )
     return _graph_request("GET", url, token)
+
+
+# user (lower) -> folder ids a notification is ignored from (Sent Items,
+# Drafts, Deleted Items, Junk, Outbox and their subfolders). The
+# subscription watches every folder; these are the ones the scan skips too.
+_EXCLUDED_FOLDER_CACHE: dict = {}
+
+
+def _in_excluded_folder(user: str, parent_folder_id: str, token: str) -> bool:
+    """Is this message in a folder the mailbox scan leaves out? Unknown
+    (lookup failed) counts as not excluded: production ingest dedups by
+    message id, and dropping a real sheet would be worse."""
+    if not parent_folder_id:
+        return False
+    key = user.lower()
+    ids = _EXCLUDED_FOLDER_CACHE.get(key)
+    if ids is None:
+        try:
+            excluded, _junk = EmailInboxClient()._excluded_folder_ids(
+                urllib.parse.quote(user), token)
+        except Exception as exc:  # noqa: BLE001
+            _log_exc_gs(exc, "excluded folder ids")
+            return False
+        ids = _EXCLUDED_FOLDER_CACHE[key] = set(excluded)
+    return parent_folder_id in ids
 
 
 def _fetch_first_pdf(user: str, message_graph_id: str, token: str) -> Optional[bytes]:
@@ -766,6 +876,12 @@ def handle_notification(payload: dict) -> dict:
             errors.append(f"fetch {msg_id}: failed (see server log)")
             continue
 
+        # The subscription covers every folder: JD's own sent copy / draft
+        # of a sheet, or junk, is not new inbound mail.
+        if _in_excluded_folder(user, msg.get("parentFolderId") or "", token):
+            skipped += 1
+            continue
+
         subject = msg.get("subject") or ""
         sender = (((msg.get("from") or {}).get("emailAddress") or {})
                   .get("address") or "")
@@ -854,3 +970,123 @@ def handle_notification(payload: dict) -> dict:
         # a debounced mailbox scan (SCAN_ON_NOTIFY).
         "scan_senders": sorted(set(scan_senders)),
     }
+
+
+# --------------------------------------------------------------------------- #
+# Lifecycle notifications
+# --------------------------------------------------------------------------- #
+
+def handle_lifecycle_notification(payload: dict, trigger_scan=None) -> dict:
+    """Process a Graph lifecycle-notification batch (POSTed to
+    LIFECYCLE_PATH; the route answers the validationToken handshake exactly
+    like /webhooks/graph/notifications and runs this in the background).
+
+    Per entry, after checking ``clientState``:
+      - ``reauthorizationRequired`` -> PATCH the subscription's expiry (that
+        is Graph's reauthorization); if that fails, recreate it.
+      - ``subscriptionRemoved`` -> recreate the subscription for its mailbox.
+      - ``missed`` -> notifications were dropped: run a mailbox scan
+        (``trigger_scan(senders)``; default the debounced scan-on-notify).
+
+    Graph I/O first; the state change is one merged write under the lock.
+    """
+    import hmac as _hmac
+    notes = (payload or {}).get("value")
+    if not isinstance(notes, list):
+        return {"ok": False, "error": "value field is not a list"}
+    try:
+        expected = _client_state()
+    except Exception:  # noqa: BLE001 -- not configured: nothing is valid
+        return {"ok": False, "error": "GRAPH_SUB_CLIENT_STATE is not set"}
+    valid = [n for n in notes if isinstance(n, dict) and _hmac.compare_digest(
+        str(n.get("clientState") or ""), str(expected))]
+    if not valid:
+        return {"ok": False, "error": "no notification carried a valid clientState"}
+
+    tracked = {s.get("id"): s for s in _load_state().get("subscriptions") or []}
+    token = None
+    actions: list[dict] = []
+    updates: dict = {}
+    want_scan = False
+
+    def _token():
+        nonlocal token
+        if token is None:
+            token = EmailInboxClient()._ms365_token()
+        return token
+
+    for n in valid:
+        event = str(n.get("lifecycleEvent") or "")
+        sub_id = str(n.get("subscriptionId") or "")
+        sub = tracked.get(sub_id) or {}
+        user = sub.get("user") or _user_from_resource(n.get("resource") or "") or ""
+        if event == "missed":
+            want_scan = True
+            actions.append({"event": event, "subscription": sub_id,
+                            "action": "scan"})
+            continue
+        if event not in ("reauthorizationRequired", "subscriptionRemoved"):
+            actions.append({"event": event, "subscription": sub_id,
+                            "action": "ignored"})
+            continue
+        if not user or user not in _users():
+            actions.append({"event": event, "subscription": sub_id,
+                            "action": "ignored", "error": "unknown mailbox"})
+            continue
+        expiration = _expiration_iso()
+        try:
+            if event == "reauthorizationRequired" and sub_id:
+                try:
+                    resp = _graph_request(
+                        "PATCH",
+                        f"{GRAPH_BASE}/subscriptions/{urllib.parse.quote(sub_id)}",
+                        _token(), body={"expirationDateTime": expiration})
+                    rec = dict(sub or {"id": sub_id, "user": user})
+                    rec["expiration_date_time"] = resp.get(
+                        "expirationDateTime", expiration)
+                    rec["renewed_at"] = datetime.now(timezone.utc).isoformat()
+                    updates[user] = rec
+                    actions.append({"event": event, "subscription": sub_id,
+                                    "action": "reauthorized"})
+                    continue
+                except Exception as exc:  # noqa: BLE001
+                    _log_exc_gs(exc, "lifecycle reauthorize")
+                    _delete_quiet(sub_id, _token(), "lifecycle delete-before-recreate")
+            rec = _create_one(user, _token(), expiration,
+                              recreated_from=sub_id or None)
+            updates[user] = rec
+            actions.append({"event": event, "subscription": sub_id,
+                            "action": "recreated", "new_id": rec.get("id")})
+        except Exception as exc:  # noqa: BLE001
+            _log_exc_gs(exc, "lifecycle " + event)
+            actions.append({"event": event, "subscription": sub_id,
+                            "action": "failed", "error": "see server log"})
+
+    failed = [a for a in actions if a["action"] == "failed"]
+    now = datetime.now(timezone.utc).isoformat()
+
+    def _apply(st):
+        if updates:
+            _merge_subscriptions(st, updates)
+        st["last_lifecycle_at"] = now
+        st["last_lifecycle_events"] = [a["event"] for a in actions][:10]
+        if failed:
+            st["last_error"] = ("lifecycle: " + ", ".join(
+                f"{a['event']} {a['subscription']}" for a in failed))[:300]
+            st["last_error_at"] = now
+    try:
+        _update_state(_apply)
+    except Exception as exc:  # noqa: BLE001
+        _log_exc_gs(exc, "lifecycle state")
+
+    scan = ""
+    if want_scan:
+        try:
+            if trigger_scan is None:
+                from blueprints.webhooks import request_scan_on_notify as trigger_scan
+            scan = str(trigger_scan(["graph-lifecycle:missed"]) or "requested")
+        except Exception as exc:  # noqa: BLE001
+            _log_exc_gs(exc, "lifecycle missed scan")
+            scan = "failed"
+    return {"ok": not failed, "actions": actions, "scan": scan}
+
