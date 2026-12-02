@@ -20,10 +20,6 @@ import math
 from datetime import datetime, timedelta
 
 
-def _ceil_pallet(cs: float, pallet: int) -> int:
-    return int(math.ceil(cs / pallet) * pallet) if cs > 0 else 0
-
-
 def _variety(name: str) -> str:
     name = name or ""
     return name.split(" Bagel")[0].strip() if " Bagel" in name else name
@@ -85,7 +81,6 @@ def build_production_guide(inv: dict, ledger: list, demand_rows: list,
     # 1) PRODUCTION QUEUE -- active POs not yet produced/shipped (bake-to-order)
     # =====================================================================
     queue = []
-    queued_unit_variety = set()   # (unit, variety) already covered by an open PO
     for po in ledger or []:
         st = po.get("status") or ""
         if st in ("arrived", "canceled") or _shipped(po):
@@ -109,9 +104,6 @@ def build_production_guide(inv: dict, ledger: list, demand_rows: list,
             urgency = "ASAP"
         lines = [{"variety": L.get("variety") or "", "qty": float(L.get("qty") or 0),
                   "top4": (L.get("variety") in top4)} for L in (po.get("lines") or [])]
-        unit = wh_group.get(wh, wh)
-        for L in lines:
-            queued_unit_variety.add((unit, L["variety"]))
         # Net out what the bakery already BAKED for this PO (Daily Production
         # sheets, per variety; the ledger leaves canceled POs' bakes out).
         # A PO baked but not yet shipped sat in the queue for a median 3 days
