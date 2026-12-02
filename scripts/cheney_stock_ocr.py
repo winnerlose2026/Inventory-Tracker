@@ -438,8 +438,9 @@ def events_from_image(png_bytes, warehouse, count_date, *, source="cheney-stock-
     ``count_date`` (the usage period end) dates usage_rate events only. The
     on-hand Stock table is a live snapshot pulled when the email is sent, so
     on_hand events carry ``sent_at`` (the email's sent/received time) when the
-    caller has it and otherwise NO count_date -- the ingest endpoint then
-    stamps ingest time. Stamping Saturday's period end mis-dated the count and
+    caller has it (as count_date and source_received_at) and otherwise NO
+    date -- the apply path then REFUSES the count (an undated on-hand is never
+    applied). Stamping Saturday's period end mis-dated the count and
     let _receipts_after_count re-add deliveries the snapshot already includes
     (same reasoning as cheney_inventory_report.parse_report_xlsx)."""
     events, warnings, notes = [], [], []
@@ -499,6 +500,7 @@ def events_from_image(png_bytes, warehouse, count_date, *, source="cheney-stock-
               "_min_score": row["min_score"]}
         if sent_at:
             ev["count_date"] = sent_at
+            ev["source_received_at"] = sent_at
         events.append(ev)
     bad = [e for e in events
            if str(int(e["item"]["quantity"])) in HH_MFG_CODE_TO_VARIETY]
@@ -519,9 +521,11 @@ def events_from_image(png_bytes, warehouse, count_date, *, source="cheney-stock-
     return events, warnings, notes
 
 
-def extract_facility(xlsx_bytes: bytes, filename: str):
+def extract_facility(xlsx_bytes: bytes, filename: str, sent_at: str = ""):
     """Return (warehouse, count_date, events, warnings, notes) for a Cheney
-    per-facility 'Usage&Stock' .xlsx (usage cells + an embedded stock image)."""
+    per-facility 'Usage&Stock' .xlsx (usage cells + an embedded stock image).
+    ``sent_at`` (the email's send time, --sent) dates any on_hand rows; without
+    it they are undated and the server refuses them."""
     warehouse = warehouse_from_filename(filename)
     if not warehouse:
         return "", "", [], [f"{filename}: cannot determine warehouse from filename"], []
@@ -532,7 +536,8 @@ def extract_facility(xlsx_bytes: bytes, filename: str):
     events, warnings, notes = [], [], []
     for png in pngs:
         ev, w, n = events_from_image(png, warehouse, count_date,
-                                     source=f"cheney-stock-image:{filename}")
+                                     source=f"cheney-stock-image:{filename}",
+                                     sent_at=sent_at)
         events += ev; warnings += w; notes += n
     return warehouse, count_date, events, warnings, notes
 
@@ -571,17 +576,24 @@ def main(argv=None):
     p.add_argument("--api-token", default=os.environ.get("INVENTORY_API_TOKEN", ""))
     p.add_argument("--min-score", type=float, default=0.5,
                    help="Refuse to commit if any OCR token score is below this")
+    p.add_argument("--sent", default="",
+                   help="The report email's send time (ISO). Dates on_hand rows; "
+                        "an undated on_hand is refused by the server.")
     a = p.parse_args(argv)
 
     all_events, all_warn, blocked = [], [], False
     for f in a.files:
         try:
             data = open(f, "rb").read()
-            wh, cd, events, warn, notes = extract_facility(data, os.path.basename(f))
+            wh, cd, events, warn, notes = extract_facility(data, os.path.basename(f),
+                                                           sent_at=a.sent)
         except Exception as exc:  # unreadable / cloud-only / corrupt
             print(f"\n=== {f} ===\n   ERROR reading/parsing: {type(exc).__name__}: {exc}")
             all_warn.append(f"{f}: {exc}"); blocked = True
             continue
+        if not a.sent and any(e.get("event_type") == "on_hand" for e in events):
+            warn = warn + [f"{wh}: on_hand rows have no date -- pass --sent "
+                           "(the email's send time); the server refuses undated counts"]
         all_warn += warn
         print(f"\n=== {wh or f}  (count_date={cd or '?'}, {len(events)} rows) ===")
         for e in sorted(events, key=lambda z: z["item"]["variety"]):

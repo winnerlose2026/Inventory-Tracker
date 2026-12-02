@@ -135,6 +135,30 @@ def _to_iso_date(v: str) -> str:
     return ""
 
 
+def _date_from_filename(filename: str) -> str:
+    """'...20261130...' / '...2026-11-30...' / '...2026_11_30...' -> ISO date,
+    else "". The daily drop's name usually carries its snapshot day."""
+    m = re.search(r"(?<!\d)(20\d{2})[-_]?(\d{2})[-_]?(\d{2})(?!\d)", filename or "")
+    if not m:
+        return ""
+    try:
+        return datetime(*(int(x) for x in m.groups())).strftime("%Y-%m-%d")
+    except ValueError:
+        return ""
+
+
+def _date_undated(events: list, filename: str) -> list:
+    """Give rows with no timestamp the filename's date. With neither, the
+    row stays undated: the ingest route stamps the file's received time
+    (source_received_at), and the apply path refuses a count with neither."""
+    fd = _date_from_filename(filename)
+    if fd:
+        for ev in events:
+            if not ev.get("count_date"):
+                ev["count_date"] = fd
+    return events
+
+
 def parse_inventory_csv(csv_text: str, *, filename: str = "cheney_inventory.csv",
                         allow_all_zero: bool = False):
     """Parse a Cheney daily on-hand CSV into (events, errors).
@@ -170,7 +194,7 @@ def parse_inventory_csv(csv_text: str, *, filename: str = "cheney_inventory.csv"
         writable_nonzero = any((e["item"]["quantity"] or 0) > 0 for e in og_events)
         if writable_nonzero or allow_all_zero:
             shape_errors = [e for e in og_errors if "NOT an" not in e]
-            return og_events, shape_errors + conv_errors
+            return _date_undated(og_events, filename), shape_errors + conv_errors
         head = (f"cheney inventory csv {filename}: this is Cheney's headerless "
                 f"OrderGuide export (catalog + case cost)")
         if og_events:
@@ -288,4 +312,4 @@ def parse_inventory_csv(csv_text: str, *, filename: str = "cheney_inventory.csv"
 
     if not events and not errors:
         errors.append("cheney inventory csv: parsed no on-hand rows")
-    return events, errors
+    return _date_undated(events, filename), errors

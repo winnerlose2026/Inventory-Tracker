@@ -104,6 +104,12 @@ def main(argv=None):
             for e in events:
                 if e.get("event_type") == "on_hand":
                     e["count_date"] = f["received"]
+                e.setdefault("source_received_at", f["received"])
+        elif any(e.get("event_type") == "on_hand" for e in events):
+            # No received time from the endpoint: the server would refuse
+            # these undated counts anyway -- say so here and hold them.
+            warnings = list(warnings) + [
+                f"{wh}: endpoint gave no received time -- on_hand undated"]
         low = [e for e in events if e.get("_min_score", 1.0) < a.min_score]
         print(f"\n=== {wh}  (count_date={cd or '?'}, {len(events)} rows) ===")
         for e in sorted(events, key=lambda z: z["item"]["variety"]):
