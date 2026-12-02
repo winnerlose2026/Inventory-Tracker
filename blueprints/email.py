@@ -1701,6 +1701,20 @@ def _api_email_ingest_events_locked():
     if not isinstance(errors, list):
         return jsonify({"ok": False, "error": "errors must be a list"}), 400
     errors = [str(x) for x in errors]
+    # Optional caller-raised problems ([{key, message, severity}]), raised
+    # into core.feed_health like the apply path's own issues. The USF
+    # screenshot OCR uses it for a dropped typed-usage line.
+    caller_issues = payload.get("issues") or []
+    if not isinstance(caller_issues, list) or not all(
+            isinstance(i, dict) and str(i.get("key") or "").strip()
+            for i in caller_issues):
+        return jsonify({"ok": False,
+                        "error": "issues must be a list of {key, message, severity}"}), 400
+    caller_issues = [{"key": "ingest:" + str(i["key"]).strip()[:190],
+                      "message": str(i.get("message") or "")[:600],
+                      "severity": (i.get("severity") if i.get("severity") in
+                                   ("info", "warn", "error") else "warn")}
+                     for i in caller_issues]
     raw_events = payload.get("events") or []
 
     if not isinstance(raw_events, list):
@@ -1812,7 +1826,7 @@ def _api_email_ingest_events_locked():
             _record_screenshot_hashes(raw_events)
         except Exception as exc:  # noqa: BLE001 -- best-effort bookkeeping
             _log_exc(exc, "record screenshot hashes")
-        _raise_scan_issues(list(report.get("issues") or []))
+        _raise_scan_issues(list(report.get("issues") or []) + caller_issues)
     return jsonify({"dry_run": dry_run, "reports": [report]})
 
 

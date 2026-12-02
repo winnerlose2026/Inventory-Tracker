@@ -79,13 +79,21 @@ MIN_SCREEN_IMAGE_BYTES = 40_000
 # The USF item #s a warehouse's buyer screen carries. EVERY one must be read:
 # a screen missing a row was cropped or under-read, and booking the rest
 # half-counts the warehouse. (MIN_ROWS=10 used to let 3 of 13 vanish.) Edit
-# this list when USF adds or drops a SKU at the DC (e.g. when the October
-# Pumpernickel LTO, 1055066, leaves the screen).
+# this list when USF adds or drops a SKU at the DC. Seasonal / LTO items go in
+# OPTIONAL_SCREENSHOT_ITEMS too, so their absence never blocks a screen.
 SCREENSHOT_ITEMS_BY_WAREHOUSE: dict[str, frozenset] = {
     "Houston, TX": frozenset({
         "1055010", "1055061", "1055064", "1055066", "1055074", "1137644",
         "1198923", "1528283", "2954526", "6950804", "7095637", "7309056",
         "7928199"}),
+}
+
+# Seasonal / LTO items: validated like any row when the screen carries them,
+# but a screen WITHOUT them is complete. The October-only Pumpernickel LTO
+# (1055066) leaves Tom's screen after October; requiring it blocked every
+# Houston screen from November on.
+OPTIONAL_SCREENSHOT_ITEMS: dict[str, frozenset] = {
+    "Houston, TX": frozenset({"1055066"}),
 }
 
 # Fallback floor for a warehouse with no expected-SKU list above.
@@ -339,7 +347,9 @@ def validate_table(table: ScreenTable, warehouse: str) -> tuple:
         ok_rows.append(r)
     expected = SCREENSHOT_ITEMS_BY_WAREHOUSE.get(warehouse)
     if expected:
-        missing = sorted(expected - {r.usf_item_no for r in table.rows})
+        optional = OPTIONAL_SCREENSHOT_ITEMS.get(warehouse, frozenset())
+        missing = sorted(expected - optional
+                         - {r.usf_item_no for r in table.rows})
         if missing:
             warnings.append(
                 f"only {len(table.rows)} item rows read; missing USF item #s "
