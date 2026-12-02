@@ -45,6 +45,9 @@ def _run(monkey, body, inv=None, usage=None, freight=None):
     inv = _inv() if inv is None else inv
     usage = _usage() if usage is None else usage
     saved = {}
+    # The fixture dates are from 2026-08 -- past the >60-day typo guard,
+    # which tests/test_review_pos_*.py covers on its own.
+    body = dict(body, force=body.get("force", True))
     monkey.setattr(pos, "load_inventory", lambda: inv)
     monkey.setattr(pos, "load_usage", lambda: usage)
     monkey.setattr(pos, "save_inventory", lambda d: saved.update(inv=d))
@@ -75,8 +78,11 @@ def test_arrival_moved_before_count_subtracts(monkeypatch):
     rollover addend on top would be counting the delivery twice."""
     out, st, inv, _ = _run(monkeypatch, {"po_number": PO,
                                          "arrival_date": "2026-08-20"},
-                           usage=_usage(arrival="2026-08-26T00:00:00"))
-    assert inv[KEY]["quantity"] == -56.0     # caller's starting figure was live
+                           usage=_usage(arrival="2026-08-26T00:00:00"),
+                           # the live addends are on top of the counted figures
+                           inv=_inv(qty=56.0, qty2=90.57))
+    assert inv[KEY]["quantity"] == 0.0
+    assert inv[KEY2]["quantity"] == 34.57
     assert out["onhand_delta_cs"] == -112.0
     assert "already contains these cases" in out["changes"][0]["note"]
 
@@ -104,8 +110,10 @@ def test_short_ship_on_a_live_receipt_moves_on_hand(monkeypatch):
     out, _, inv, usage = _run(monkeypatch,
                               {"po_number": PO,
                                "lines": [{"item_key": KEY, "qty": 40}]},
-                              usage=_usage(arrival="2026-08-26T00:00:00"))
+                              usage=_usage(arrival="2026-08-26T00:00:00"),
+                              inv=_inv(qty=56.0))
     assert out["onhand_delta_cs"] == -16.0
+    assert inv[KEY]["quantity"] == 40.0
     assert usage[0]["amount"] == -40.0
     assert usage[0]["qty_adjusted_from"] == 56.0
 

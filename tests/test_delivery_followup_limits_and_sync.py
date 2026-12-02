@@ -230,8 +230,10 @@ def test_untracked_pos_from_threads_freight_and_production(tmp_path, monkeypatch
     it.save_inventory({"plain bagel 4oz [usf - houston]": {
         "name": "Plain Bagel 4oz [USF - Houston]", "warehouse": "Houston, TX",
         "distributor": "US Foods",
-        "on_order": [{"po_number": "KNOWN1", "qty": 56, "eta": day(-10)},
-                     {"po_number": "1202942", "qty": 56, "eta": day(-10)}]}})
+        "on_order": [{"po_number": "KNOWN1", "qty": 56, "eta": day(-10)}]}})
+    # the split-truck base is a Chefs Warehouse PO (all-digit numbering)
+    it.save_chefs_warehouse_pos([{"po_number": "1202942", "warehouse": "Hanover, MD",
+                                  "ordered_at": day(20), "lines": []}])
     it.save_canceled_pos({"CANCELED9": {"reason": "x"}})
     it.save_po_delivery_threads({"synced_at": now.isoformat(), "not_in_tracker": [
         {"po_number": "014511763291", "request_sent": day(3) + "T15:00:00Z",

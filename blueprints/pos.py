@@ -21,6 +21,44 @@ from inventory_tracker import (
 pos_bp = Blueprint("pos", __name__)
 
 
+def _json_body():
+    """(body dict, None) or (None, 400 response). A JSON array / string body
+    used to 500 on ``body.get``."""
+    body = request.get_json(silent=True)
+    if body is None:
+        return {}, None
+    if not isinstance(body, dict):
+        return None, (jsonify({"ok": False,
+                               "error": "request body must be a JSON object"}), 400)
+    return body, None
+
+
+def _str_field(body: dict, name: str, default: str = ""):
+    """(stripped string, None) or (None, 400 response). Numbers are accepted
+    as their text (a PO number sent as 1202942); lists / objects are not."""
+    v = body.get(name)
+    if v is None or v == "":
+        return default, None
+    if isinstance(v, bool) or not isinstance(v, (str, int)):
+        return None, (jsonify({"ok": False,
+                               "error": f"{name} must be a string"}), 400)
+    return str(v).strip(), None
+
+
+def _finite_float(v):
+    """float(v) when it is a finite number, else None (NaN / Infinity /
+    junk are refused -- they poisoned on-hand sums)."""
+    import math
+    if isinstance(v, bool):
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
+
 _ALLOWED_PO_STATUSES = {
     "open", "overdue", "in_transit", "in_production", "arrived", "cancelled",
 }
@@ -104,6 +142,8 @@ def _booked_eta(entry: dict, distributor: str) -> str:
     from datetime import timedelta
     from sync_inventory import _AUTO_ETA_DISTRIBUTORS, _po_lead_days
     from integrations.po_revision import parse_dt
+    if entry.get("reopened"):
+        return ""                           # un-rolled: waits for a real date
     if "lead_days" in entry:
         lead = int(entry.get("lead_days") or 0)
     else:                                   # legacy row without the field
@@ -184,11 +224,18 @@ def api_on_order_ship_date():
     from datetime import datetime, timedelta
     from inventory_tracker import load_inventory, save_inventory
 
-    body = request.json or {}
-    po_number = (body.get("po_number") or "").strip()
+    body, err = _json_body()
+    if err:
+        return err
+    po_number, err = _str_field(body, "po_number")
+    if err:
+        return err
     if not po_number:
         return jsonify({"ok": False, "error": "po_number required"}), 400
-    item_key = (body.get("item_key") or "").strip().lower() or None
+    item_key, err = _str_field(body, "item_key")
+    if err:
+        return err
+    item_key = item_key.lower() or None
     ship_raw = body.get("ship_date")
     arrival_raw = body.get("arrival_date")
     arrival_explicit = False
@@ -416,6 +463,12 @@ def _unroll_po(po_number: str, inv: dict, usage: list, *, now_iso: str,
             # email is recognised as a replay, not a newer revision.
             "source_received_at": e.get("source_received_at") or "",
             "source_sender":      e.get("source_sender") or "",
+            # A reopened / un-rolled PO waits for a real date: without this
+            # _booked_eta treated the entry as a legacy row and gave it
+            # ordered_at + 30 days, so clearing a ship date later rolled it
+            # straight back into on-hand.
+            "lead_days":    0,
+            "reopened":     True,
         }
         if keep_dates:
             ship = ship_iso if ship_iso is not None else (e.get("ship_date") or "")
@@ -532,11 +585,21 @@ def api_pending_reopen():
 
     Freight-verified POs are locked in the UI and never reach here.
     """
-    body = request.json or {}
-    po_number = (body.get("po_number") or "").strip()
-    source = (body.get("source") or "inventory").strip()
+    body, err = _json_body()
+    if err:
+        return err
+    po_number, err = _str_field(body, "po_number")
+    if err:
+        return err
+    source, err = _str_field(body, "source", "inventory")
+    if err:
+        return err
     if not po_number:
         return jsonify({"ok": False, "error": "po_number required"}), 400
+    # Freight-verified POs are locked in the UI; the server enforces it too.
+    locked = _freight_lock(po_number, body)
+    if locked:
+        return locked
     now_iso = datetime.now().isoformat()
 
     if source == "chefs_warehouse":
@@ -562,7 +625,10 @@ def api_pending_reopen():
     )
     inv = load_inventory()
     usage = load_usage()
-    un = _unroll_po(po_number, inv, usage, now_iso=now_iso, keep_dates=False)
+    # include_absorbed: a PO a count absorbed is just as arrived; without it
+    # Reopen on an all-absorbed PO answered "No rolled-over lines".
+    un = _unroll_po(po_number, inv, usage, now_iso=now_iso, keep_dates=False,
+                    include_absorbed=True)
     restored = un["restored_lines"]
     removed_cs = un["removed_cs"]
     delivery_status = un["delivery_reopened"]
@@ -608,11 +674,16 @@ def api_pos_absorb_pending():
         load_usage, save_inventory, save_po_delivery, save_usage,
     )
     from integrations import po_delivery as _pd
-    body = request.json or {}
-    po_number = (body.get("po_number") or "").strip()
-    count_at = (body.get("count_at") or "").strip()
-    arrived_on = (body.get("arrived_on") or "").strip()[:10]
-    reason = (body.get("reason") or "").strip()
+    body, err = _json_body()
+    if err:
+        return err
+    fields = {}
+    for f in ("po_number", "count_at", "arrived_on", "reason"):
+        fields[f], err = _str_field(body, f)
+        if err:
+            return err
+    po_number, count_at = fields["po_number"], fields["count_at"]
+    arrived_on, reason = fields["arrived_on"][:10], fields["reason"]
     dry_run = body.get("dry_run", True) is not False
     force = bool(body.get("force"))
     if not po_number or not count_at or not arrived_on:
@@ -806,12 +877,18 @@ def api_arrived_po_adjust():
     Returns a per-line breakdown naming which changes moved on-hand and which
     were record-only, so the operator is never guessing.
     """
-    body = request.json or {}
-    po_number = (body.get("po_number") or "").strip()
+    body, err = _json_body()
+    if err:
+        return err
+    po_number, err = _str_field(body, "po_number")
+    if err:
+        return err
     if not po_number:
         return jsonify({"ok": False, "error": "po_number required"}), 400
 
-    reason = (body.get("reason") or "").strip()
+    reason, err = _str_field(body, "reason")
+    if err:
+        return err
     override_freight = bool(body.get("override_freight"))
     now_iso = datetime.now().isoformat()
 
@@ -826,14 +903,22 @@ def api_arrived_po_adjust():
             return err
 
     qty_by_key = {}
-    for L in (body.get("lines") or []):
-        k = (L.get("item_key") or "").strip().lower()
+    lines_in = body.get("lines") or []
+    if not isinstance(lines_in, list):
+        return jsonify({"ok": False, "error": "lines must be a list"}), 400
+    for L in lines_in:
+        if not isinstance(L, dict):
+            return jsonify({"ok": False,
+                            "error": "every line must be an object"}), 400
+        k, err = _str_field(L, "item_key")
+        if err:
+            return err
+        k = k.lower()
         if not k:
             return jsonify({"ok": False,
                             "error": "every line needs an item_key"}), 400
-        try:
-            q = float(L.get("qty"))
-        except (TypeError, ValueError):
+        q = _finite_float(L.get("qty"))
+        if q is None:
             return jsonify({"ok": False,
                             "error": f"qty for {k} must be a number"}), 400
         if q < 0:
@@ -848,6 +933,13 @@ def api_arrived_po_adjust():
         return jsonify({"ok": False,
                         "error": "nothing to change - supply arrival_date, "
                                  "ship_date or lines"}), 400
+    if (arrival_iso or ship_iso) and not body.get("force"):
+        # Same typo guard as the ship-date editor: a wrong year moves stock
+        # across a count (or un-rolls the PO) on one keystroke.
+        why = _implausible_dates(_naive_dt(ship_iso) if ship_iso else None,
+                                 _naive_dt(arrival_iso) if arrival_iso else None)
+        if why:
+            return jsonify({"ok": False, "error": why, "needs_force": True}), 400
 
     # The freight invoice is the trusted source for a ship date, so changing a
     # verified one is deliberate and has to say why.
@@ -873,10 +965,14 @@ def api_arrived_po_adjust():
     rows = [e for e in usage
             if rollover_row_live(e)
             and _norm_po_key(e.get("po_number") or "") == key_norm]
-    if not rows:
-        return jsonify({"ok": False, "error": "No arrived lines found for this "
-                                              "PO - it may still be pending, "
-                                              "or already reopened"}), 404
+    has_absorbed = any(absorbed_row_live(e)
+                       and _norm_po_key(e.get("po_number") or "") == key_norm
+                       for e in usage)
+    _no_arrived = (jsonify({"ok": False, "error": "No arrived lines found for this "
+                                                  "PO - it may still be pending, "
+                                                  "or already reopened"}), 404)
+    if not rows and not has_absorbed:
+        return _no_arrived
 
     # A ship date after today or an arrival still ahead says the truck has
     # not landed: the PO is not "arrived with different dates", it is on
@@ -894,6 +990,7 @@ def api_arrived_po_adjust():
                                      "quantities can't be recorded. Save the "
                                      "date on its own."}), 400
         un = _unroll_po(po_number, inv, usage, now_iso=now_iso, keep_dates=True,
+                        include_absorbed=True,
                         ship_iso=ship_iso, arrival_iso=arrival_iso,
                         why=(f"PO {po_number} has not arrived "
                              f"({'arrival ' + arrival_iso[:10] if _future_arrival else 'ships ' + ship_iso[:10]})"
@@ -921,6 +1018,11 @@ def api_arrived_po_adjust():
                         for l in un["lines"]],
             "error": None if un["restored_lines"] else "No arrived lines to move",
         })
+
+    if not rows:
+        # Only absorbed lines: a count already contains them, so there is no
+        # receipt on on-hand to adjust in place.
+        return _no_arrived
 
     unknown = sorted(qty_by_key) and [
         k for k in qty_by_key
@@ -953,6 +1055,7 @@ def api_arrived_po_adjust():
 
     changes = []
     audit_rows = []
+    warnings: list = []
     onhand_delta_total = 0.0
 
     for e in rows:
@@ -1009,10 +1112,25 @@ def api_arrived_po_adjust():
             e["adjust_reason"] = reason
         e["adjusted_at"] = now_iso
 
+        clamped = False
         if item is not None and delta:
-            item["quantity"] = round(float(item.get("quantity") or 0) + delta, 4)
+            # On-hand can't go below zero (a count may already be lower than
+            # the receipt being taken back): move what is there and say so,
+            # like _unroll_po.
+            before_q = float(item.get("quantity") or 0)
+            after_q = round(max(0.0, before_q + delta), 4)
+            requested = delta
+            delta = round(after_q - before_q, 4)
+            clamped = delta - requested > 1e-9
+            item["quantity"] = after_q
             item["updated"] = now_iso
             onhand_delta_total += delta
+            if clamped:
+                msg = (f"{name}: only {-delta:g} of {-requested:g} cs were on hand "
+                       "to take back -- on-hand stopped at 0; reconcile this SKU")
+                warnings.append(msg)
+                entry["clamped_at_zero"] = True
+                entry["requested_delta"] = round(requested, 4)
             audit_rows.append({
                 "item_key": ik,
                 "item_name": name,
@@ -1021,11 +1139,15 @@ def api_arrived_po_adjust():
                 "unit": e.get("unit") or (item.get("unit") if item else "cs"),
                 "note": (f"Adjusted arrived PO {po_number}: "
                          f"{entry['note'] or 'received quantity corrected'}"
-                         + (f" ({reason})" if reason else "")),
+                         + (f" ({reason})" if reason else "")
+                         + (f" (only {-delta:g} of {-requested:g} cs were on "
+                            "hand; on-hand stopped at 0)" if clamped else "")),
                 "timestamp": now_iso,
                 "po_number": po_number,
                 "po_revision": e.get("po_revision") or "",
                 "source": "arrived-po-adjust",
+                **({"clamped_at_zero": True, "requested_amount": -requested,
+                    "warning": msg} if clamped else {}),
             })
         entry["onhand_delta"] = round(delta, 4)
         changes.append(entry)
@@ -1043,6 +1165,7 @@ def api_arrived_po_adjust():
         "onhand_delta_cs": round(onhand_delta_total, 4),
         "freight_overridden": bool(ship_iso is not None and override_freight),
         "changes": changes,
+        "warnings": warnings,
     })
 
 
@@ -1084,9 +1207,16 @@ def api_pending_set_status():
         load_status_overrides, save_status_overrides,
         load_inventory, save_inventory, load_usage, save_usage,
     )
-    body = request.json or {}
-    po_number = (body.get("po_number") or "").strip()
-    status = (body.get("status") or "").strip().lower()
+    body, err = _json_body()
+    if err:
+        return err
+    po_number, err = _str_field(body, "po_number")
+    if err:
+        return err
+    status, err = _str_field(body, "status")
+    if err:
+        return err
+    status = status.lower()
     if not po_number:
         return jsonify({"ok": False, "error": "po_number required"}), 400
     if status in ("", "auto"):
@@ -1104,6 +1234,19 @@ def api_pending_set_status():
             if why:
                 return jsonify({"ok": False, "error": why, "needs_force": True}), 400
     key = _norm_po_key(po_number)
+    pending_cs = sum(float(e.get("qty") or 0)
+                     for item in load_inventory().values()
+                     for e in (item.get("on_order") or [])
+                     if _norm_po_key(e.get("po_number") or "") == key)
+    if status == "arrived" and not arrival_iso and pending_cs > 0:
+        # A bare "Arrived" label on lines still on order said arrived on the
+        # ledger (chases stopped) while the rollover held them forever.
+        return jsonify({
+            "ok": False, "po_number": po_number, "needs_arrival_date": True,
+            "error": (f"PO {po_number} still has {pending_cs:g} cs on order; "
+                      "marking it Arrived needs the arrival date (the day the "
+                      "truck landed) so its cases move into on-hand."),
+            "pending_cs": round(pending_cs, 2)}), 400
     if status == "cancelled":
         # "Cancelled" was a label only: the PO's pending lines stayed on
         # order and still rolled into on-hand on their date. Cancelling a PO
@@ -1112,10 +1255,6 @@ def api_pending_set_status():
         # /api/admin/remove-po, which records what it removed and can be
         # undone with /api/admin/uncancel-po. Refuse here rather than leave a
         # cancelled PO that silently becomes stock.
-        pending_cs = sum(float(e.get("qty") or 0)
-                         for item in load_inventory().values()
-                         for e in (item.get("on_order") or [])
-                         if _norm_po_key(e.get("po_number") or "") == key)
         if pending_cs > 0:
             return jsonify({
                 "ok": False, "po_number": po_number,
@@ -1125,6 +1264,12 @@ def api_pending_set_status():
                           "{po_number, reason}) to remove them."),
                 "use_endpoint": "/api/admin/remove-po",
                 "pending_cs": round(pending_cs, 2)}), 400
+    if status in NOT_ARRIVED_STATUSES and _has_arrived_rows(key):
+        # Moving a freight-invoiced PO back on order contradicts the invoice:
+        # same rule as the arrived-PO editor (the UI lock is not enough).
+        locked = _freight_lock(po_number, body)
+        if locked:
+            return locked
     overrides = load_status_overrides()
     if status:
         overrides[key] = status
@@ -1134,16 +1279,27 @@ def api_pending_set_status():
     out = {"ok": True, "po_number": po_number, "key": key,
            "status": status or None}
 
-    if status in NOT_ARRIVED_STATUSES:
+    if status in NOT_ARRIVED_STATUSES or not status:
         inv = load_inventory()
         usage = load_usage()
-        label = status.replace("_", " ").title()
-        un = _unroll_po(po_number, inv, usage,
-                        now_iso=datetime.now().isoformat(), keep_dates=True,
-                        include_absorbed=True,
-                        why=f"PO {po_number} set to {label}")
-        if un["restored_lines"]:
+        now_iso = datetime.now().isoformat()
+        un = {"restored_lines": 0}
+        if status:
+            label = status.replace("_", " ").title()
+            un = _unroll_po(po_number, inv, usage, now_iso=now_iso, keep_dates=True,
+                            include_absorbed=True,
+                            why=f"PO {po_number} set to {label}"
+                                + (f" ({str(body.get('reason') or '').strip()})"
+                                   if str(body.get("reason") or "").strip() else ""))
+        # Not arrived (or back to computed): an earlier "Arrived" stamp on
+        # lines that are still on order no longer stands -- it would keep
+        # releasing the Lineage hold and roll the PO on that date.
+        cleared = _clear_status_arrival(inv, key)
+        if un["restored_lines"] or cleared:
             save_inventory_and_usage(inv, usage)
+        if cleared:
+            out["arrival_cleared_lines"] = cleared
+        if un["restored_lines"]:
             out["moved_back_on_order"] = {
                 "lines": un["restored_lines"],
                 "cs": round(sum(l["qty"] for l in un["lines"]), 2),
@@ -1153,18 +1309,29 @@ def api_pending_set_status():
                 "warnings": un.get("warnings") or [],
             }
     elif arrival_iso:
+        from datetime import timezone as _tz
+        from core.util import dock_local_day
         inv = load_inventory()
-        stamped = 0
+        stamped = confirmed = 0
+        now_utc = datetime.now(_tz.utc).isoformat()
         for item in inv.values():
+            today_dock = dock_local_day(now_utc, item.get("warehouse") or "")
             for entry in (item.get("on_order") or []):
                 if _norm_po_key(entry.get("po_number") or "") != key:
                     continue
                 entry["arrival_date"] = arrival_iso
                 entry["eta"] = arrival_iso
                 entry["arrival_source"] = "operator"
+                entry["arrival_from_status"] = True
                 # The operator says it IS here: the one operator date that
-                # releases a Lineage-tracked PO (_delivery_gate).
-                entry["arrival_confirmed"] = True
+                # releases a Lineage-tracked PO (_delivery_gate). A date still
+                # ahead at the dock is an expectation, not a receipt -- like
+                # the ship-date editor, it keeps the hold.
+                if arrival_iso[:10] <= today_dock:
+                    entry["arrival_confirmed"] = True
+                    confirmed += 1
+                else:
+                    entry.pop("arrival_confirmed", None)
                 entry.pop("rebooked_after_count", None)
                 for k in ("transit_days", "transit_basis"):
                     entry.pop(k, None)
@@ -1172,8 +1339,76 @@ def api_pending_set_status():
         if stamped:
             save_inventory(inv)
         out["arrival_stamped_lines"] = stamped
+        out["arrival_confirmed"] = bool(stamped) and confirmed == stamped
         out["arrival_date"] = arrival_iso
+        if stamped and confirmed < stamped:
+            out["note"] = ("arrival date is in the future: recorded as the "
+                           "expected arrival; the PO stays on order (and any "
+                           "Lineage hold stays) until that day")
     return jsonify(out)
+
+
+def _has_arrived_rows(key_norm: str) -> bool:
+    """Does the PO have live rollover / absorbed rows (would un-roll)?"""
+    return any((rollover_row_live(e) or absorbed_row_live(e))
+               and _norm_po_key(e.get("po_number") or "") == key_norm
+               for e in (load_usage() or []))
+
+
+def _freight_lock(po_number: str, body: dict):
+    """None when the PO is not freight-verified or the caller overrode it with
+    a reason; else the refusal response. The freight invoice says the PO
+    shipped and landed, so moving it back on order must be deliberate."""
+    if _norm_po_key(po_number) not in (_freight_ship_date_index() or {}):
+        return None
+    if not body.get("override_freight"):
+        return jsonify({
+            "ok": False, "freight_verified": True,
+            "error": "This PO is verified by a Lineage freight invoice. Re-send "
+                     "with override_freight and a reason to move it back on "
+                     "order anyway."}), 409
+    if not str(body.get("reason") or "").strip():
+        return jsonify({"ok": False,
+                        "error": "override_freight requires a reason"}), 400
+    return None
+
+
+def _clear_status_arrival(inv: dict, key_norm: str) -> int:
+    """Undo a set-status Arrived stamp on the PO's still-pending lines:
+    drop the operator arrival / confirmation and restore the booked ETA (or
+    the ship + transit estimate when a ship date is known). Returns the
+    number of lines changed. Mutates ``inv``."""
+    n = 0
+    model = None
+    for item in inv.values():
+        for entry in (item.get("on_order") or []):
+            if _norm_po_key(entry.get("po_number") or "") != key_norm:
+                continue
+            if not (entry.get("arrival_confirmed") or entry.get("arrival_from_status")):
+                continue
+            for k in ("arrival_confirmed", "arrival_from_status", "arrival_source",
+                      "transit_days", "transit_basis"):
+                entry.pop(k, None)
+            entry["arrival_date"] = ""
+            entry["eta"] = _booked_eta(entry, item.get("distributor") or "")
+            ship = (entry.get("ship_date") or "").strip()
+            if ship:
+                from integrations import lead_times as LT
+                from integrations.planning_config import transit_days_for
+                if model is None:
+                    try:
+                        from blueprints.freight import current_lead_time_model
+                        model = current_lead_time_model()["model"]
+                    except Exception as exc:  # noqa: BLE001 -- defaults apply
+                        _log_exc(exc, "lead-time model")
+                        model = {}
+                arr, tdays, tbasis = LT.estimate_arrival(
+                    ship, item.get("distributor") or "", item.get("warehouse") or "",
+                    model, transit_days_for)
+                entry.update(arrival_date=arr, eta=arr, arrival_source="ship+transit",
+                             transit_days=tdays, transit_basis=tbasis)
+            n += 1
+    return n
 
 
 @pos_bp.route("/api/chefs-warehouse/pos")
@@ -1189,8 +1424,14 @@ def api_chefs_warehouse_pos():
     POs tab fetches the default (pending only).
     """
     from inventory_tracker import load_chefs_warehouse_pos, load_canceled_pos
+    from integrations import po_delivery as _pd
     records = load_chefs_warehouse_pos()
     canceled = load_canceled_pos()
+    try:
+        from inventory_tracker import load_po_delivery
+        tracking = load_po_delivery() or {}
+    except Exception:  # noqa: BLE001 -- tracking is an overlay; never fatal
+        tracking = {}
 
     status_filter = (request.args.get("status") or "pending").lower()
     freight_idx = _freight_ship_date_index()
@@ -1210,14 +1451,25 @@ def api_chefs_warehouse_pos():
             # the truck showed up. Operator types ship_date -> the
             # ship-date endpoint stores arrival_date = ship_date + 7d,
             # and that's what flips us to "arrived" past its date.
+            #
+            # Since the ship-date endpoint learned transit times it stores the
+            # ship + transit ESTIMATE as arrival_date (arrival_source
+            # "ship+transit"); that passing is not a delivery either. Only an
+            # operator-given arrival (or a legacy record from before
+            # arrival_source existed) or Lineage's confirmed delivery flips it.
             arrival_str = (r.get("arrival_date") or "").strip()
             arrival_dt = None
             if arrival_str:
                 try:
-                    arrival_dt = datetime.fromisoformat(arrival_str)
+                    arrival_dt = _naive_dt(arrival_str)
                 except ValueError:
                     arrival_dt = None
-            if arrival_dt and arrival_dt <= now:
+            src_ok = ("arrival_source" not in r
+                      or (r.get("arrival_source") or "") == "operator")
+            trk_st = (tracking.get(_pd.norm_po(po_num)) or {}).get("status") or ""
+            if trk_st == "delivered" or (
+                    arrival_dt and arrival_dt <= now and src_ok
+                    and trk_st not in _pd.HOLD_STATUSES):
                 status = "arrived"
             else:
                 status = "pending"
@@ -1264,7 +1516,9 @@ def api_chefs_warehouse_ingest_pos():
     except Exception as exc:  # noqa: BLE001
         return jsonify({"ok": False,
                         "error": _safe_err(exc, "import")}), 500
-    body = request.json or {}
+    body, err = _json_body()
+    if err:
+        return err
     dry_run = bool(body.get("dry_run", False))
     source = str(body.get("source") or "external").strip() or "external"
     cw_pos_raw = body.get("cw_pos") or []
@@ -1294,13 +1548,19 @@ def api_chefs_warehouse_ship_date():
     from inventory_tracker import (
         load_chefs_warehouse_pos, save_chefs_warehouse_pos,
     )
-    body = request.json or {}
-    po_number = (body.get("po_number") or "").strip()
-    ship_iso = (body.get("ship_date") or "").strip()
+    body, err = _json_body()
+    if err:
+        return err
+    fields = {}
+    for f in ("po_number", "ship_date", "arrival_date"):
+        fields[f], err = _str_field(body, f)
+        if err:
+            return err
+    po_number, ship_iso = fields["po_number"], fields["ship_date"]
     if not po_number:
         return jsonify({"ok": False, "error": "po_number required"}), 400
 
-    arrival_raw = (body.get("arrival_date") or "").strip()
+    arrival_raw = fields["arrival_date"]
     if ship_iso:
         try:
             ship_dt = _naive_dt(ship_iso)
@@ -1379,9 +1639,15 @@ def api_chefs_warehouse_cancel():
         load_chefs_warehouse_pos, save_chefs_warehouse_pos,
         load_canceled_pos, save_canceled_pos,
     )
-    body = request.json or {}
-    po_number = (body.get("po_number") or "").strip()
-    reason = (body.get("reason") or "canceled by distributor").strip()
+    body, err = _json_body()
+    if err:
+        return err
+    po_number, err = _str_field(body, "po_number")
+    if err:
+        return err
+    reason, err = _str_field(body, "reason", "canceled by distributor")
+    if err:
+        return err
     if not po_number:
         return jsonify({"ok": False, "error": "po_number required"}), 400
 
@@ -1460,7 +1726,13 @@ def api_arrived_pos():
                 "ordered_at":   e.get("ordered_at") or "",
                 "eta":          "",
                 "ship_date":    e.get("ship_date") or "",
-                "arrival_date": e.get("timestamp") or "",
+                # Filled below: the max rollover trigger, else the max row
+                # timestamp. Seeding it with the first row's timestamp hid
+                # every trigger earlier than that timestamp.
+                "arrival_date": "",
+                "_trig": "",
+                "_ts": "",
+                "rolled_at":    "",
                 "total_cs":     0.0,
                 "lines":        [],
                 "status":       "arrived",
@@ -1483,10 +1755,11 @@ def api_arrived_pos():
         # rolled_at.
         trig = (e.get("arrival_date") or "").strip()
         ts = e.get("timestamp") or ""
-        if trig and trig > (g["arrival_date"] or ""):
-            g["arrival_date"] = trig
-        elif not trig and ts > (g["arrival_date"] or ""):
-            g["arrival_date"] = ts
+        if trig > g["_trig"]:
+            g["_trig"] = trig
+        if ts > g["_ts"]:
+            g["_ts"] = ts
+        g["arrival_date"] = g["_trig"] or g["_ts"]
         if ts > (g.get("rolled_at") or ""):
             g["rolled_at"] = ts
         # First non-empty distributor / warehouse wins (lines may map to
@@ -1504,6 +1777,8 @@ def api_arrived_pos():
     out = list(groups.values())
     for g in out:
         g["total_cs"] = round(g["total_cs"], 2)
+        g.pop("_trig", None)
+        g.pop("_ts", None)
 
     # Backfill missing ship dates from the Lineage freight invoices,
     # linked by PO number. Display-only enrichment — nothing is persisted.
@@ -1562,7 +1837,9 @@ def api_pos_reconcile():
     they can be reconciled.
     """
     from inventory_tracker import reconcile_po_list
-    body = request.json or {}
+    body, err = _json_body()
+    if err:
+        return err
     expected = body.get("pos") or []
     if not isinstance(expected, list):
         return jsonify({"ok": False, "error": "pos must be a list"}), 400
@@ -1604,6 +1881,40 @@ def _date_le(iso_s: str, now) -> bool:
         return False
 
 
+def _entry_would_roll(entry: dict, item: dict, tracking: dict, tracking_ok: bool,
+                      overrides: dict, now) -> bool:
+    """Would inventory_tracker._rollover_on_order promote this pending entry
+    right now? Mirrors its hold checks (Lineage hold / unreadable hold,
+    not-arrived status with no real date, re-booked after a count, no
+    trigger, trigger not yet reached at the dock). The ledger may only call
+    a still-pending PO arrived when this is true for its lines -- a passed
+    date alone said "arrived" for POs the rollover kept holding, which
+    stopped the chases and hid the po-stuck alert."""
+    from inventory_tracker import _delivery_gate, _lineage_hold_check, _rollover_trigger
+    from core.util import dock_midnight_naive
+    try:
+        if _lineage_hold_check(entry, tracking, tracking_ok) == "hold":
+            return False
+        gate, delivered_at = _delivery_gate(entry, tracking)
+    except Exception:  # noqa: BLE001 -- unknown means held
+        return False
+    if gate == "hold":
+        return False
+    if (gate != "delivered" and not (entry.get("arrival_date") or "").strip()
+            and overrides.get(_norm_po_key(entry.get("po_number") or ""))
+            in NOT_ARRIVED_STATUSES):
+        return False
+    if entry.get("rebooked_after_count") and gate != "delivered":
+        return False
+    trigger = delivered_at if (gate == "delivered" and delivered_at is not None) \
+        else _rollover_trigger(entry)
+    if trigger is None:
+        return False
+    if gate != "delivered" and (trigger.hour, trigger.minute, trigger.second) == (0, 0, 0):
+        trigger = dock_midnight_naive(trigger, item.get("warehouse") or "")
+    return trigger <= now
+
+
 def build_po_ledger() -> list:
     """Assemble one canonical record per PO across all sources. Pure read."""
     from inventory_tracker import (
@@ -1617,10 +1928,13 @@ def build_po_ledger() -> list:
     canceled = load_canceled_pos() or {}
     # Same normalised matching as sync_inventory._apply_events' canceled filter.
     canceled_norm = {_norm_po_key(k): v for k, v in canceled.items()}
+    tracking_ok = True
     try:
-        tracking = load_po_delivery() or {}
+        tracking = load_po_delivery()
+        if not isinstance(tracking, dict):
+            raise TypeError("po_delivery.json is not an object")
     except Exception:  # noqa: BLE001 -- tracking is an overlay; never fatal
-        tracking = {}
+        tracking, tracking_ok = {}, False
     try:
         from inventory_tracker import load_po_delivery_threads
         _unmatched = _unmatched_by_po(load_po_delivery_threads() or {})
@@ -1667,6 +1981,8 @@ def build_po_ledger() -> list:
             if o.get("rebooked_after_count"):
                 # Held out of on-hand until confirmed (_rollover_on_order).
                 r["rebooked_after_count"] = o["rebooked_after_count"]
+            if not _entry_would_roll(o, item, tracking, tracking_ok, overrides, now):
+                r["_held_line"] = True
 
     # 2) arrived USF/Cheney -- usage rollover rows grouped by PO
     meta = {k: {"distributor": it.get("distributor") or "",
@@ -1714,10 +2030,11 @@ def build_po_ledger() -> list:
         # delivered), the same date the count-absorption rule and
         # /api/pos/arrived/adjust evaluate; the row timestamp is only when a
         # read happened to run the rollover pass.
-        if trig and trig > g["arrival_date"]:
-            g["arrival_date"] = trig
-        elif not trig and ts > g["arrival_date"]:
-            g["arrival_date"] = ts
+        if trig > g.get("_trig", ""):
+            g["_trig"] = trig
+        if ts > g.get("_ts", ""):
+            g["_ts"] = ts
+        g["arrival_date"] = g.get("_trig") or g.get("_ts") or ""
         if ts > (g.get("rolled_at") or ""):
             g["rolled_at"] = ts
         # The rollover row carries the ship date the PO was booked with, and the
@@ -1765,6 +2082,8 @@ def build_po_ledger() -> list:
         if sm.get("arrival_date") and not r["arrival_date"]:
             r["arrival_date"] = sm["arrival_date"]
             r["_arrival_source"] = cw.get("arrival_source") or ""
+            # None = a legacy record written before arrival_source existed.
+            r["_cw_src"] = cw.get("arrival_source") if "arrival_source" in cw else None
             if cw.get("transit_days") is not None:
                 r["transit_days"] = cw.get("transit_days")
                 r["transit_basis"] = cw.get("transit_basis") or ""
@@ -1832,30 +2151,49 @@ def build_po_ledger() -> list:
         # pending. The Pending tab computes its own In Production / In Transit
         # display; this is what the planner and the ledger API read.
         _shipped = _date_le(r.get("ship_date"), now)
-        if r["_canceled"] or ov in ("cancelled", "canceled"):
+        _ov_cx = ov in ("cancelled", "canceled")
+        _cw_src = r.pop("_cw_src", None)
+        _held_line = r.pop("_held_line", False) or held
+        if r["_canceled"] and not r["_arrived"]:
             status = "canceled"
-        elif _cx is not None and r["_arrived"]:
+        elif (_cx is not None or _ov_cx or r["_canceled"]) and r["_arrived"]:
             # Canceled after part (or all) of it ARRIVED. The arrived lines are
             # real cases in on-hand -- calling the PO "canceled" said they were
             # not. Show it as arrived with only its arrived lines (remove-po
-            # dropped the pending ones) and flag the canceled remainder.
+            # dropped the pending ones) and flag the canceled remainder. The
+            # same holds for a Cancelled status set on an arrived PO.
             status = "arrived"
-            _rm = _cx.get("removed_rows") or []
+            _cxd = _cx or {}
+            _rm = _cxd.get("removed_rows") or []
             r["canceled_remainder"] = {
-                "canceled_at": _cx.get("canceled_at") or "",
-                "reason": _cx.get("reason") or "",
-                "removed_entries": _cx.get("removed_entries"),
+                "canceled_at": _cxd.get("canceled_at") or "",
+                "reason": _cxd.get("reason") or (
+                    "marked Cancelled on the Pending POs tab" if _ov_cx else ""),
+                "removed_entries": _cxd.get("removed_entries"),
                 "removed_cs": round(sum(float((x.get("entry") or {}).get("qty") or 0)
                                         for x in _rm), 2) if _rm else None,
             }
-        elif _cx is not None:
+        elif _cx is not None or _ov_cx:
             status = "canceled"
-        elif ov:
+        elif ov and not (ov == "arrived" and r["_pending"]):
+            # An "Arrived" label on a PO whose lines are still on order is not
+            # an arrival: the rollover keeps them pending (no arrival date, or
+            # a hold), so the ledger must too -- else chases stop and nothing
+            # ever flags it.
             status = ov
-        elif r["_pending"] and r["_arrived"]:
-            # Partially rolled: the pending lines are still on order.
+        elif r["_pending"] and (r["_arrived"] or _held_line
+                                or not _date_le(r.get("arrival_date"), now)):
+            # Lines the rollover still holds (Lineage hold or an unreadable
+            # one, re-booked after a count, a not-arrived status, a trigger
+            # not reached at the dock) are NOT arrived, whatever their dates
+            # say. Partially-rolled POs land here too.
             status = "in_transit" if _shipped else "pending"
-        elif r["_arrived"] or (not held and _date_le(r.get("arrival_date"), now)):
+        elif r["_arrived"] or r["_pending"] or (
+                not held and _date_le(r.get("arrival_date"), now)
+                # A Chefs Warehouse record flips only on an arrival the
+                # operator gave (or a legacy record), or Lineage's confirmed
+                # delivery -- a ship + transit estimate passing is not one.
+                and (dst == "delivered" or _cw_src is None or _cw_src == "operator")):
             status = "arrived"
         elif _shipped:
             status = "in_transit"
@@ -1963,6 +2301,9 @@ def api_ingest_cheney_810():
         invoices = None
         if request.is_json:
             body = request.get_json(silent=True) or {}
+            if not isinstance(body, dict):
+                return jsonify({"ok": False,
+                                "error": "JSON body must be an object"}), 400
             dry_run = dry_run or bool(body.get("dry_run"))
             filename = filename or str(body.get("filename") or "")[:200]
             if isinstance(body.get("invoices"), list):
@@ -2023,7 +2364,10 @@ def api_feeds_cheney_heartbeat():
     delivered anything is never called stale."""
     from core import feed_health
     body = request.get_json(silent=True) or {}
-    extra = {"files": int(body.get("files") or 0)}
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "body must be a JSON object"}), 400
+    _files = _finite_float(body.get("files"))
+    extra = {"files": int(_files) if _files is not None else 0}
     last = str(body.get("last_file_at") or "").strip()[:40]
     if last:
         extra["last_file_at"] = last
