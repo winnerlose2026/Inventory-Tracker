@@ -112,9 +112,11 @@ def test_plausible_counts_near_the_code_range_still_apply():
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
         it, sync = _setup_temp_inventory(Path(td))
         _seed(it)
-        for qty in (1, 60, 417, 1149, 1190):
+        for i, qty in enumerate((1, 60, 417, 1149, 1190), start=1):
+            # Dated: an undated on_hand is refused outright (review 2026-12).
             sync._apply_events(
                 [_on_hand(qty, "Plain", "Ocala, FL",
+                          count_date=f"2026-08-0{i}T12:00:00",
                           source_id="cheney-xlsx:wk.xlsx#1")], dry_run=False)
             assert it._load(it.INVENTORY_FILE)[KEY_PLAIN_OCALA]["quantity"] == qty, qty
 

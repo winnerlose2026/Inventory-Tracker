@@ -991,6 +991,38 @@ def _case_units(unit) -> bool:
     return str(unit or "cs").strip().lower() in ("cs", "case", "cases", "ca")
 
 
+_EACH_UNITS = ("each", "ea", "eaches", "unit", "units", "pc", "pcs")
+
+
+def _event_in_case_units(evt, item: dict):
+    """(event, error). Converts an each-denominated quantity to cases for a
+    SKU tracked in cases, using the event's case size, else the SKU's.
+
+    The parsers hand back eaches unchanged when a file has no case size
+    (normalize_to_cases -> (qty, "each")) and this path used to ignore
+    evt.item.unit, so 600 eaches became 600 cases. An each figure with no
+    known case size, or any other non-case unit (lb, oz), is refused."""
+    unit = str(getattr(evt.item, "unit", None) or "").strip().lower()
+    if not unit or _case_units(unit) or not _case_units(item.get("unit")):
+        return evt, ""
+    qty = evt.item.quantity
+    if unit in _EACH_UNITS:
+        size = evt.item.case_size or item.get("case_size")
+        try:
+            size = float(size or 0)
+        except (TypeError, ValueError):
+            size = 0.0
+        if size > 0:
+            from dataclasses import replace as _dc_replace
+            new_item = _dc_replace(evt.item, quantity=round(float(qty or 0) / size, 2),
+                                   unit="cs")
+            return _dc_replace(evt, item=new_item), ""
+        return evt, (f"{evt.event_type} {qty!r} is in eaches and no case size "
+                     f"is known to convert it to cases")
+    return evt, (f"{evt.event_type} {qty!r} is in {unit!r}, not cases; the "
+                 f"SKU is tracked in cases")
+
+
 def _onhand_bound_violation(amount, item: dict) -> str:
     """Why an on-hand figure cannot be a real count, or "" when it can."""
     try:
@@ -1159,6 +1191,17 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
         )
         return
     item = inv[key]
+    if evt.event_type in ("on_hand", "restock", "usage"):
+        evt, _unit_err = _event_in_case_units(evt, item)
+        if _unit_err:
+            report.setdefault("rejected", []).append(
+                f"{item['name']}: {_unit_err} - refused "
+                f"(source: {getattr(evt, 'source_message_id', '') or '?'})")
+            _report_issue(
+                report,
+                f"unit-rejected:{key}:{getattr(evt, 'source_message_id', '') or '?'}",
+                report["rejected"][-1], "error")
+            return
     old_qty = item["quantity"]
     amount = evt.item.quantity
     po_num = getattr(evt, "po_number", "") or ""
@@ -1224,6 +1267,24 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
         return
 
     if evt.event_type == "on_hand":
+        # An undated count is refused. The count date anchors everything
+        # below: without it last_count_at was stamped with the ingest time
+        # and _receipts_after_count / _movement_after_count saw no date, so
+        # the figure overwrote on-hand and silently erased every delivery and
+        # movement since the count was really taken. Every ingest path dates
+        # its counts (report date, workbook, email sent time); one that does
+        # not is a parser gap to fix, not a count to trust.
+        if not str(getattr(evt, "count_date", "") or "").strip():
+            report.setdefault("rejected", []).append(
+                f"{item['name']}: on_hand {amount!r} has no count date - "
+                f"refused, the previous count stands "
+                f"(source: {getattr(evt, 'source_message_id', '') or '?'})"
+            )
+            _report_issue(
+                report,
+                f"onhand-undated:{key}:{getattr(evt, 'source_message_id', '') or '?'}",
+                report["rejected"][-1], "error")
+            return
         # Bounds first (they also catch NaN / infinity, which the mfg-code
         # check below cannot round).
         _why = _onhand_bound_violation(amount, item)
