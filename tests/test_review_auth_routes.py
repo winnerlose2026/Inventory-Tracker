@@ -138,8 +138,10 @@ def test_migrate_units_snapshots_and_audits(client):
     assert list((it.DATA_DIR / "backups").glob("inventory-*-pre-migrate-units.json"))
     audit = it._read_json(it.INVENTORY_AUDIT_FILE, [])
     rows = [a for a in audit if a.get("source") == "admin-migrate-units"]
-    assert {a["name"] for a in rows} == {"A", "B"}
+    # B is already in cases: left alone (no re-rounding 1.5 -> 2, no audit row)
+    assert {a["name"] for a in rows} == {"A"}
     assert it.load_inventory()["a"]["quantity"] == 2
+    assert it.load_inventory()["b"]["quantity"] == 1.5
 
 
 # --- 10. mailbox-image routes need full access -------------------------------
