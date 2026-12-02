@@ -74,6 +74,7 @@ log.propagate = False
 UTC = pytz.utc
 
 _scheduler: BackgroundScheduler | None = None
+_started_at = None     # UTC datetime start_scheduler() last started one
 
 
 def _self_base_url() -> str:
@@ -188,10 +189,12 @@ def _run_forecast_decrement() -> None:
     """Take today's usage off stock, and fill any of the last 7 UTC days the
     burn never ran for (service down at 05:05, a failed run).
 
-    A past day is filled only when it has NO burn rows at all (asked with a
-    dry run first), and only for warehouses whose SKUs have not been counted
-    on or after that day: a count is the truth as of its own date, so burning
-    a day the count already covers would take the cases off twice.
+    Decided per warehouse (asked with a dry run first): a past day is filled
+    for a warehouse that has NO burn rows for that day -- one warehouse
+    burned by hand no longer stops the rest from being filled -- and whose
+    SKUs have not been counted on or after that day: a count is the truth
+    as of its own date, so burning a day the count already covers would take
+    the cases off twice.
     """
     from datetime import datetime, timedelta, timezone
     path = "/api/forecast/decrement-daily"
@@ -208,13 +211,22 @@ def _run_forecast_decrement() -> None:
         if not (200 <= status < 300) or not isinstance(res, dict):
             notes.append(f"{day}: could not check")
             continue
-        if res.get("skipped_existing") or not res.get("applied"):
+        applied = res.get("applied") or []
+        if not applied:
             continue                       # burned already, or nothing to burn
         if inv is None:
             _st, inv = _request("GET", "/api/inventory")
             if not isinstance(inv, list):
                 notes.append("backfill skipped: inventory unreadable")
                 break
+        name_wh = {(i.get("name") or ""): (i.get("warehouse") or "")
+                   for i in inv if isinstance(i, dict)}
+        skipped = res.get("skipped_existing") or []
+        if any(n not in name_wh for n in skipped):
+            # A burn row we cannot place: leave the whole day alone.
+            notes.append(f"{day}: partly burned, warehouse unknown")
+            continue
+        burned_whs = {name_wh[n] for n in skipped}
         by_wh: dict = {}
         for item in inv:
             if float(item.get("weekly_usage") or 0) <= 0:
@@ -222,9 +234,13 @@ def _run_forecast_decrement() -> None:
             wh = item.get("warehouse") or ""
             counted_since = (item.get("last_count_at") or "")[:10] >= day
             by_wh[wh] = by_wh.get(wh, False) or counted_since
+        # Warehouses the dry run would burn (every usage warehouse when the
+        # endpoint does not say).
+        would = ({a.get("warehouse") or "" for a in applied}
+                 if all("warehouse" in a for a in applied) else set(by_wh))
         done = 0
         for wh, counted_since in sorted(by_wh.items()):
-            if not wh or counted_since:
+            if not wh or counted_since or wh in burned_whs or wh not in would:
                 continue
             st2, r2 = _post(path, payload={"date": day, "warehouse_prefix": wh})
             if 200 <= st2 < 300 and isinstance(r2, dict):
@@ -302,8 +318,15 @@ def _run_backup() -> None:
     # only a call that never produced an answer is recorded from here.
     status, res = _post("/api/admin/backup/run", timeout=300,
                         payload={"label": "hourly"})
-    if status and not isinstance(res, dict):
-        _record("backup", False, f"HTTP {status}")
+    # The endpoint answers 200 / 500 / 507 with make_snapshot()'s {"ok": ...}
+    # and has then recorded the feed. Anything else -- no connection at all
+    # (status 0: service down, no token, timeout), a 401/403/404, a page
+    # that is not JSON -- never reached it and used to be recorded nowhere.
+    reached = (status in (200, 500, 507) and isinstance(res, dict)
+               and "ok" in res)
+    if not reached:
+        _record("backup", False,
+                f"HTTP {status}" if status else "backup endpoint not reached")
 
 
 def _run_watchdog() -> None:
@@ -311,8 +334,12 @@ def _run_watchdog() -> None:
     watchdog records its own feed; this only notes a run that never got
     there."""
     status, _res = _post("/api/watchdog/run", timeout=300)
-    if status and not (200 <= status < 300):
-        _record("watchdog", False, f"HTTP {status}")
+    if not (200 <= status < 300):
+        # status 0 = the call never connected (or no token); that used to be
+        # recorded nowhere, so a watchdog that could not run looked fine
+        # until its feed went stale.
+        _record("watchdog", False,
+                f"HTTP {status}" if status else "watchdog endpoint not reached")
 
 
 def _heartbeat() -> None:
@@ -324,24 +351,52 @@ def _heartbeat() -> None:
         _issue("scheduler-no-token", None)
 
 
-# feed -> (runner, hours after which a missed run is made up at start-up,
-#          run at start-up even if it has never run before?)
+# feed -> (runner, its scheduled UTC fire times as (hour or None = every
+#          hour, minute), run at start-up even if it has never run before?)
+# Keep in step with the CronTriggers in start_scheduler().
 _CATCH_UP = (
-    ("backup", _run_backup, 1.25, True),
-    ("forecast-burn", _run_forecast_decrement, 25, True),
-    ("graph-renew", _run_graph_renew, 25, False),
-    ("production-scan", _run_production_scan, 25, False),
-    ("toast-nightly", _run_toast_nightly, 25, False),
+    ("backup", _run_backup, ((None, 20),), True),
+    ("forecast-burn", _run_forecast_decrement, ((5, 5),), True),
+    ("graph-renew", _run_graph_renew, ((9, 0), (21, 0)), False),
+    ("production-scan", _run_production_scan, ((23, 30),), False),
+    ("toast-nightly", _run_toast_nightly, ((8, 15),), False),
 )
 
+# How long after start-up the catch-up pass runs (see start_scheduler).
+CATCH_UP_DELAY_S = 90
 
-def _catch_up(now=None) -> list:
+
+def _last_fire(now, fires):
+    """The most recent scheduled fire time at or before `now` (UTC)."""
+    from datetime import timedelta
+    best = None
+    for hour, minute in fires:
+        if hour is None:
+            cand = now.replace(minute=minute, second=0, microsecond=0)
+            if cand > now:
+                cand -= timedelta(hours=1)
+        else:
+            cand = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            if cand > now:
+                cand -= timedelta(days=1)
+        if best is None or cand > best:
+            best = cand
+    return best
+
+
+def _catch_up(now=None, started=None) -> list:
     """Run once shortly after start: APScheduler keeps its jobs in memory, so
     a run that fell while the service was down or deploying was simply lost.
-    Re-runs each job whose last success is older than its period. Returns the
-    feeds it ran."""
+
+    A job is due when its last success is older than its most recent
+    scheduled fire time and that fire time fell before this scheduler
+    started (a later one was this scheduler's own to run). It used to wait
+    for a whole period (25 h for a daily job): a deploy over 05:05 skipped
+    the day's burn whenever the previous burn was under 25 h old. Returns
+    the feeds it ran."""
     from datetime import datetime, timedelta, timezone
     now = now or datetime.now(timezone.utc)
+    started = started or _started_at or (now - timedelta(seconds=CATCH_UP_DELAY_S))
     try:
         from core import feed_health
         feeds = feed_health.snapshot().get("feeds") or {}
@@ -349,15 +404,20 @@ def _catch_up(now=None) -> list:
         log.error("catch-up: feed health unreadable: %s", type(exc).__name__)
         return []
     ran = []
-    for feed, runner, hours, even_if_never in _CATCH_UP:
+    for feed, runner, fires, even_if_never in _CATCH_UP:
         last_ok = (feeds.get(feed) or {}).get("last_ok") or ""
+        fire = _last_fire(now, fires)
         due = False
-        if not last_ok:
+        if fire is not None and fire >= started:
+            due = False                    # fell while we were up: ours
+        elif not last_ok:
             due = even_if_never
         else:
             try:
                 dt = datetime.fromisoformat(last_ok.replace("Z", "+00:00"))
-                due = (now - dt) > timedelta(hours=hours)
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                due = fire is not None and dt < fire
             except ValueError:
                 due = even_if_never
         if not due:
@@ -383,6 +443,9 @@ def start_scheduler() -> BackgroundScheduler | None:
     if _scheduler is not None:
         return _scheduler
 
+    global _started_at
+    from datetime import datetime as _datetime
+    _started_at = _datetime.now(UTC)
     sched = BackgroundScheduler(timezone=UTC)
     # Forecast decrement — was Render cron "5 5 * * *" (daily 05:05 UTC).
     sched.add_job(
@@ -480,8 +543,8 @@ def start_scheduler() -> BackgroundScheduler | None:
     from datetime import datetime, timedelta
     sched.add_job(
         _catch_up,
-        DateTrigger(run_date=datetime.now(UTC) + timedelta(seconds=90),
-                    timezone=UTC),
+        DateTrigger(run_date=datetime.now(UTC)
+                    + timedelta(seconds=CATCH_UP_DELAY_S), timezone=UTC),
         id="catch-up-once",
         max_instances=1,
         misfire_grace_time=600,
