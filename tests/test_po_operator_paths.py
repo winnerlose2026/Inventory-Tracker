@@ -54,7 +54,11 @@ def env(tmp_path: Path, monkeypatch):
 
 
 def _day(n):
-    return (datetime.now() + timedelta(days=n)).date().isoformat()
+    # The docks' calendar day, not the server clock's: Render runs in UTC, so
+    # after ~7pm Eastern the server's "today" is already tomorrow at the dock.
+    from zoneinfo import ZoneInfo
+    return (datetime.now(ZoneInfo("America/New_York"))
+            + timedelta(days=n)).date().isoformat()
 
 
 def _book(sync, po, qty=56, order_day=None, received_day=None):

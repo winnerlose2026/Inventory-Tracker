@@ -32,12 +32,15 @@ needs_node = pytest.mark.skipif(not NODE, reason="node not installed")
 @pytest.fixture
 def client(monkeypatch):
     """A logged-in browser session (index.html and /static/ are gated)."""
-    monkeypatch.setenv("SESSION_REQUIRE_PWV", "off")
+    monkeypatch.setenv("INVENTORY_USERNAMES", "jd")
+    monkeypatch.setenv("INVENTORY_PASSWORD", "pw")
     import app as app_module
+    from core import auth
     app_module.app.config["TESTING"] = True
     c = app_module.app.test_client()
     with c.session_transaction() as sess:
         sess["user"] = "jd"
+        sess["pwv"] = auth.password_version()
     return c
 
 
