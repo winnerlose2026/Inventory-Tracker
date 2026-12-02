@@ -540,6 +540,9 @@ def _json_loads(txt):
 #: else is scanned: sheets filed by an Outlook rule into a sub-folder (or
 #: dragged out of the Inbox) used to be invisible to the catch-up scan.
 _SCAN_EXCLUDED_FOLDERS = ("sentitems", "drafts", "deleteditems")
+# Also left out when they resolve (the webhook skips them too); a failed
+# lookup of one of these does not fall back to Inbox-only.
+_SCAN_EXCLUDED_OPTIONAL = ("junkemail", "outbox")
 
 
 def _excluded_folder_ids(client, token, user_q: str) -> "set | None":
@@ -547,15 +550,20 @@ def _excluded_folder_ids(client, token, user_q: str) -> "set | None":
     lookup fails (the caller then scans the Inbox only, as before)."""
     from integrations.email_scanner import GRAPH_BASE
     ids = set()
-    for name in _SCAN_EXCLUDED_FOLDERS:
+    for name in _SCAN_EXCLUDED_FOLDERS + _SCAN_EXCLUDED_OPTIONAL:
+        required = name in _SCAN_EXCLUDED_FOLDERS
         try:
             raw, _ = client._graph_get(
                 f"{GRAPH_BASE}/users/{user_q}/mailFolders/{name}?$select=id", token)
             fid = (_json_loads(raw.decode("utf-8")) or {}).get("id")
         except Exception as exc:  # noqa: BLE001
+            if not required:
+                continue
             _log_exc(exc, f"production scan folder {name}")
             return None
         if not fid:
+            if not required:
+                continue
             return None
         ids.add(fid)
     return ids
@@ -722,11 +730,14 @@ def api_production_scan():
                 # Production" (case-flex). Any hhbagels.com From used to do.
                 if "daily production" not in subject.lower():
                     continue
+                # Folder first, as the webhook does: JD's own sent copy, a
+                # draft, deleted mail or junk is not inbound and must not
+                # raise production-sender-refused.
+                if excluded and (m.get("parentFolderId") or "") in excluded:
+                    continue
                 if not production_sender_allowed(sender):
                     raise_production_sender_refused(sender, subject,
                                                     "production scan")
-                    continue
-                if excluded and (m.get("parentFolderId") or "") in excluded:
                     continue
                 qualifying_count += 1
                 msg_id = m.get("internetMessageId") or m.get("id") or ""
