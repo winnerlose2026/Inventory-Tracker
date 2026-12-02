@@ -1774,6 +1774,28 @@ def api_forecast_backfill_historical():
     })
 
 
+def _parse_when(s, *, end_of_day: bool = False):
+    """(UTC datetime, the date as written) for an ISO date or datetime, or
+    None. A bare date is that day's start, or its last instant with
+    ``end_of_day``; a naive datetime is taken as UTC."""
+    from datetime import datetime, time as _time_t, timezone
+    s = str(s or "").strip()
+    if not s:
+        return None
+    try:
+        if len(s) == 10:
+            d = datetime.strptime(s, "%Y-%m-%d").date()
+            t = _time_t.max if end_of_day else _time_t.min
+            return datetime.combine(d, t, tzinfo=timezone.utc), d
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    local_date = dt.date()
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc), local_date
+
+
 @reporting_bp.route("/api/forecast/true-up", methods=["POST"])
 @with_data_lock
 def api_forecast_true_up():
@@ -1797,8 +1819,13 @@ def api_forecast_true_up():
     If actual_used <= 0 we skip the positive entry (vendor reports more
     than expected — that's a count correction, not a consumption event).
 
-    Quantity is set to reported_qty in inventory.json so the dashboard
-    matches the vendor's number.
+    The window is bounded by ``reported_at`` (parsed to UTC; a bare date
+    means the end of that day): only forecast burns with forecast_date <=
+    the snapshot's date are reversed. Movement booked AFTER the snapshot
+    (burns, uses, arrivals) is kept and carried forward, so the quantity
+    becomes reported_qty - consumed_after + arrivals_after rather than the
+    snapshot itself. A snapshot older than the SKU's latest vendor truth
+    is skipped.
 
     Body:
       warehouse     str    label that matches inventory items' `warehouse`
@@ -1815,16 +1842,27 @@ def api_forecast_true_up():
         _variety_from_name,
     )
 
-    body = request.json or {}
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "body must be a JSON object"}), 400
     warehouse = (body.get("warehouse") or "").strip()
     if not warehouse:
         return jsonify({"ok": False, "error": "warehouse required"}), 400
     items_in = body.get("items") or []
     if not isinstance(items_in, list) or not items_in:
         return jsonify({"ok": False, "error": "items must be a non-empty list"}), 400
-    reported_at = (body.get("reported_at") or "").strip()
+    for i, payload in enumerate(items_in):
+        if not isinstance(payload, dict):
+            return jsonify({"ok": False, "index": i,
+                            "error": f"items[{i}] must be an object"}), 400
+    reported_at = str(body.get("reported_at") or "").strip()
     if not reported_at:
         reported_at = datetime.now(timezone.utc).isoformat()
+    rep_when = _parse_when(reported_at, end_of_day=True)
+    if rep_when is None:
+        return jsonify({"ok": False,
+                        "error": "reported_at must be an ISO date or datetime"}), 400
+    rep_dt, rep_date = rep_when
     dry_run = bool(body.get("dry_run"))
 
     inv = load_inventory()
@@ -1860,32 +1898,64 @@ def api_forecast_true_up():
             skipped.append({"name": name, "reason": f"warehouse mismatch ({item.get('warehouse')})"})
             continue
 
-        # Find last vendor-truth timestamp for this SKU (exclusive lower
-        # bound for the reconciliation window). Empty string = no prior
-        # truth, so window is "all history".
-        prior_truth_ts = ""
+        # Last vendor truth BEFORE this snapshot (exclusive lower bound of
+        # the window). None = no prior truth, so the window is all history.
+        # Judged by when the truth was AS OF (its reported_at), not when it
+        # was posted, and compared as datetimes.
+        prior_truth = None        # (dt, date, raw)
+        later_truth = False
         for _idx, e in by_key.get(key, []):
-            if e.get("source") != "vendor-truth":
+            if e.get("source") != "vendor-truth" or e.get("reversed"):
                 continue
-            if e.get("reversed"):
+            raw = e.get("reported_at") or e.get("timestamp") or ""
+            w = _parse_when(raw, end_of_day=True)
+            if w is None:
                 continue
-            ts = e.get("timestamp") or ""
-            if ts > prior_truth_ts:
-                prior_truth_ts = ts
+            if w[0] > rep_dt:
+                later_truth = True
+            elif prior_truth is None or w[0] > prior_truth[0]:
+                prior_truth = (w[0], w[1], raw)
+        if later_truth:
+            skipped.append({"name": name,
+                            "reason": "a later vendor truth is already booked"})
+            continue
+        prior_truth_ts = prior_truth[2] if prior_truth else ""
 
-        arrivals_since = 0.0       # sum of negative amounts (restocks)
-        forecast_burned = 0.0      # positive forecast-daily not reversed
+        arrivals_since = 0.0       # restocks inside the window
+        forecast_burned = 0.0      # forecast-daily inside the window, not reversed
+        consumed_after = 0.0       # burns / uses booked after the snapshot
+        arrivals_after = 0.0       # restocks after the snapshot
         reverse_indices: list[int] = []
         for idx, e in by_key.get(key, []):
-            if e.get("reversed"):
-                continue
-            ts = e.get("timestamp") or ""
-            if prior_truth_ts and ts <= prior_truth_ts:
+            if e.get("reversed") or e.get("source") == "vendor-truth":
                 continue
             amt = float(e.get("amount") or 0)
+            is_burn = e.get("source") == "forecast-daily"
+            if is_burn and e.get("forecast_date"):
+                # A burn is FOR a business day: compare days.
+                w = _parse_when(e.get("forecast_date"), end_of_day=True)
+                if w is None:
+                    continue
+                d = w[1]
+                after = d > rep_date
+                before = prior_truth is not None and d <= prior_truth[1]
+            else:
+                w = _parse_when(e.get("timestamp") or "")
+                if w is None:
+                    continue
+                after = w[0] > rep_dt
+                before = prior_truth is not None and w[0] <= prior_truth[0]
+            if before:
+                continue
+            if after:
+                if amt < 0:
+                    arrivals_after += -amt
+                elif amt > 0:
+                    consumed_after += amt
+                continue
             if amt < 0:
                 arrivals_since += -amt
-            elif amt > 0 and e.get("source") == "forecast-daily":
+            elif amt > 0 and is_burn:
                 forecast_burned += amt
                 reverse_indices.append(idx)
             # Positive non-forecast entries (manual /api/use, prior
@@ -1893,9 +1963,13 @@ def api_forecast_true_up():
             # consumption the operator already booked.
 
         cur_qty = float(item.get("quantity") or 0)
-        prior_truth_qty = cur_qty + forecast_burned - arrivals_since
+        # On-hand as booked at the snapshot = live qty with the movement
+        # after it undone.
+        at_snapshot = cur_qty + consumed_after - arrivals_after
+        prior_truth_qty = at_snapshot + forecast_burned - arrivals_since
         actual_used = prior_truth_qty + arrivals_since - reported_qty
         actual_used = round(actual_used, 4)
+        new_qty = round(reported_qty - consumed_after + arrivals_after, 4)
 
         entry_record = {
             "name": name,
@@ -1906,8 +1980,10 @@ def api_forecast_true_up():
             "forecast_burned_reversed": round(forecast_burned, 4),
             "reported_qty": reported_qty,
             "actual_used": actual_used,
+            "consumed_after_snapshot": round(consumed_after, 4),
+            "arrivals_after_snapshot": round(arrivals_after, 4),
             "old_quantity": cur_qty,
-            "new_quantity": reported_qty,
+            "new_quantity": new_qty,
         }
         reconciled.append(entry_record)
 
@@ -1940,7 +2016,7 @@ def api_forecast_true_up():
                 truth_entry["variety"] = v
             usage.append(truth_entry)
 
-        item["quantity"] = reported_qty
+        item["quantity"] = new_qty
         item["updated"] = now_iso
         item["last_synced"] = now_iso
         item["last_synced_from"] = "vendor-truth"
