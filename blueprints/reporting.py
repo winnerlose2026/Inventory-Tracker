@@ -4,6 +4,7 @@ PLH (productivity vs labor-hours), bakery sales, the forecast endpoints
 report-status pages, and the xlsx export. Extracted from app.py (refactor —
 see docs/REFACTOR_PLAN.md). Shared helpers come from core/."""
 import io
+import re
 import time as _time
 from datetime import datetime, timedelta
 
@@ -276,6 +277,21 @@ def _merge_toast_pull(new_rows: list, ok_pairs, fetched_at: str, final_before: s
     return len(new_rows or [])
 
 
+_GUID_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def _is_guid(s: str) -> bool:
+    """A Toast restaurant GUID, as opposed to a location name. "Upper-West"
+    or "Fulton Market - FiDi" contain a '-' but are names."""
+    return bool(_GUID_RE.match(s or ""))
+
+
+#: Upper bounds for /api/report/toast-sales query params.
+_TOAST_SALES_MAX_BUCKETS = 26
+_TOAST_SALES_MAX_TOP_N = 100
+
+
 @reporting_bp.route("/api/report/toast-sales")
 def api_report_toast_sales():
     """Top-selling items aggregated by week or month, optionally by
@@ -303,6 +319,9 @@ def api_report_toast_sales():
         top_n = int(args.get("top_n") or 10)
     except (TypeError, ValueError):
         top_n = 10
+    # Bounded: buckets=100000 used to load the whole ~170k-row store.
+    buckets = max(1, min(buckets, _TOAST_SALES_MAX_BUCKETS))
+    top_n = max(1, min(top_n, _TOAST_SALES_MAX_TOP_N))
     location_q = (args.get("location") or "").strip()
     # Anchor date — the Report page's Prev/Next/Today buttons and the
     # date picker all set this to a single YYYY-MM-DD. When present we
@@ -355,7 +374,7 @@ def api_report_toast_sales():
         one. Otherwise returns every active retail location."""
         from inventory_tracker import TOAST_RETAIL_LOCATIONS
         if loc_q:
-            if "-" in loc_q or len(loc_q) == 36:
+            if _is_guid(loc_q):
                 for L in TOAST_RETAIL_LOCATIONS:
                     if L["restaurant_guid"] == loc_q:
                         return [(L["restaurant_guid"], L["location"])]
@@ -494,7 +513,8 @@ def api_report_toast_sales():
         try:
             _w_start, _w_end = _bucket_range(end_date_q)
         except ValueError:
-            _w_start = _w_end = ""
+            return jsonify({"ok": False,
+                            "error": "end_date must be YYYY-MM-DD"}), 400
     else:
         # "The most recent N buckets that have data": find the Nth newest
         # bucket from the distinct dates alone, then load from its start.
@@ -507,6 +527,10 @@ def api_report_toast_sales():
                 if len(_seen) > buckets:
                     break
                 _w_start = _bk if period == "week" else _bk + "-01"
+    if not _w_start:
+        # Never an unbounded read: no dates at all -> the last N buckets.
+        _w_start = (business_today()
+                    - _td(days=buckets * (7 if period == "week" else 31))).isoformat()
     rows = load_sales(since=_w_start, until=_w_end) or []
     fetch_meta = {"rows_fetched": 0, "fetch_error": None, "fetched_at": None,
                   "live": bool(live_q), "requested": 0, "failed": 0}
@@ -527,7 +551,7 @@ def api_report_toast_sales():
     # Apply the location filter (after the live fetch so newly-pulled
     # rows are visible).
     if location_q:
-        if "-" in location_q or len(location_q) == 36:
+        if _is_guid(location_q):
             rows = [r for r in rows if r.get("restaurant_guid") == location_q]
         else:
             q = location_q.lower()
@@ -566,7 +590,7 @@ def api_report_toast_sales():
             "net":        0.0,
             "guid_count": 0,
         })
-        agg["qty"]        += int(r.get("qty") or 0)
+        agg["qty"]        += float(r.get("qty") or 0)   # fractional (by-weight) qty kept
         agg["gross"]      += float(r.get("gross") or 0)
         agg["net"]        += float(r.get("net") or 0)
         agg["guid_count"] += 1  # informational; not used in render
@@ -589,6 +613,8 @@ def api_report_toast_sales():
         items.sort(key=lambda x: x["gross"], reverse=True)
         total = sum(x["gross"] for x in items) or 1
         for it in items:
+            q = round(it["qty"], 2)
+            it["qty"] = int(q) if q == int(q) else q
             it["mix_pct"] = round(100 * it["gross"] / total, 2)
             it["gross"]   = round(it["gross"], 2)
             it["net"]     = round(it["net"], 2)
@@ -1028,6 +1054,13 @@ def api_report_plh():
     prod  = load_production()
     labor = load_labor()
     bsales = load_bakery_sales()
+    # A canceled PO's bake earns no revenue: keep it out of $PLH (its cases
+    # are reported per bucket as canceled_cs).
+    from integrations.production_store import _norm as _po_norm, canceled_po_keys
+    try:
+        canceled = canceled_po_keys()
+    except Exception:  # noqa: BLE001 -- never break the chart over this
+        canceled = set()
 
     # For week/month grain, anchor the view at the most recent POPULATED
     # period instead of "today." If the current week or month hasn't been
@@ -1052,6 +1085,7 @@ def api_report_plh():
         bucket = {
             "key": key, "label": label, "start": start, "end": end,
             "total_cs": 0,
+            "canceled_cs": 0,                   # baked for a canceled PO; not in revenue
             "revenue_dollars": 0.0,            # cs * case price (production-side)
             "by_distributor": {},
             "labor_hours": 0.0,
@@ -1065,6 +1099,10 @@ def api_report_plh():
         }
         for r in prod:
             if not _date_in_range(r.get("production_date") or "", start, end):
+                continue
+            if _po_norm(r.get("po_number") or "") in canceled:
+                bucket["canceled_cs"] += sum(int(L.get("cs_count") or 0)
+                                             for L in (r.get("lines") or []))
                 continue
             dist = r.get("distributor") or ""
             price = _case_price_for(dist)
@@ -1143,6 +1181,66 @@ def api_report_plh():
         "labor_rate_default": LABOR_RATE_DEFAULT,
         "buckets":          out,
     })
+
+
+def _num_ok(v, *, allow_none_like=()) -> bool:
+    if v is None or v == "" or v in allow_none_like:
+        return True
+    if isinstance(v, bool):
+        return False
+    try:
+        float(v)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def _labor_entries_error(incoming):
+    """None, or (index, message) for the first entry _ingest_labor would
+    choke on. Checked BEFORE anything is merged, so a bad entry is a 400
+    and never a half-applied ingest."""
+    if not isinstance(incoming, list):
+        return (None, "entries must be a list")
+    for i, e in enumerate(incoming):
+        if not isinstance(e, dict):
+            return (i, "entry must be an object")
+        if e.get("date") is not None and not isinstance(e.get("date"), str):
+            return (i, "date must be a string")
+        for f in ("hours", "dollars"):
+            if not _num_ok(e.get(f)):
+                return (i, f"{f} must be a number")
+    return None
+
+
+def _bakery_sales_entries_error(incoming):
+    """Like _labor_entries_error, for _ingest_bakery_sales."""
+    if not isinstance(incoming, list):
+        return (None, "entries must be a list")
+    for i, e in enumerate(incoming):
+        if not isinstance(e, dict):
+            return (i, "entry must be an object")
+        for f in ("week_start", "week_end"):
+            if e.get(f) is not None and not isinstance(e.get(f), str):
+                return (i, f"{f} must be a string")
+        ch = e.get("channels")
+        if ch is not None and not isinstance(ch, dict):
+            return (i, "channels must be an object")
+        for k, v in (ch or {}).items():
+            if not _num_ok(v):
+                return (i, f"channels.{k} must be a number")
+        if not _num_ok(e.get("total")):
+            return (i, "total must be a number")
+        if not _num_ok(e.get("splh"), allow_none_like=("#DIV/0!",)):
+            return (i, "splh must be a number")
+    return None
+
+
+def _entries_400(err):
+    idx, msg = err
+    out = {"ok": False, "error": msg if idx is None else f"entries[{idx}]: {msg}"}
+    if idx is not None:
+        out["index"] = idx
+    return jsonify(out), 400
 
 
 def _ingest_labor(incoming: list, replace: bool) -> dict:
@@ -1230,11 +1328,16 @@ def api_admin_labor_ingest():
     or manual entry can use this same endpoint. Load -> merge -> save runs
     under data_lock (two overlapping ingests used to lose one).
     """
-    body = request.json or {}
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "body must be a JSON object"}), 400
     incoming = body.get("entries") or []
     replace = bool(body.get("replace", False))
     if not incoming:
         return jsonify({"ok": False, "error": "entries required"}), 400
+    err = _labor_entries_error(incoming)
+    if err:
+        return _entries_400(err)
     return jsonify(_ingest_labor(incoming, replace))
 
 
@@ -1259,11 +1362,16 @@ def api_admin_bakery_sales_ingest():
                 (week_start, source) keeping the new entry.
     Runs under data_lock.
     """
-    body = request.json or {}
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "body must be a JSON object"}), 400
     incoming = body.get("entries") or []
     replace = bool(body.get("replace", False))
     if not incoming:
         return jsonify({"ok": False, "error": "entries required"}), 400
+    err = _bakery_sales_entries_error(incoming)
+    if err:
+        return _entries_400(err)
     return jsonify(_ingest_bakery_sales(incoming, replace))
 
 
@@ -1406,6 +1514,10 @@ def api_admin_bakery_workbook_upload():
     if not weeks:
         return _fail("No week with sales or labor was found in this workbook, "
                      "so nothing was changed.")
+    bad = _labor_entries_error(labor or []) or _bakery_sales_entries_error(weeks)
+    if bad:     # checked before the lock: never a half-saved labor/sales pair
+        return _fail(f"The workbook has a row that could not be read "
+                     f"(row {bad[0]}: {bad[1]}), so nothing was changed.")
     try:
         with data_lock():
             stored = [w for w in (load_bakery_sales() or [])
@@ -1759,6 +1871,28 @@ def api_forecast_backfill_historical():
     })
 
 
+def _parse_when(s, *, end_of_day: bool = False):
+    """(UTC datetime, the date as written) for an ISO date or datetime, or
+    None. A bare date is that day's start, or its last instant with
+    ``end_of_day``; a naive datetime is taken as UTC."""
+    from datetime import datetime, time as _time_t, timezone
+    s = str(s or "").strip()
+    if not s:
+        return None
+    try:
+        if len(s) == 10:
+            d = datetime.strptime(s, "%Y-%m-%d").date()
+            t = _time_t.max if end_of_day else _time_t.min
+            return datetime.combine(d, t, tzinfo=timezone.utc), d
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    local_date = dt.date()
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc), local_date
+
+
 @reporting_bp.route("/api/forecast/true-up", methods=["POST"])
 @with_data_lock
 def api_forecast_true_up():
@@ -1782,8 +1916,13 @@ def api_forecast_true_up():
     If actual_used <= 0 we skip the positive entry (vendor reports more
     than expected — that's a count correction, not a consumption event).
 
-    Quantity is set to reported_qty in inventory.json so the dashboard
-    matches the vendor's number.
+    The window is bounded by ``reported_at`` (parsed to UTC; a bare date
+    means the end of that day): only forecast burns with forecast_date <=
+    the snapshot's date are reversed. Movement booked AFTER the snapshot
+    (burns, uses, arrivals) is kept and carried forward, so the quantity
+    becomes reported_qty - consumed_after + arrivals_after rather than the
+    snapshot itself. A snapshot older than the SKU's latest vendor truth
+    is skipped.
 
     Body:
       warehouse     str    label that matches inventory items' `warehouse`
@@ -1800,16 +1939,27 @@ def api_forecast_true_up():
         _variety_from_name,
     )
 
-    body = request.json or {}
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "body must be a JSON object"}), 400
     warehouse = (body.get("warehouse") or "").strip()
     if not warehouse:
         return jsonify({"ok": False, "error": "warehouse required"}), 400
     items_in = body.get("items") or []
     if not isinstance(items_in, list) or not items_in:
         return jsonify({"ok": False, "error": "items must be a non-empty list"}), 400
-    reported_at = (body.get("reported_at") or "").strip()
+    for i, payload in enumerate(items_in):
+        if not isinstance(payload, dict):
+            return jsonify({"ok": False, "index": i,
+                            "error": f"items[{i}] must be an object"}), 400
+    reported_at = str(body.get("reported_at") or "").strip()
     if not reported_at:
         reported_at = datetime.now(timezone.utc).isoformat()
+    rep_when = _parse_when(reported_at, end_of_day=True)
+    if rep_when is None:
+        return jsonify({"ok": False,
+                        "error": "reported_at must be an ISO date or datetime"}), 400
+    rep_dt, rep_date = rep_when
     dry_run = bool(body.get("dry_run"))
 
     inv = load_inventory()
@@ -1845,32 +1995,64 @@ def api_forecast_true_up():
             skipped.append({"name": name, "reason": f"warehouse mismatch ({item.get('warehouse')})"})
             continue
 
-        # Find last vendor-truth timestamp for this SKU (exclusive lower
-        # bound for the reconciliation window). Empty string = no prior
-        # truth, so window is "all history".
-        prior_truth_ts = ""
+        # Last vendor truth BEFORE this snapshot (exclusive lower bound of
+        # the window). None = no prior truth, so the window is all history.
+        # Judged by when the truth was AS OF (its reported_at), not when it
+        # was posted, and compared as datetimes.
+        prior_truth = None        # (dt, date, raw)
+        later_truth = False
         for _idx, e in by_key.get(key, []):
-            if e.get("source") != "vendor-truth":
+            if e.get("source") != "vendor-truth" or e.get("reversed"):
                 continue
-            if e.get("reversed"):
+            raw = e.get("reported_at") or e.get("timestamp") or ""
+            w = _parse_when(raw, end_of_day=True)
+            if w is None:
                 continue
-            ts = e.get("timestamp") or ""
-            if ts > prior_truth_ts:
-                prior_truth_ts = ts
+            if w[0] > rep_dt:
+                later_truth = True
+            elif prior_truth is None or w[0] > prior_truth[0]:
+                prior_truth = (w[0], w[1], raw)
+        if later_truth:
+            skipped.append({"name": name,
+                            "reason": "a later vendor truth is already booked"})
+            continue
+        prior_truth_ts = prior_truth[2] if prior_truth else ""
 
-        arrivals_since = 0.0       # sum of negative amounts (restocks)
-        forecast_burned = 0.0      # positive forecast-daily not reversed
+        arrivals_since = 0.0       # restocks inside the window
+        forecast_burned = 0.0      # forecast-daily inside the window, not reversed
+        consumed_after = 0.0       # burns / uses booked after the snapshot
+        arrivals_after = 0.0       # restocks after the snapshot
         reverse_indices: list[int] = []
         for idx, e in by_key.get(key, []):
-            if e.get("reversed"):
-                continue
-            ts = e.get("timestamp") or ""
-            if prior_truth_ts and ts <= prior_truth_ts:
+            if e.get("reversed") or e.get("source") == "vendor-truth":
                 continue
             amt = float(e.get("amount") or 0)
+            is_burn = e.get("source") == "forecast-daily"
+            if is_burn and e.get("forecast_date"):
+                # A burn is FOR a business day: compare days.
+                w = _parse_when(e.get("forecast_date"), end_of_day=True)
+                if w is None:
+                    continue
+                d = w[1]
+                after = d > rep_date
+                before = prior_truth is not None and d <= prior_truth[1]
+            else:
+                w = _parse_when(e.get("timestamp") or "")
+                if w is None:
+                    continue
+                after = w[0] > rep_dt
+                before = prior_truth is not None and w[0] <= prior_truth[0]
+            if before:
+                continue
+            if after:
+                if amt < 0:
+                    arrivals_after += -amt
+                elif amt > 0:
+                    consumed_after += amt
+                continue
             if amt < 0:
                 arrivals_since += -amt
-            elif amt > 0 and e.get("source") == "forecast-daily":
+            elif amt > 0 and is_burn:
                 forecast_burned += amt
                 reverse_indices.append(idx)
             # Positive non-forecast entries (manual /api/use, prior
@@ -1878,9 +2060,13 @@ def api_forecast_true_up():
             # consumption the operator already booked.
 
         cur_qty = float(item.get("quantity") or 0)
-        prior_truth_qty = cur_qty + forecast_burned - arrivals_since
+        # On-hand as booked at the snapshot = live qty with the movement
+        # after it undone.
+        at_snapshot = cur_qty + consumed_after - arrivals_after
+        prior_truth_qty = at_snapshot + forecast_burned - arrivals_since
         actual_used = prior_truth_qty + arrivals_since - reported_qty
         actual_used = round(actual_used, 4)
+        new_qty = round(reported_qty - consumed_after + arrivals_after, 4)
 
         entry_record = {
             "name": name,
@@ -1891,8 +2077,10 @@ def api_forecast_true_up():
             "forecast_burned_reversed": round(forecast_burned, 4),
             "reported_qty": reported_qty,
             "actual_used": actual_used,
+            "consumed_after_snapshot": round(consumed_after, 4),
+            "arrivals_after_snapshot": round(arrivals_after, 4),
             "old_quantity": cur_qty,
-            "new_quantity": reported_qty,
+            "new_quantity": new_qty,
         }
         reconciled.append(entry_record)
 
@@ -1925,7 +2113,7 @@ def api_forecast_true_up():
                 truth_entry["variety"] = v
             usage.append(truth_entry)
 
-        item["quantity"] = reported_qty
+        item["quantity"] = new_qty
         item["updated"] = now_iso
         item["last_synced"] = now_iso
         item["last_synced_from"] = "vendor-truth"

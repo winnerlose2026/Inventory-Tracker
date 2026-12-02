@@ -307,7 +307,7 @@ def test_batch_timeout_bounds_the_call_and_reports_failed_pairs(monkeypatch):
     import threading, time as _t
     gate = threading.Event()
 
-    def slow(guid, date, name=""):
+    def slow(guid, date, name="", stop=None):
         if guid == "slow":
             gate.wait(5)
             return []

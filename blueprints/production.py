@@ -124,8 +124,17 @@ def api_production_summary():
           { "key": "2026-W19", "start": "2026-05-04", "end": "2026-05-10",
             "total_cs": 1232,
             "by_distributor": {"Cheney Brothers": 224, "US Foods": 1008, ...},
-            "by_variety": {"Plain": 176, "Everything": 184, ...}
+            "by_variety": {"Plain": 176, "Everything": 184, ...},
+            "header_total_cs": 1240,       # what the sheets' headers printed
+            "header_mismatches": 1         # sheets whose header != line sum
           }, ...
+        ]
+      }
+
+    total_cs, by_distributor and by_variety all add the sheets' LINES, so
+    the three always reconcile; the printed header totals are reported
+    separately (a header that disagrees means a line was dropped or
+    mis-keyed -- see the record's own warning).
         ]
       }
     """
@@ -162,19 +171,27 @@ def api_production_summary():
 
     def _blank(key, start, end):
         return {"key": key, "start": start, "end": end,
-                "total_cs": 0, "by_distributor": {}, "by_variety": {}}
+                "total_cs": 0, "by_distributor": {}, "by_variety": {},
+                "header_total_cs": 0, "header_mismatches": 0}
 
     for r in records:
         key, start, end = bucket_key(r.get("production_date") or "")
         if not key:
             continue
         b = buckets.setdefault(key, _blank(key, start, end))
-        b["total_cs"] += int(r.get("total_cases") or 0)
-        d = r.get("distributor") or "Unassigned"
-        b["by_distributor"][d] = b["by_distributor"].get(d, 0) + int(r.get("total_cases") or 0)
+        line_total = 0
         for line in (r.get("lines") or []):
             v = line.get("variety") or "Unknown"
-            b["by_variety"][v] = b["by_variety"].get(v, 0) + int(line.get("cs_count") or 0)
+            cs = int(line.get("cs_count") or 0)
+            line_total += cs
+            b["by_variety"][v] = b["by_variety"].get(v, 0) + cs
+        b["total_cs"] += line_total
+        d = r.get("distributor") or "Unassigned"
+        b["by_distributor"][d] = b["by_distributor"].get(d, 0) + line_total
+        header = int(r.get("total_cases") or 0)
+        b["header_total_cs"] += header
+        if header and header != line_total:
+            b["header_mismatches"] += 1
 
     # "This week" must be THIS week. buckets[0] used to be the last period
     # that HAD data, so ten weeks without a sheet still showed a healthy
@@ -319,7 +336,12 @@ def api_production_ingest():
         record_from_sheet, store_parsed, synth_message_id,
     )
 
-    body = request.json or {}
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "body must be a JSON object"}), 400
+    for f in ("pdf_b64", "subject", "sender", "message_id", "received_at", "ocr_text"):
+        if body.get(f) is not None and not isinstance(body.get(f), str):
+            return jsonify({"ok": False, "error": f"{f} must be a string"}), 400
     pdf_b64 = body.get("pdf_b64") or ""
     if not pdf_b64:
         return jsonify({"ok": False, "error": "pdf_b64 required"}), 400
@@ -861,16 +883,22 @@ def api_admin_production_renormalize_varieties():
     historical records (which kept their original best-effort variety
     label) get aggregated into the canonical buckets. Lines whose
     canonical changes also have their lot_number re-paired against
-    the updated variety so the Distributors / Traceability tabs stay
-    consistent.
+    the updated variety (a lot whose H&H mfg code -- its first 4 digits,
+    HH_MFG_CODE_TO_VARIETY -- maps to the new variety, taken from the
+    sheet's own lots) so the Distributors / Traceability tabs stay
+    consistent. A line left without a matching lot is marked
+    ``lot_unpaired`` rather than keeping another variety's lot.
 
     Body: { dry_run: bool }
     """
     from inventory_tracker import load_production, save_production
+    from integrations.hh_mfg_codes import HH_MFG_CODE_TO_VARIETY
     from integrations.production_pdf_parser import (
-        _normalize_variety, is_non_item_label, split_assorted,
+        ASSORTED_SPLIT, _normalize_variety, is_non_item_label, split_assorted,
     )
-    body = request.json or {}
+    body = request.get_json(silent=True) or {}
+    if not isinstance(body, dict):
+        return jsonify({"ok": False, "error": "body must be a JSON object"}), 400
     dry_run = bool(body.get("dry_run", False))
     records = load_production()
     changed_lines = 0
@@ -878,11 +906,26 @@ def api_admin_production_renormalize_varieties():
     dropped_footer_lines = 0
     dropped_footer_cases = 0.0
     expanded_assorted = 0
+    repaired_lots = 0
+    unpaired_lots = 0
     samples = []
+
+    def _lot_variety(lot):
+        return HH_MFG_CODE_TO_VARIETY.get(str(lot or "")[:4]) if lot else None
+
+    def _split_rank(v):
+        try:
+            return ASSORTED_SPLIT.index(v)
+        except ValueError:
+            return None
+
     for r in records:
         any_changed = False
         record_dropped_footer = False
         new_lines = []
+        #: lines whose variety changed and need their lot re-paired,
+        #: keyed by id(); real lines are paired before derived ones.
+        needs_lot: dict = {}
 
         # DERIVED lines (today: the assorted split) are re-derived as a GROUP
         # from their shared original, never re-resolved individually.
@@ -894,28 +937,52 @@ def api_admin_production_renormalize_varieties():
         # Re-splitting the group's own total instead is idempotent AND
         # self-healing: it reproduces the same split whether the lines are
         # intact or collapsed.
-        derived_groups: dict = {}
+        #
+        # A group is ONE original sheet row: a contiguous run of lines with
+        # the same derived_from whose split varieties appear in
+        # ASSORTED_SPLIT order. Two "ASSORTED" rows on one sheet are two
+        # groups (keying on derived_from alone merged them into one).
+        derived_groups: list = []
+        cur, cur_src, cur_rank = None, None, -1
         for L in r.get("lines") or []:
             src = L.get("derived_from")
-            if src:
-                derived_groups.setdefault(src, []).append(L)
-        for src, group in derived_groups.items():
+            if not src:
+                cur = None
+                continue
+            rank = _split_rank(L.get("variety"))
+            if (cur is None or src != cur_src
+                    or (rank is not None and rank <= cur_rank)):
+                cur, cur_src, cur_rank = [], src, -1
+                derived_groups.append((src, cur))
+            cur.append(L)
+            if rank is not None:
+                cur_rank = rank
+        for src, group in derived_groups:
             total = int(sum(float(x.get("cs_count") or 0) for x in group))
-            rebuilt = [
-                {**group[0], "variety": v, "cs_count": part,
-                 "raw_variety": group[0].get("raw_variety") or src,
-                 "derived_from": src}
-                for v, part in split_assorted(total) if part
-            ]
             before = [(x.get("variety"), x.get("cs_count")) for x in group]
-            after = [(x.get("variety"), x.get("cs_count")) for x in rebuilt]
-            if before != after:
-                changed_lines += len(rebuilt)
-                any_changed = True
-                if len(samples) < 30:
-                    samples.append({"raw": src, "old": before[:2],
-                                    "new": f"re-split {total} cs",
-                                    "po": r.get("po_number") or ""})
+            after = [(v, part) for v, part in split_assorted(total) if part]
+            if before == after:
+                new_lines.extend(group)      # untouched: keeps every lot
+                continue
+            own = {}
+            for x in group:
+                own.setdefault(x.get("variety"), x)
+            rebuilt = []
+            for v, part in after:
+                mine = own.get(v)
+                line = {**(mine or group[0]), "variety": v, "cs_count": part,
+                        "raw_variety": group[0].get("raw_variety") or src,
+                        "derived_from": src}
+                if mine is None or _lot_variety(line.get("lot_number")) not in (None, v):
+                    line["lot_number"] = ""
+                    needs_lot[id(line)] = (line, True)
+                rebuilt.append(line)
+            changed_lines += len(rebuilt)
+            any_changed = True
+            if len(samples) < 30:
+                samples.append({"raw": src, "old": before[:2],
+                                "new": f"re-split {total} cs",
+                                "po": r.get("po_number") or ""})
             new_lines.extend(rebuilt)
 
         for L in r.get("lines") or []:
@@ -947,9 +1014,13 @@ def api_admin_production_renormalize_varieties():
                 for v, part in split_assorted(cs):
                     if not part:
                         continue
-                    new_lines.append({**L, "variety": v, "cs_count": part,
-                                      "raw_variety": raw_v,
-                                      "derived_from": raw_v.strip().upper()})
+                    share = {**L, "variety": v, "cs_count": part,
+                             "raw_variety": raw_v,
+                             "derived_from": raw_v.strip().upper()}
+                    if _lot_variety(share.get("lot_number")) != v:
+                        share["lot_number"] = ""
+                        needs_lot[id(share)] = (share, True)
+                    new_lines.append(share)
                 expanded_assorted += 1
                 changed_lines += 1
                 any_changed = True
@@ -972,7 +1043,41 @@ def api_admin_production_renormalize_varieties():
                 L["variety"] = new_can
                 changed_lines += 1
                 any_changed = True
+                if _lot_variety(L.get("lot_number")) != new_can:
+                    needs_lot[id(L)] = (L, False)
             new_lines.append(L)
+
+        # Re-pair lots for lines whose variety changed, from the sheet's own
+        # lots (``sheet_lots``, stored since this fix; older records fall
+        # back to the lots already on their lines). Real lines claim first,
+        # as at ingest (parse_production_text).
+        if needs_lot:
+            pool = list(r.get("sheet_lots") or []) or [
+                x.get("lot_number") for x in (r.get("lines") or [])
+                if x.get("lot_number")]
+            for derived_pass in (False, True):
+                for line, is_derived in list(needs_lot.values()):
+                    if is_derived != derived_pass:
+                        continue
+                    want = line.get("variety")
+                    claimed = {x.get("lot_number") for x in new_lines
+                               if x is not line and x.get("lot_number")}
+                    pick = next((lot for lot in pool
+                                 if lot not in claimed
+                                 and _lot_variety(lot) == want), "")
+                    if pick:
+                        if pick != line.get("lot_number"):
+                            repaired_lots += 1
+                        line["lot_number"] = pick
+                        line.pop("lot_unpaired", None)
+                    else:
+                        if line.get("lot_number"):
+                            repaired_lots += 1     # another variety's lot
+                        line["lot_number"] = ""
+                        if not is_derived:
+                            line["lot_unpaired"] = True
+                            unpaired_lots += 1
+                    any_changed = True
 
         # Re-resolve the STORED unmapped list on every record, changed or
         # not. It is a snapshot taken at ingest, so a record whose lines were
@@ -1010,6 +1115,8 @@ def api_admin_production_renormalize_varieties():
         "assorted_lines_expanded": expanded_assorted,
         "footer_lines_dropped": dropped_footer_lines,
         "footer_cases_removed": round(dropped_footer_cases, 2),
+        "lots_repaired": repaired_lots,
+        "lines_without_lot": unpaired_lots,
         "samples": samples,
     })
 
