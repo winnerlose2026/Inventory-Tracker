@@ -27,7 +27,7 @@ STOCK_TEXTS = ["Item #", "Description", "Brand", "Pack", "Size", "UOM", "Stock"]
 # _patch() rebinds module globals, so keep the originals to restore in tests
 # that exercise the real token reconstruction (otherwise a stub leaks across).
 _REAL = {n: getattr(C, n) for n in ("_cell_rows", "_extract_pngs",
-                                    "_ocr_page", "_ocr_rows", "_engine",
+                                    "_ocr_page", "_engine",
                                     "_det_tokens", "_read_strip")}
 
 
@@ -41,7 +41,6 @@ def _patch(rows, texts=None):
     C._cell_rows = lambda b: DATE_ROW
     C._extract_pngs = lambda b: [b"png"]
     C._ocr_page = lambda png: (rows, list(texts if texts is not None else STOCK_TEXTS))
-    C._ocr_rows = lambda png: rows
 
 
 def test_full_facility_maps_by_item_number():
@@ -56,7 +55,8 @@ def test_full_facility_maps_by_item_number():
     expected = {HH_MFG_CODE_TO_VARIETY[CHENEY_ITEM_NO_TO_MFG[i]] for i in items}
     assert got == expected and len(events) == 12, (got, warn)
     assert warn == [] and notes == [], (warn, notes)
-    assert all(e["count_date"] == "2026-06-27" for e in events)
+    # on_hand is a live snapshot: never stamped with the usage-period end
+    assert all("count_date" not in e for e in events)
 
 
 def test_item_number_wins_over_noisy_description():
@@ -167,7 +167,12 @@ def test_ocr_rows_prefers_stock_over_mfg_code_column():
         # (box, text, score); x centres ascending = left-to-right columns
         def box(x):
             return [[x, 10], [x + 8, 10], [x + 8, 20], [x, 20]]
-        toks = [(box(10), "BAGEL EGG PARBAKED", 0.99),
+        def hbox(x):
+            return [[x, -20], [x + 30, -20], [x + 30, -10], [x, -10]]
+        toks = [(hbox(10), "Description", 0.99), (hbox(200), "Pack", 0.99),
+                (hbox(300), "Item #", 0.99), (hbox(400), "UOM", 0.99),
+                (hbox(495), "Stock", 0.99),
+                (box(10), "BAGEL EGG PARBAKED", 0.99),
                 (box(200), "1:60 CT", 0.99),
                 (box(300), "10153047", 0.99),
                 (box(400), "1184", 0.99),

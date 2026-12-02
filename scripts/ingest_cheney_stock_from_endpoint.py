@@ -97,7 +97,8 @@ def main(argv=None):
             img = base64.b64decode(f["image_b64"])
         except Exception as exc:
             print(f"\n=== {wh} ===\n   ERROR decoding image: {exc}"); blocked = True; continue
-        events, warnings, notes = ocr.events_from_image(img, wh, cd, source="cheney-stock-endpoint")
+        events, warnings, notes = ocr.events_from_image(img, wh, cd, source="cheney-stock-endpoint",
+                                                     sent_at=f.get("received", ""))
         low = [e for e in events if e.get("_min_score", 1.0) < a.min_score]
         print(f"\n=== {wh}  (count_date={cd or '?'}, {len(events)} rows) ===")
         for e in sorted(events, key=lambda z: z["item"]["variety"]):
