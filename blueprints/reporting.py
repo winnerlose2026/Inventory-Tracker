@@ -1054,6 +1054,13 @@ def api_report_plh():
     prod  = load_production()
     labor = load_labor()
     bsales = load_bakery_sales()
+    # A canceled PO's bake earns no revenue: keep it out of $PLH (its cases
+    # are reported per bucket as canceled_cs).
+    from integrations.production_store import _norm as _po_norm, canceled_po_keys
+    try:
+        canceled = canceled_po_keys()
+    except Exception:  # noqa: BLE001 -- never break the chart over this
+        canceled = set()
 
     # For week/month grain, anchor the view at the most recent POPULATED
     # period instead of "today." If the current week or month hasn't been
@@ -1078,6 +1085,7 @@ def api_report_plh():
         bucket = {
             "key": key, "label": label, "start": start, "end": end,
             "total_cs": 0,
+            "canceled_cs": 0,                   # baked for a canceled PO; not in revenue
             "revenue_dollars": 0.0,            # cs * case price (production-side)
             "by_distributor": {},
             "labor_hours": 0.0,
@@ -1091,6 +1099,10 @@ def api_report_plh():
         }
         for r in prod:
             if not _date_in_range(r.get("production_date") or "", start, end):
+                continue
+            if _po_norm(r.get("po_number") or "") in canceled:
+                bucket["canceled_cs"] += sum(int(L.get("cs_count") or 0)
+                                             for L in (r.get("lines") or []))
                 continue
             dist = r.get("distributor") or ""
             price = _case_price_for(dist)
