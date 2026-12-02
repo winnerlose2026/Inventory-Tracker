@@ -276,6 +276,11 @@ def _merge_toast_pull(new_rows: list, ok_pairs, fetched_at: str, final_before: s
     return len(new_rows or [])
 
 
+#: Upper bounds for /api/report/toast-sales query params.
+_TOAST_SALES_MAX_BUCKETS = 26
+_TOAST_SALES_MAX_TOP_N = 100
+
+
 @reporting_bp.route("/api/report/toast-sales")
 def api_report_toast_sales():
     """Top-selling items aggregated by week or month, optionally by
@@ -303,6 +308,9 @@ def api_report_toast_sales():
         top_n = int(args.get("top_n") or 10)
     except (TypeError, ValueError):
         top_n = 10
+    # Bounded: buckets=100000 used to load the whole ~170k-row store.
+    buckets = max(1, min(buckets, _TOAST_SALES_MAX_BUCKETS))
+    top_n = max(1, min(top_n, _TOAST_SALES_MAX_TOP_N))
     location_q = (args.get("location") or "").strip()
     # Anchor date — the Report page's Prev/Next/Today buttons and the
     # date picker all set this to a single YYYY-MM-DD. When present we
@@ -494,7 +502,8 @@ def api_report_toast_sales():
         try:
             _w_start, _w_end = _bucket_range(end_date_q)
         except ValueError:
-            _w_start = _w_end = ""
+            return jsonify({"ok": False,
+                            "error": "end_date must be YYYY-MM-DD"}), 400
     else:
         # "The most recent N buckets that have data": find the Nth newest
         # bucket from the distinct dates alone, then load from its start.
@@ -507,6 +516,10 @@ def api_report_toast_sales():
                 if len(_seen) > buckets:
                     break
                 _w_start = _bk if period == "week" else _bk + "-01"
+    if not _w_start:
+        # Never an unbounded read: no dates at all -> the last N buckets.
+        _w_start = (business_today()
+                    - _td(days=buckets * (7 if period == "week" else 31))).isoformat()
     rows = load_sales(since=_w_start, until=_w_end) or []
     fetch_meta = {"rows_fetched": 0, "fetch_error": None, "fetched_at": None,
                   "live": bool(live_q), "requested": 0, "failed": 0}
@@ -566,7 +579,7 @@ def api_report_toast_sales():
             "net":        0.0,
             "guid_count": 0,
         })
-        agg["qty"]        += int(r.get("qty") or 0)
+        agg["qty"]        += float(r.get("qty") or 0)   # fractional (by-weight) qty kept
         agg["gross"]      += float(r.get("gross") or 0)
         agg["net"]        += float(r.get("net") or 0)
         agg["guid_count"] += 1  # informational; not used in render
@@ -589,6 +602,8 @@ def api_report_toast_sales():
         items.sort(key=lambda x: x["gross"], reverse=True)
         total = sum(x["gross"] for x in items) or 1
         for it in items:
+            q = round(it["qty"], 2)
+            it["qty"] = int(q) if q == int(q) else q
             it["mix_pct"] = round(100 * it["gross"] / total, 2)
             it["gross"]   = round(it["gross"], 2)
             it["net"]     = round(it["net"], 2)
