@@ -2214,6 +2214,8 @@ def _print_report(reports: list[dict], dry_run: bool):
         if r["status"] == "not_configured":
             print(f"    {r['error']}")
             continue
+        if r.get("error"):
+            print(f"    error     : {r['error']}")
         print(f"    fetched   : {r['fetched']}")
         print(f"    updated   : {r['updated']}")
         print(f"    unchanged : {r['unchanged']}")
@@ -2221,9 +2223,16 @@ def _print_report(reports: list[dict], dry_run: bool):
         for u in r["unmatched"]:
             print(f"      - {u}")
         for c in r["changes"][:20]:
-            sign = "+" if c["delta"] >= 0 else ""
-            print(f"      {c['name']:<48} {c['old_quantity']:>7.1f} -> "
-                  f"{c['new_quantity']:>7.1f}  ({sign}{c['delta']})")
+            # Email reports mix quantity changes with PO / CW-PO rows that
+            # carry no name/old/new/delta -- print what each row has.
+            delta = c.get("delta")
+            if not isinstance(delta, (int, float)) or c.get("name") is None:
+                label = c.get("name") or c.get("po_number") or "?"
+                print(f"      {str(label):<48} {c.get('event_type', '')}")
+                continue
+            sign = "+" if delta >= 0 else ""
+            print(f"      {c['name']:<48} {float(c.get('old_quantity') or 0):>7.1f} -> "
+                  f"{float(c.get('new_quantity') or 0):>7.1f}  ({sign}{delta})")
         if len(r["changes"]) > 20:
             print(f"      ... and {len(r['changes']) - 20} more")
     print()
@@ -2251,4 +2260,9 @@ def main():
         reports.extend(sync_all(clients, dry_run=dry_run))
         # Always offer email as an optional pass; it's silent when unconfigured.
         if "--with-email" in args:
-            report
+            reports.append(scan_email(dry_run=dry_run))
+    _print_report(reports, dry_run)
+
+
+if __name__ == "__main__":
+    main()
