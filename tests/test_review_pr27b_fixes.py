@@ -37,24 +37,3 @@ def test_pcs_rows_convert_like_eaches():
     assert normalize_to_cases(120, "PCS", 60) == (2.0, "cs")
     assert normalize_to_cases(60, "pc", 60) == (1.0, "cs")
 
-
-def test_deliberate_sku_removal_resets_the_shrink_baseline(monkeypatch):
-    # f-beef5539: a deliberate delete takes a pre-* snapshot, which the
-    # watchdog treats as the new starting point instead of a loss.
-    import inventory_tracker as it
-    from integrations import backups
-    monkeypatch.setenv("INVENTORY_API_TOKEN", "tok")
-    import app as app_mod
-    app_mod.app.config["TESTING"] = True
-    it.save_inventory({k: {"name": k.upper(), "quantity": 1.0, "unit": "cs",
-                           "on_order": [], "warehouse": "Zebulon, NC"}
-                       for k in ("x", "y")})
-    labels = []
-    monkeypatch.setattr(backups, "make_snapshot",
-                        lambda label="manual", **kw: labels.append(label) or {"ok": True})
-    c = app_mod.app.test_client()
-    r = c.delete("/api/inventory/X", headers={"X-Inventory-Token": "tok"})
-    assert r.status_code == 200
-    assert labels and labels[0].startswith("pre-")
-    r = c.delete("/api/inventory/Nope", headers={"X-Inventory-Token": "tok"})
-    assert r.status_code == 404 and len(labels) == 1

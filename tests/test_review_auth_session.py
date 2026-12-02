@@ -148,7 +148,7 @@ def test_old_failures_are_pruned(client):
     assert list(st["ips"]) == ["203.0.113.7"]
 
 
-def test_global_cap_slows_failures_but_never_blocks_a_correct_login(client, monkeypatch):
+def test_global_cap_refuses_failures_but_never_blocks_a_correct_login(client, monkeypatch):
     # PR27 review (f-e5c15f95): the global cap used to refuse even correct
     # credentials from every IP -- a lockout anyone could renew.
     monkeypatch.setattr(app_mod, "_LOGIN_GLOBAL_MAX", 5)

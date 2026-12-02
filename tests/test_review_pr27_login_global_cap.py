@@ -1,5 +1,6 @@
-"""The global login cap slows FAILED attempts and alerts, but never refuses
-correct credentials (f-e5c15f95)."""
+"""The global login cap refuses FAILED attempts with 429 (no sleep in the
+request thread) and alerts, but never refuses correct credentials
+(f-e5c15f95, f-b27f00ed)."""
 import threading
 
 import pytest
@@ -87,3 +88,12 @@ def test_concurrent_failures_are_all_recorded(client, monkeypatch):
     [t.join() for t in ts]
     got = app_mod._throttle_update(lambda st, now: (len(st["ips"]["192.0.2.77"]), False))
     assert got == 50
+
+
+def test_alert_text_does_not_claim_a_slowdown(monkeypatch):
+    # f-40db078a: failures are refused, not slowed; the alert must say so.
+    seen = []
+    from core import feed_health as fh
+    monkeypatch.setattr(fh, "raise_issue", lambda k, msg, sev="warn": seen.append(msg))
+    app_mod._login_global_alert("raise")
+    assert seen and "NOT slowed" in seen[0] and "being slowed" not in seen[0]

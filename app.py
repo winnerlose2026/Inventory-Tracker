@@ -522,8 +522,10 @@ def _login_global_alert(action) -> None:
                 _LOGIN_GLOBAL_ISSUE,
                 f"{_LOGIN_GLOBAL_MAX}+ failed logins from all IPs in the last "
                 f"{_LOGIN_WINDOW_S // 60} min -- someone may be guessing the "
-                f"shared password. Failed attempts are being slowed; correct "
-                f"logins still work.", "warn")
+                f"shared password. Failed attempts are refused (429) but NOT "
+                f"slowed -- only the per-IP lock limits the guess rate, so "
+                f"consider rotating INVENTORY_PASSWORD. Correct logins still "
+                f"work.", "warn")
         elif action == "clear":
             _fh.clear_issue(_LOGIN_GLOBAL_ISSUE)
     except Exception as exc:  # noqa: BLE001
