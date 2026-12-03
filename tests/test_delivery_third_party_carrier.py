@@ -111,7 +111,8 @@ def test_followup_asks_lineage_for_the_final_word(monkeypatch):
     [email] = [e for e in out["emails"] if e.get("po_numbers")]
     assert email["conversation_id"] == "conv1"          # the Lineage thread, not Bozel's
     assert email["asks"]["393072B2"] == "confirm_final"
-    assert "Bozel reports it delivered 10/15" in store["sent"][0]["body"]
+    body = store["sent"][0]["body"]
+    assert "Bozel shows PO 393072B2" in body and "delivered 10/15" in body
 
 
 def test_old_delivered_records_count_as_final():
