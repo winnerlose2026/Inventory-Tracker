@@ -1546,12 +1546,14 @@ def api_delivery_send_followups():
 
     Everything about the email is decided here, not by the caller: who is due
     (po_delivery.chase_due), the recipients (FOLLOWUP_TO / FOLLOWUP_CC), the
-    wording (ASK_TEXT), and the thread (the NEWEST Quote and Schedule thread
+    wording (followup_body), and the thread (the NEWEST Quote and Schedule thread
     listing the PO, from the last sync). Guards: the sync must be fresh
     (SYNC_FRESH_FOR) and complete; a PO someone wrote about on ANY cached
     thread in the last THREAD_QUIET_FOR is held back (po_delivery.quiet_pos),
     and so is one Lineage / the dock already replied about since our last ask
-    (po_delivery.answered_since_chase -- auto-replies don't count);
+    (po_delivery.answered_since_chase -- auto-replies don't count), one they
+    said to wait on, answered in the last 2 business days, or told us they'd
+    already answered (po_delivery.told_to_wait);
     a canceled PO, or one the ledger no longer has, is never chased; at most
     MAX_FOLLOWUP_EMAILS.
 
@@ -1567,8 +1569,9 @@ def api_delivery_send_followups():
     )
     from integrations.po_delivery import (
         FOLLOWUP_CC, FOLLOWUP_FROM, FOLLOWUP_TO, MAX_FOLLOWUP_EMAILS,
-        SYNC_FRESH_FOR, answered_since_chase, chase_due, followup_body, parse_dt,
-        quiet_pos, record_chase, reply_subject,
+        SYNC_FRESH_FOR, answered_since_chase, chase_due, followup_body, greeting_for,
+        names_po, own_text, parse_dt, quiet_pos, record_chase, reply_subject,
+        sender_may_report, told_to_wait,
     )
     try:
         body = request.get_json(silent=True) or {}
@@ -1627,6 +1630,7 @@ def api_delivery_send_followups():
                     "warehouse": (lr or {}).get("warehouse", ""),
                     "delivery_appt": rec.get("delivery_appt") or "",
                     "delivered_at": rec.get("delivered_at") or "",
+                    "pickup_at": rec.get("pickup_at") or "",
                     "reported_by": rec.get("delivery_confirmed_by") or ""}
             why = next((q[key] for q in quiet_by_conv.values() if key in q), None)
             if not why:
@@ -1638,6 +1642,16 @@ def api_delivery_send_followups():
                                 rec, by_conv.get(c, []),
                                 list(dict.fromkeys(t.get("po_numbers") or [])), now)]
                             if a), None)
+            if not why:
+                # Read what they said before asking: a date they gave ("won't
+                # process until Monday 12/07, to ship 12/11"), any real answer
+                # in the last 2 business days, or "you already asked" (JD 12/3).
+                why = next((w for c, t in threads.items()
+                            if key in (t.get("po_numbers") or [])
+                            for w in [told_to_wait(
+                                rec, ask, by_conv.get(c, []),
+                                list(dict.fromkeys(t.get("po_numbers") or [])), now)]
+                            if w), None)
             if why:
                 held_by_conv.setdefault(conv, {})[item["po_number"]] = why
                 continue
@@ -1670,7 +1684,20 @@ def api_delivery_send_followups():
                 out["skipped"] = f"over the {MAX_FOLLOWUP_EMAILS}-email cap for one run"
                 emails.append(out)
                 continue
-            out["body"] = followup_body(items)
+            # Write it like a person on this thread would: greet whoever last
+            # answered, and ask for PO #s only on the first follow-up here or
+            # when their last reply didn't name one.
+            msgs = by_conv.get(conv, [])
+            thread_pos = th.get("po_numbers") or []
+            first_here = not any((tracking.get(k) or {}).get("chases") for k in thread_pos)
+            last_reply = next((m for m in sorted(msgs, key=lambda m: m.get("sent") or "",
+                                                 reverse=True)
+                               if sender_may_report(m.get("from") or "")), None)
+            named_po = bool(last_reply) and any(
+                names_po(own_text(last_reply.get("text") or ""), k) for k in thread_pos)
+            style = {"greeting": greeting_for(msgs),
+                     "ask_for_po": first_here or not named_po}
+            out["body"] = followup_body(items, **style)
             if dry_run:
                 out["would_send"] = True
                 emails.append(out)
@@ -1697,7 +1724,7 @@ def api_delivery_send_followups():
                     out.pop("body", None)
                     emails.append(out)
                     continue
-                out["body"] = followup_body(items)
+                out["body"] = followup_body(items, **style)
             keys = [i["key"] for i in items]
             # 2) createReply. Nothing exists yet if it fails: drop the claim.
             try:

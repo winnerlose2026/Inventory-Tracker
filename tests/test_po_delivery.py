@@ -580,10 +580,11 @@ def test_server_sends_one_threaded_follow_up_per_thread_and_records_it(monkeypat
     assert mail["from"] == "jd@hhbagels.com" and mail["reply_to"] == "r1-jd"
     assert mail["to"] == list(D.FOLLOWUP_TO) and mail["cc"] == list(D.FOLLOWUP_CC)
     assert mail["subject"] == "RE: Quote and Schedule - 2 Orders"
-    assert ("- PO 393072B2 (US Foods, Houston, TX): can you confirm it delivered at "
-            "its 10/15 8:00 AM CT appointment?") in mail["body"]
-    assert ("- PO 014511763291 (Cheney Brothers, Riviera Beach, FL): could you send "
-            "the pickup date and the delivery appointment") in mail["body"]
+    assert ("Did PO 393072B2 (US Foods, Houston, TX) deliver at its "
+            "10/15 8:00 AM CT appointment?") in mail["body"]
+    assert ("Any update on PO 014511763291 (Cheney Brothers, Riviera Beach, FL)? "
+            "Looking for the pickup date and delivery appointment") in mail["body"]
+    assert mail["body"].count("PO 014511763291") == 1      # no script repeated per PO
     assert mail["body"].rstrip().endswith("New York, NY 10001")
     asks = {k: [x["ask"] for x in v["chases"]] for k, v in store["tracking"].items()}
     assert asks == {"393072B2": ["confirm_delivery"], "014511763291": ["schedule"]}
@@ -630,9 +631,13 @@ def test_follow_ups_wait_for_a_fresh_full_read_and_a_quiet_po(monkeypatch):
     assert list(out["emails"][0]["held_back"]) == ["393072B2"]
     assert "393072B2" not in store["sent"][0]["body"]
     assert store["tracking"]["393072B2"]["chases"] == []
-    # older than 4 h, or an internal test reply: not activity
-    for msgs in (recent("This order is all set", h=5),
-                 recent("TEST (internal, ignore): threading check", sender="jd@hhbagels.com")):
+    # JD 12/3: a Lineage answer 5 h old still holds the schedule asks (2 business
+    # days) -- asking again the same afternoon reads as not reading her reply
+    out, store = run(recent("This order is all set", h=5))
+    assert out["sent"] == 0 and "answered about it" in out["emails"][0]["skipped"]
+    # an internal test reply, or an H&H note older than 4 h: not activity
+    for msgs in (recent("TEST (internal, ignore): threading check", sender="jd@hhbagels.com"),
+                 recent("Following up internally", h=5, sender="isaiah@hhbagels.com")):
         out, store = run(msgs)
         assert out["sent"] == 1 and out["emails"][0]["po_numbers"] == ["014511763291",
                                                                       "393072B2"]

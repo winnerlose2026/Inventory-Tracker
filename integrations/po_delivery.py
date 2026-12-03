@@ -95,16 +95,6 @@ MAX_FOLLOWUP_EMAILS = 10                 # per call
 # 48-clock-hour rule, and the server asked her again.
 ANSWERED_HOLD_FOR = timedelta(hours=48)  # Lineage replied since our last ask: don't re-ask
 REPORTER_QUIET_FOR = timedelta(hours=24) # Lineage / the dock wrote about a PO: no chase
-ASK_TEXT = {
-    "schedule": ("could you send the pickup date and the delivery appointment "
-                 "(date and time)? If it has already delivered, please confirm "
-                 "the delivery date and time."),
-    "confirm_delivery": ("can you confirm it delivered at its {appt} appointment? "
-                         "If it delivered at a different time or hasn't delivered "
-                         "yet, please send the actual or updated date and time."),
-    "confirm_final": ("{reported_by} reports it delivered {delivered}. Can you confirm "
-                      "the delivery date and time on your end?"),
-}
 SIGNATURE = ("Thanks,\nJD\n\nJD Gross | Director of Bakery Operations | H&H Bagels\n"
              "office 646-669-8934\n109 West 27th Street, Suite #3B, New York, NY 10001")
 
@@ -771,8 +761,16 @@ def names_po(text: str, po_key: str) -> bool:
     if not p:
         return False
     suffix = "[A-Z]?" if p.isdigit() else ""
-    return bool(re.search(r"(?<![A-Z0-9])" + re.escape(p) + suffix + r"(?![A-Z0-9])",
+    return bool(re.search(r"(?<![A-Z0-9])" + _po_pattern(p) + suffix + r"(?![A-Z0-9])",
                           (text or "").upper()))
+
+
+def _po_pattern(p: str) -> str:
+    """A PO as people type it: a single stray space may split it. Belinda
+    wrote 014511795050 as "0 14511795050" on 12/1; matching only the exact
+    token missed her answer and the server asked about it again on 12/3
+    ("sent this information twice already")."""
+    return "[ ]?".join(re.escape(ch) for ch in p)
 
 
 def split_trucks(text: str, po_key: str) -> set:
@@ -813,24 +811,84 @@ def appt_label(raw: str) -> str:
     return label
 
 
-def followup_body(items: list) -> str:
-    """The follow-up text. items: [{po_number, distributor, warehouse, ask,
-    delivery_appt}] -- one bullet per PO."""
-    lines = []
-    for it in items:
-        where = ", ".join(x for x in (it.get("distributor"), it.get("warehouse")) if x)
-        dl = wall_time(it.get("delivered_at") or "")
-        delivered = (f"{int(dl[5:7])}/{int(dl[8:10])}" if len(dl) >= 10 else "")
-        if len(dl) >= 16 and dl[11:16] != "00:00":
-            delivered += " " + appt_label(it.get("delivered_at") or "").split(" ", 1)[-1]
-        ask = ASK_TEXT[it["ask"]].format(
-            appt=appt_label(it.get("delivery_appt") or ""),
-            reported_by=it.get("reported_by") or "The carrier",
-            delivered=delivered or "(no date given)")
-        lines.append(f"- PO {it['po_number']}{f' ({where})' if where else ''}: {ask}")
-    return ("Hi team,\n\n" + "\n".join(lines) +
-            "\n\nIf any delivery date changes, please let us know on this thread.\n"
-            + PO_REPLY_ASK + "\n\n" + SIGNATURE)
+def _md(raw: str) -> str:
+    w = wall_time(raw or "")
+    return f"{int(w[5:7])}/{int(w[8:10])}" if len(w) >= 10 else ""
+
+
+def followup_body(items: list, greeting: str = "team",
+                  ask_for_po: bool = True) -> str:
+    """The follow-up, written the way JD writes: one short question per kind
+    of ask, the POs listed once, and only what is actually missing (a PO with
+    its pickup on file is asked for the appointment alone). items:
+    [{po_number, distributor, warehouse, ask, delivery_appt, pickup_at,
+    delivered_at, reported_by}].
+
+    JD 12/3: the old text repeated the same two-sentence ask under every PO
+    and the same two closing lines on every email -- it read as a script.
+    ``ask_for_po`` adds the "PO # in your reply" line (JD 11/11); the route
+    sends it on the first follow-up on a thread, or when Lineage's last reply
+    there named no PO."""
+    def where(it):
+        w = ", ".join(x for x in (it.get("distributor"), it.get("warehouse")) if x)
+        return f" ({w})" if w else ""
+
+    sched = [i for i in items if i["ask"] == "schedule"]
+    conf = [i for i in items if i["ask"] == "confirm_delivery"]
+    final = [i for i in items if i["ask"] == "confirm_final"]
+    parts = []
+    if sched:
+        if len(sched) == 1:
+            it = sched[0]
+            pk = _md(it.get("pickup_at") or "")
+            parts.append(
+                f"Do you have the delivery appointment for PO {it['po_number']}"
+                f"{where(it)} yet? I have the pickup down for {pk}. If it has already "
+                "delivered, please confirm the delivery date and time." if pk else
+                f"Any update on PO {it['po_number']}{where(it)}? Looking for the "
+                "pickup date and delivery appointment when you have them. "
+                "If it has already delivered, please confirm the delivery date "
+                "and time.")
+        else:
+            rows = []
+            for it in sched:
+                pk = _md(it.get("pickup_at") or "")
+                rows.append(f"- PO {it['po_number']}{where(it)}"
+                            + (f" - pickup {pk}, just need the appointment" if pk else ""))
+            parts.append("Checking in on these - do you have pickup dates and delivery "
+                         "appointments yet? If any have already delivered, please send "
+                         "the delivery date and time.\n" + "\n".join(rows))
+    if conf:
+        if len(conf) == 1:
+            it = conf[0]
+            parts.append(f"Did PO {it['po_number']}{where(it)} deliver at its "
+                         f"{appt_label(it.get('delivery_appt') or '')} appointment? "
+                         "If it moved, what's the new date and time?")
+        else:
+            rows = [f"- PO {it['po_number']}{where(it)} - "
+                    f"{appt_label(it.get('delivery_appt') or '')}" for it in conf]
+            parts.append("Can you confirm these delivered at their appointments? If any "
+                         "moved, just send the new time.\n" + "\n".join(rows))
+    if final:
+        rows = []
+        for it in final:
+            dl = _md(it.get("delivered_at") or "")
+            if len(wall_time(it.get("delivered_at") or "")) >= 16 and \
+                    wall_time(it["delivered_at"])[11:16] != "00:00":
+                dl += " " + appt_label(it["delivered_at"]).split(" ", 1)[-1]
+            rows.append((it, dl or "(no date given)"))
+        if len(rows) == 1:
+            it, dl = rows[0]
+            parts.append(f"{it.get('reported_by') or 'The carrier'} shows PO "
+                         f"{it['po_number']}{where(it)} delivered {dl}. Can you confirm "
+                         "the delivery date and time on your end?")
+        else:
+            parts.append("Can you confirm these deliveries on your end?\n" + "\n".join(
+                f"- PO {it['po_number']}{where(it)} - {it.get('reported_by') or 'the carrier'} "
+                f"shows delivered {dl}" for it, dl in rows))
+    if ask_for_po:
+        parts.append(PO_REPLY_ASK)
+    return f"Hi {greeting},\n\n" + "\n\n".join(parts) + "\n\n" + SIGNATURE
 
 
 # JD 11/11: on a thread about several POs, "This order is set for delivery at
@@ -1046,7 +1104,8 @@ def quiet_pos(messages: list, po_numbers: list, now: datetime) -> dict:
             continue
         up = text.upper() if not reporter else own_text(text).upper()
         named = [p for p in po_numbers
-                 if re.search(r"(?<![A-Z0-9])" + re.escape(p) + r"(?![A-Z0-9])", up)]
+                 if re.search(r"(?<![A-Z0-9])" + _po_pattern(norm_po(p)) + r"(?![A-Z0-9])",
+                              up)]
         targets = named
         if not named:
             asked = asked_in_answered(m, messages, po_numbers) if reporter else []
@@ -1061,6 +1120,210 @@ def quiet_pos(messages: list, po_numbers: list, now: datetime) -> dict:
         for p in targets:
             quiet[p] = why
     return quiet
+
+
+# ---------------------------------------------------------------------------
+# Read the answer before asking again (JD 12/3). On 12/1 Belinda wrote that
+# 1266050 / 2897175G / 2842504C / 014511795050 "will not process until next
+# Monday 12/07, to ship 12/11"; the server asked her for their pickup and
+# appointment anyway on 12/2 (the 24 h reporter hold had run out and nothing
+# read her dates) -- "You sent an email asking about these yesterday" -- and
+# on 12/3 asked about 014511795050 again ("sent this information twice
+# already"). It also asked about the 12/4 loads at 9:51 AM on the Thursday
+# she'd said nobody would know anything until. A person reads the reply,
+# waits for the day it names, and stops when told they're repeating
+# themselves. These rules hold a follow-up; they never send one.
+# ---------------------------------------------------------------------------
+
+ANSWER_HOLD_FOR = timedelta(hours=48)     # weekday time after a real answer about the PO
+COMPLAINT_HOLD_FOR = timedelta(hours=72)  # "already sent this": 3 business days off
+WAIT_HINT_MAX = timedelta(days=21)        # never trust a "wait until" further out than this
+
+# Only a line that says the information was already given TO US. A status note
+# ("already sent the appointment request to the consignee", "sent it to
+# dispatch again", "as I mentioned") is progress, not a complaint.
+_COMPLAINT = re.compile(
+    r"\balready\s+(?:sent|gave|given|provided|told|answered|replied|responded)"
+    r"\s+(?:you|us|this|that|these|those)\b"
+    r"|\bsent\s+(?:this|that|these|those)"
+    r"(?:\s+(?:info\w*|email|update|dates?|answers?))?\s+"
+    r"(?:twice|already|before|again|earlier)\b"
+    r"|\bsent\s+you\b[^.\n]{0,30}?\b(?:twice|already|before|earlier)\b"
+    r"|\b(?:asked|asking|emailed)\s+about\s+(?:these|this|them|it|that)\s+"
+    r"(?:yesterday|already|before|again|earlier|twice)\b"
+    r"|\b(?:twice|two\s+times|three\s+times)\s+already\b", re.I)
+_SHIP_CUE = re.compile(r"\b(?:ship\w*|pick(?:ed)?\s*-?\s*up|load\w*|dispatch\w*|"
+                       r"process\w*)\b", re.I)
+_WD = {"mon": 0, "tue": 1, "wed": 2, "thu": 3, "fri": 4, "sat": 5, "sun": 6}
+_UNTIL_DAY = re.compile(
+    r"\buntil\s+(?:next\s+)?(?P<wd>mon|tue|wed|thu|fri|sat|sun)[a-z]*\.?"
+    r"(?:\s+(?P<part>morning|am|afternoon|evening|pm|eod|end\s+of\s+(?:the\s+)?day))?",
+    re.I)
+_NEXT_WEEK = re.compile(r"\bnext\s+week\b", re.I)
+_UNTIL_TOMORROW = re.compile(r"\buntil\s+tomorrow\b", re.I)
+_LINE_SPLIT = re.compile(r"\n|(?<=[.!?])\s+(?=[A-Z])")
+
+
+def _at(day: datetime, hour: int) -> datetime:
+    return day.replace(hour=hour, minute=0, second=0, microsecond=0)
+
+
+def _business_day_before(day: datetime) -> datetime:
+    d = day - timedelta(days=1)
+    while d.weekday() >= 5:
+        d -= timedelta(days=1)
+    return d
+
+
+def wait_hints(line: str, sent: datetime) -> list:
+    """When ``line`` (a Lineage sentence) says the answer won't exist yet:
+    aware datetimes before which asking again is premature.
+
+    * "until <day> [morning|afternoon]" -> that day, noon (5 PM for afternoon)
+    * "until next week"/"... next week"  -> the next Monday, noon
+    * a date in a ship / pickup / dispatch / process sentence -> noon the
+      business day before it (that's when the appointment is set), or the
+      date itself, noon, when it follows "until"
+    Bare ordinals ("1400PM/3rd") are dock times, not plans: ignored."""
+    local = sent.astimezone(_ET)
+    out = []
+    for m in _UNTIL_DAY.finditer(line):
+        wd = _WD[m.group("wd").lower()[:3]]
+        ahead = (wd - local.weekday()) % 7 or 7
+        part = (m.group("part") or "").lower()
+        hour = 17 if part and part not in ("morning", "am") else 12
+        out.append(_at(local + timedelta(days=ahead), hour))
+    if _UNTIL_TOMORROW.search(line):
+        out.append(_at(local + timedelta(days=1), 12))
+    if _NEXT_WEEK.search(line):
+        out.append(_at(local + timedelta(days=7 - local.weekday()), 12))
+    ship = bool(_SHIP_CUE.search(line))
+    for m in _DATE_TOKEN.finditer(line):
+        if m.group("od"):
+            continue
+        dates = quote_dates(m.group(0))
+        if not dates or dates[0][0] is None:
+            continue
+        mo, d = dates[0]
+        day = None
+        for y in (local.year, local.year + 1):
+            try:
+                cand = local.replace(year=y, month=mo, day=d)
+            except ValueError:
+                continue
+            if cand >= local - timedelta(days=60):
+                day = cand
+                break
+        if day is None:
+            continue
+        before = line[max(0, m.start() - 30):m.start()].lower()
+        if "until" in before:
+            out.append(_at(day, 12))
+        elif ship:
+            out.append(_at(_business_day_before(day), 12))
+    return [h for h in out if h - local <= WAIT_HINT_MAX]
+
+
+def told_to_wait(rec: dict, ask: str, messages: list, po_numbers: list,
+                 now: datetime) -> Optional[str]:
+    """Why a follow-up on this PO would repeat what Lineage / the dock already
+    said -- or None. Reads every non-auto reply on the thread:
+
+    * a line about this PO (or a general line in a reply to an ask about it)
+      saying "you asked yesterday" / "sent this twice already" -> no ask of
+      any kind for COMPLAINT_HOLD_FOR (weekday time);
+    * a stated wait ("will not process until Monday 12/07, to ship 12/11",
+      "won't know anything until Thursday morning") -> no schedule ask
+      before that day. A reply that names the PO waits for the LATEST day
+      it gives; a general line covering POs it doesn't name, the EARLIEST;
+    * any real answer about the PO -> no schedule ask for ANSWER_HOLD_FOR
+      (weekday time), whether or not we had asked yet.
+    """
+    key = norm_po(rec.get("po_number") or "")
+    pos = list(dict.fromkeys(norm_po(p) for p in (po_numbers or []) if p))
+    if key and key not in pos:
+        pos.append(key)
+    requested = parse_dt(rec.get("requested_at") or "")
+    reason = complaint = None
+    for m in sorted(messages, key=lambda m: m.get("sent") or ""):
+        sent = parse_dt(m.get("sent") or "")
+        frm = m.get("from") or ""
+        if sent is None or sent > now or not sender_may_report(frm) or is_auto_reply(m):
+            continue
+        own = own_text(m.get("text") or "")
+        named = [p for p in pos if names_po(own, p)]
+        asked = asked_in_answered(m, messages, pos)
+        if key in named:
+            how = "named"
+        elif named:
+            # It names other POs only. Its PO-less sentences ("we won't know
+            # anything until Thursday") still cover this PO when our ask listed
+            # it, but the reply is no answer about it and no complaint.
+            if key not in asked:
+                continue
+            how = "others"
+        elif key in asked or not asked:
+            how = "general"
+        else:
+            continue
+        who = person_name(frm) or reporter_name(frm) or frm
+        day = sent.astimezone(_ET).strftime("%a %m/%d")
+        lines = [ln.strip() for ln in _LINE_SPLIT.split(own) if ln.strip()]
+
+        for ln in lines if how != "others" else ():
+            if not _COMPLAINT.search(ln):
+                continue
+            ln_named = [p for p in pos if names_po(ln, p)]
+            if (key in ln_named or (not ln_named and how in ("named", "general"))) \
+                    and weekday_elapsed(sent, now) < COMPLAINT_HOLD_FOR:
+                complaint = (f"{who} said on {day} this was already answered -- no "
+                             "more automatic follow-ups on it for 3 business days")
+        if ask != "schedule":
+            continue
+
+        if how == "named":
+            hints = [h for ln in lines if names_po(ln, key) for h in wait_hints(ln, sent)]
+            # A bare PO list under a general sentence ("...to ship 12/11\n1266050-")
+            # takes that sentence's dates -- never another PO's line.
+            hints = hints or [h for ln in lines if not any(names_po(ln, p) for p in pos)
+                              for h in wait_hints(ln, sent)]
+            hold = max(hints) if hints else None
+            # Any newer reply that names this PO replaces older holds, with or
+            # without dates we can read ("picked up this morning").
+            reason = None
+        else:
+            hints = [h for ln in lines if not any(names_po(ln, p) for p in pos)
+                     for h in wait_hints(ln, sent)]
+            hold = min(hints) if hints else None
+        if hold and now < hold:
+            reason = (f"{who} wrote on {day} that there's nothing to report until "
+                      f"{hold.strftime('%a %m/%d')} -- asking again then, not before")
+            continue
+        if how != "others" and (requested is None or sent >= requested) \
+                and weekday_elapsed(sent, now) < ANSWER_HOLD_FOR:
+            reason = (f"{who} answered about it on {day} -- giving them 2 business "
+                      "days before asking again")
+    return complaint or reason
+
+
+# The people who answer on the Lineage threads, for a greeting and a hold
+# reason that read like a person wrote them.
+PEOPLE = {"bmorris@onelineage.com": "Belinda", "rwilt@onelineage.com": "Rojean",
+          "dyarnold@onelineage.com": "Dylan"}
+
+
+def person_name(addr: str) -> str:
+    return PEOPLE.get((addr or "").strip().lower(), "")
+
+
+def greeting_for(messages: list) -> str:
+    """'Belinda' when she is the last Lineage person who wrote on the thread,
+    else 'team' (the shared scheduling mailbox, or nobody yet)."""
+    for m in sorted(messages or [], key=lambda m: m.get("sent") or "", reverse=True):
+        frm = m.get("from") or ""
+        if sender_may_report(frm) and not is_auto_reply(m):
+            return person_name(frm) or "team"
+    return "team"
 
 
 def reply_subject(subject: str) -> str:
