@@ -108,9 +108,45 @@ def test_follow_up_reads_like_a_person_wrote_it():
               "pickup_at": "2026-12-03T14:00:00-05:00"}]
     body = D.followup_body(items, greeting="Belinda", ask_for_po=False)
     assert body.startswith("Hi Belinda,")
-    assert body.count("could you send") == 0 and body.count("If it has already") == 0
+    assert body.count("could you send") == 0 and body.count("already delivered") == 1
     assert "- PO 014511791574 (Cheney Brothers, Riviera Beach, FL) - pickup 12/3, " \
            "just need the appointment" in body
     assert D.PO_REPLY_ASK not in body
     assert D.greeting_for([REQ, BEL_1201, JD_THANKS]) == "Belinda"
     assert D.greeting_for([REQ]) == "team"
+
+
+def test_reply_naming_only_other_pos_does_not_hold_this_one():
+    ask = {"from": "jd@hhbagels.com", "sent": "2026-12-01T14:00:00Z",
+           "text": "Hi team,\n- PO A1 (X): pickup date?\n- PO B2 (X): pickup date?\n"
+                   "- PO C3 (X): pickup date?"}
+    reply = {"from": BEL, "sent": "2026-12-02T14:00:00Z", "text": "A1 picks up on the 5th."}
+    pos = ["A1", "B2", "C3"]
+    now = datetime(2026, 12, 3, 14, 0, tzinfo=UTC)
+    rec = lambda po: {"po_number": po, "status": "requested", "requested_at": "2026-11-30T12:00:00Z"}
+    assert D.told_to_wait(rec("A1"), "schedule", [ask, reply], pos, now)
+    for po in ("B2", "C3"):
+        assert D.told_to_wait(rec(po), "schedule", [ask, reply], pos, now) is None
+
+
+def test_status_notes_are_not_complaints():
+    for line in ("Already sent the appointment request to the consignee, will update once confirmed",
+                 "I sent it to dispatch again",
+                 "As I mentioned, dispatch is working on it"):
+        assert not D._COMPLAINT.search(line), line
+    for line in ("sent this information twice already", "I already sent you the dates",
+                 "You sent an email asking about these yesterday"):
+        assert D._COMPLAINT.search(line), line
+    msg = {"from": BEL, "sent": "2026-12-03T14:00:00Z",
+           "text": "Already sent the appointment request to the consignee, will update"}
+    now = datetime(2026, 12, 3, 20, 0, tzinfo=UTC)
+    assert D.told_to_wait(_rec("1248798"), "confirm_delivery", [REQ, msg], POS, now) is None
+
+
+def test_a_newer_date_replaces_an_older_hold():
+    first = {"from": BEL, "sent": "2026-12-01T15:00:00Z",
+             "text": "PO 1266050 will not ship until 12/11"}
+    newer = {"from": BEL, "sent": "2026-12-04T15:00:00Z", "text": "PO 1266050 now ships 12/8"}
+    assert _held("1266050", [REQ, first], datetime(2026, 12, 4, 14, 0, tzinfo=UTC))
+    # 12/9: past the 12/7 noon hold and 2 business days after her reply
+    assert _held("1266050", [REQ, first, newer], datetime(2026, 12, 9, 20, 0, tzinfo=UTC)) is None

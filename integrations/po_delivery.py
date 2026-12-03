@@ -843,9 +843,12 @@ def followup_body(items: list, greeting: str = "team",
             pk = _md(it.get("pickup_at") or "")
             parts.append(
                 f"Do you have the delivery appointment for PO {it['po_number']}"
-                f"{where(it)} yet? I have the pickup down for {pk}." if pk else
+                f"{where(it)} yet? I have the pickup down for {pk}. If it has already "
+                "delivered, please confirm the delivery date and time." if pk else
                 f"Any update on PO {it['po_number']}{where(it)}? Looking for the "
-                "pickup date and delivery appointment when you have them.")
+                "pickup date and delivery appointment when you have them. "
+                "If it has already delivered, please confirm the delivery date "
+                "and time.")
         else:
             rows = []
             for it in sched:
@@ -853,7 +856,8 @@ def followup_body(items: list, greeting: str = "team",
                 rows.append(f"- PO {it['po_number']}{where(it)}"
                             + (f" - pickup {pk}, just need the appointment" if pk else ""))
             parts.append("Checking in on these - do you have pickup dates and delivery "
-                         "appointments yet?\n" + "\n".join(rows))
+                         "appointments yet? If any have already delivered, please send "
+                         "the delivery date and time.\n" + "\n".join(rows))
     if conf:
         if len(conf) == 1:
             it = conf[0]
@@ -1135,13 +1139,18 @@ ANSWER_HOLD_FOR = timedelta(hours=48)     # weekday time after a real answer abo
 COMPLAINT_HOLD_FOR = timedelta(hours=72)  # "already sent this": 3 business days off
 WAIT_HINT_MAX = timedelta(days=21)        # never trust a "wait until" further out than this
 
+# Only a line that says the information was already given TO US. A status note
+# ("already sent the appointment request to the consignee", "sent it to
+# dispatch again", "as I mentioned") is progress, not a complaint.
 _COMPLAINT = re.compile(
-    r"\balready\s+(?:sent|answered|gave|given|provided|told|replied|responded)\b"
-    r"|\bsent\s+(?:this|that|it|these|those|you)\b[^.\n]{0,30}?"
-    r"\b(?:twice|already|before|again|earlier)\b"
+    r"\balready\s+(?:sent|gave|given|provided|told|answered|replied|responded)"
+    r"\s+(?:you|us|this|that|these|those)\b"
+    r"|\bsent\s+(?:this|that|these|those)"
+    r"(?:\s+(?:info\w*|email|update|dates?|answers?))?\s+"
+    r"(?:twice|already|before|again|earlier)\b"
+    r"|\bsent\s+you\b[^.\n]{0,30}?\b(?:twice|already|before|earlier)\b"
     r"|\b(?:asked|asking|emailed)\s+about\s+(?:these|this|them|it|that)\s+"
     r"(?:yesterday|already|before|again|earlier|twice)\b"
-    r"|\bas\s+(?:i|we)\s+(?:said|mentioned|stated|noted|advised)\b"
     r"|\b(?:twice|two\s+times|three\s+times)\s+already\b", re.I)
 _SHIP_CUE = re.compile(r"\b(?:ship\w*|pick(?:ed)?\s*-?\s*up|load\w*|dispatch\w*|"
                        r"process\w*)\b", re.I)
@@ -1246,7 +1255,14 @@ def told_to_wait(rec: dict, ask: str, messages: list, po_numbers: list,
         asked = asked_in_answered(m, messages, pos)
         if key in named:
             how = "named"
-        elif key in asked or (not named and not asked):
+        elif named:
+            # It names other POs only. Its PO-less sentences ("we won't know
+            # anything until Thursday") still cover this PO when our ask listed
+            # it, but the reply is no answer about it and no complaint.
+            if key not in asked:
+                continue
+            how = "others"
+        elif key in asked or not asked:
             how = "general"
         else:
             continue
@@ -1254,7 +1270,7 @@ def told_to_wait(rec: dict, ask: str, messages: list, po_numbers: list,
         day = sent.astimezone(_ET).strftime("%a %m/%d")
         lines = [ln.strip() for ln in _LINE_SPLIT.split(own) if ln.strip()]
 
-        for ln in lines:
+        for ln in lines if how != "others" else ():
             if not _COMPLAINT.search(ln):
                 continue
             ln_named = [p for p in pos if names_po(ln, p)]
@@ -1272,6 +1288,8 @@ def told_to_wait(rec: dict, ask: str, messages: list, po_numbers: list,
             hints = hints or [h for ln in lines if not any(names_po(ln, p) for p in pos)
                               for h in wait_hints(ln, sent)]
             hold = max(hints) if hints else None
+            if hints:
+                reason = None     # the newest dates for this PO replace older ones
         else:
             hints = [h for ln in lines if not any(names_po(ln, p) for p in pos)
                      for h in wait_hints(ln, sent)]
@@ -1280,7 +1298,7 @@ def told_to_wait(rec: dict, ask: str, messages: list, po_numbers: list,
             reason = (f"{who} wrote on {day} that there's nothing to report until "
                       f"{hold.strftime('%a %m/%d')} -- asking again then, not before")
             continue
-        if (requested is None or sent >= requested) \
+        if how != "others" and (requested is None or sent >= requested) \
                 and weekday_elapsed(sent, now) < ANSWER_HOLD_FOR:
             reason = (f"{who} answered about it on {day} -- giving them 2 business "
                       "days before asking again")
