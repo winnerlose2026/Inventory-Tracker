@@ -1288,8 +1288,9 @@ def told_to_wait(rec: dict, ask: str, messages: list, po_numbers: list,
             hints = hints or [h for ln in lines if not any(names_po(ln, p) for p in pos)
                               for h in wait_hints(ln, sent)]
             hold = max(hints) if hints else None
-            if hints:
-                reason = None     # the newest dates for this PO replace older ones
+            # Any newer reply that names this PO replaces older holds, with or
+            # without dates we can read ("picked up this morning").
+            reason = None
         else:
             hints = [h for ln in lines if not any(names_po(ln, p) for p in pos)
                      for h in wait_hints(ln, sent)]

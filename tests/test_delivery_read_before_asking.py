@@ -150,3 +150,12 @@ def test_a_newer_date_replaces_an_older_hold():
     assert _held("1266050", [REQ, first], datetime(2026, 12, 4, 14, 0, tzinfo=UTC))
     # 12/9: past the 12/7 noon hold and 2 business days after her reply
     assert _held("1266050", [REQ, first, newer], datetime(2026, 12, 9, 20, 0, tzinfo=UTC)) is None
+
+
+def test_a_newer_reply_without_a_readable_date_also_replaces_an_older_hold():
+    first = {"from": BEL, "sent": "2026-12-01T15:00:00Z",
+             "text": "PO 1266050 will not ship until 12/11"}
+    for text in ("PO 1266050 picked up this morning", "PO 1266050 now ships the 8th"):
+        newer = {"from": BEL, "sent": "2026-12-04T15:00:00Z", "text": text}
+        assert _held("1266050", [REQ, first], datetime(2026, 12, 4, 14, 0, tzinfo=UTC))
+        assert _held("1266050", [REQ, first, newer], datetime(2026, 12, 9, 20, 0, tzinfo=UTC)) is None, text
