@@ -44,8 +44,48 @@ WAREHOUSES = {
 }
 
 
-def _enrich_on_order(item: dict) -> dict:
+def _lineage_appointments() -> dict:
+    """{normalised PO#: Lineage appointment (local wall time ISO)} for every
+    tracked PO Lineage has SCHEDULED -- the same overlay build_po_ledger()
+    applies, so the On Order column and the Pending POs tab show one date.
+
+    12/7: Manassas 2326935O showed "est. 12/12" (ship + transit stored on the
+    lines) on the Inventory tab while Pending POs showed Lineage's 12/8 7:30
+    appointment ("Tomorrow"). Tracking is an overlay: any read error just
+    leaves the stored dates in place.
+    """
+    try:
+        from inventory_tracker import load_po_delivery
+        from integrations import po_delivery as _pd
+        tracking = load_po_delivery()
+        if not isinstance(tracking, dict):
+            return {}
+        out = {}
+        for po, rec in tracking.items():
+            if not isinstance(rec, dict) or rec.get("status") != "scheduled":
+                continue
+            appt = _pd.wall_time(rec.get("delivery_appt") or "")
+            if appt:
+                out[_pd.norm_po(po)] = appt
+        return out
+    except Exception:  # noqa: BLE001 -- overlay only, never fatal
+        return {}
+
+
+def _norm_po_safe(po) -> str:
+    try:
+        from integrations import po_delivery as _pd
+        return _pd.norm_po(str(po or ""))
+    except Exception:  # noqa: BLE001
+        return str(po or "").strip().upper()
+
+
+def _enrich_on_order(item: dict, appts: "dict | None" = None) -> dict:
     """Add convenience fields summarising pending on_order entries.
+
+    ``appts`` ({normalised PO#: appointment}) from _lineage_appointments():
+    a PO Lineage has scheduled shows that appointment, exactly as the Pending
+    POs tab does, instead of the line's stored estimate.
 
     The inventory On Order column surfaces the *next* arrival date. For each
     pending entry we prefer the operator-confirmed ``arrival_date`` (set via
@@ -75,7 +115,10 @@ def _enrich_on_order(item: dict) -> dict:
         arr = (p.get("arrival_date") or "").strip()
         eta = (p.get("eta") or "").strip()
         src = (p.get("arrival_source") or "").strip()
-        if arr:
+        appt = (appts or {}).get(_norm_po_safe(p.get("po_number"))) if appts else None
+        if appt:
+            effective.append((appt, "appointment"))
+        elif arr:
             kind = ("operator" if src == "operator" else
                     "appointment" if src in ("lineage", "lineage-delivered") else
                     "estimate")
@@ -152,7 +195,8 @@ def _last_count_by_warehouse(inv):
 @inventory_bp.route("/api/inventory")
 def api_inventory():
     inv = load_inventory()
-    return jsonify([_enrich_on_order(dict(v)) for v in inv.values()])
+    appts = _lineage_appointments()
+    return jsonify([_enrich_on_order(dict(v), appts) for v in inv.values()])
 
 
 # What a helper's failure code means over HTTP.
@@ -379,7 +423,8 @@ def api_warehouses():
 def api_distributors():
     inv = load_inventory()
     show_hidden = request.args.get("include_hidden") in ("1", "true", "yes")
-    items_enriched = [_enrich_on_order(dict(v)) for v in inv.values()
+    appts = _lineage_appointments()
+    items_enriched = [_enrich_on_order(dict(v), appts) for v in inv.values()
                       if show_hidden or not v.get("hidden")]
     derived_counts = _last_count_by_warehouse(inv)
     groups: dict[str, list] = {}
