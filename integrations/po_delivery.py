@@ -94,6 +94,18 @@ MAX_FOLLOWUP_EMAILS = 10                 # per call
 # Friday 3:43 PM reply on PO 7135734C had "expired" by Monday 9:51 AM under a
 # 48-clock-hour rule, and the server asked her again.
 ANSWERED_HOLD_FOR = timedelta(hours=48)  # Lineage replied since our last ask: don't re-ask
+# Priority distributors get a shorter wait after Lineage answers (JD 12/7):
+# Belinda's 12/3 "still working on delivery appt" for Cheney Riviera Beach PO
+# 014511791574 held every chase for 48 weekday hours, the 9:50 AM cron missed
+# the end of the hold by 9 minutes, and the priority load sat 4 days with no
+# appointment and no nudge. US Foods and Cheney POs wait 24 weekday hours.
+PRIORITY_DISTRIBUTORS = ("us foods", "cheney")
+PRIORITY_HOLD_FOR = timedelta(hours=24)
+
+
+def is_priority_distributor(distributor: str) -> bool:
+    d = (distributor or "").strip().lower()
+    return any(k in d for k in PRIORITY_DISTRIBUTORS)
 REPORTER_QUIET_FOR = timedelta(hours=24) # Lineage / the dock wrote about a PO: no chase
 SIGNATURE = ("Thanks,\nJD\n\nJD Gross | Director of Bakery Operations | H&H Bagels\n"
              "office 646-669-8934\n109 West 27th Street, Suite #3B, New York, NY 10001")
@@ -1021,7 +1033,7 @@ def asked_in_answered(msg: dict, messages: list, po_numbers: list) -> list:
 
 
 def answered_since_chase(rec: dict, messages: list, po_numbers: list,
-                         now: datetime) -> Optional[str]:
+                         now: datetime, priority: bool = False) -> Optional[str]:
     """Did Lineage / the dock reply on this thread AFTER our last follow-up
     about this PO (and within ANSWERED_HOLD_FOR)? Then the ball is in our
     court -- the reply needs reading, not another ask. Returns the hold
@@ -1036,7 +1048,11 @@ def answered_since_chase(rec: dict, messages: list, po_numbers: list,
     11/9 21:10 UTC, 8-Orders thread: Belinda's "Reaching out to dispatch to
     confirm." answered JD's ask about 1226134 alone, but (naming no PO) it
     held 064511780513, 1220440 and 9314683Y for the full 48 h -- two missed
-    days of follow-ups on two passed appointments."""
+    days of follow-ups on two passed appointments.
+
+    ``priority`` (US Foods / Cheney POs) shortens the hold to
+    PRIORITY_HOLD_FOR."""
+    hold_for = PRIORITY_HOLD_FOR if priority else ANSWERED_HOLD_FOR
     last = _last_chase(rec)
     if last is None:
         return None
@@ -1044,7 +1060,7 @@ def answered_since_chase(rec: dict, messages: list, po_numbers: list,
     pos = [norm_po(p) for p in po_numbers]
     for m in sorted(messages, key=lambda m: m.get("sent") or "", reverse=True):
         sent = parse_dt(m.get("sent") or "")
-        if sent is None or sent <= last or weekday_elapsed(sent, now) >= ANSWERED_HOLD_FOR:
+        if sent is None or sent <= last or weekday_elapsed(sent, now) >= hold_for:
             continue
         if not sender_may_report(m.get("from") or "") or is_auto_reply(m):
             continue
@@ -1225,7 +1241,7 @@ def wait_hints(line: str, sent: datetime) -> list:
 
 
 def told_to_wait(rec: dict, ask: str, messages: list, po_numbers: list,
-                 now: datetime) -> Optional[str]:
+                 now: datetime, priority: bool = False) -> Optional[str]:
     """Why a follow-up on this PO would repeat what Lineage / the dock already
     said -- or None. Reads every non-auto reply on the thread:
 
@@ -1237,8 +1253,11 @@ def told_to_wait(rec: dict, ask: str, messages: list, po_numbers: list,
       before that day. A reply that names the PO waits for the LATEST day
       it gives; a general line covering POs it doesn't name, the EARLIEST;
     * any real answer about the PO -> no schedule ask for ANSWER_HOLD_FOR
-      (weekday time), whether or not we had asked yet.
+      (weekday time), whether or not we had asked yet -- PRIORITY_HOLD_FOR
+      instead when ``priority`` (US Foods / Cheney POs). The complaint hold
+      and stated waits are unchanged.
     """
+    answer_hold = PRIORITY_HOLD_FOR if priority else ANSWER_HOLD_FOR
     key = norm_po(rec.get("po_number") or "")
     pos = list(dict.fromkeys(norm_po(p) for p in (po_numbers or []) if p))
     if key and key not in pos:
@@ -1300,9 +1319,10 @@ def told_to_wait(rec: dict, ask: str, messages: list, po_numbers: list,
                       f"{hold.strftime('%a %m/%d')} -- asking again then, not before")
             continue
         if how != "others" and (requested is None or sent >= requested) \
-                and weekday_elapsed(sent, now) < ANSWER_HOLD_FOR:
-            reason = (f"{who} answered about it on {day} -- giving them 2 business "
-                      "days before asking again")
+                and weekday_elapsed(sent, now) < answer_hold:
+            span = "1 business day" if priority else "2 business days"
+            reason = (f"{who} answered about it on {day} -- giving them {span} "
+                      "before asking again")
     return complaint or reason
 
 

@@ -1569,7 +1569,7 @@ def api_delivery_send_followups():
     )
     from integrations.po_delivery import (
         FOLLOWUP_CC, FOLLOWUP_FROM, FOLLOWUP_TO, MAX_FOLLOWUP_EMAILS,
-        SYNC_FRESH_FOR, answered_since_chase, chase_due, followup_body, greeting_for,
+        SYNC_FRESH_FOR, answered_since_chase, chase_due, is_priority_distributor, followup_body, greeting_for,
         names_po, own_text, parse_dt, quiet_pos, record_chase, reply_subject,
         sender_may_report, told_to_wait,
     )
@@ -1633,6 +1633,8 @@ def api_delivery_send_followups():
                     "pickup_at": rec.get("pickup_at") or "",
                     "reported_by": rec.get("delivery_confirmed_by") or ""}
             why = next((q[key] for q in quiet_by_conv.values() if key in q), None)
+            # US Foods / Cheney: 24 h after a Lineage answer, not 48 (JD 12/7).
+            priority = is_priority_distributor(item["distributor"])
             if not why:
                 # Lineage already answered our last ask (on any thread naming
                 # the PO): read that reply, don't send the same ask again.
@@ -1640,7 +1642,8 @@ def api_delivery_send_followups():
                             if key in (t.get("po_numbers") or [])
                             for a in [answered_since_chase(
                                 rec, by_conv.get(c, []),
-                                list(dict.fromkeys(t.get("po_numbers") or [])), now)]
+                                list(dict.fromkeys(t.get("po_numbers") or [])), now,
+                                priority=priority)]
                             if a), None)
             if not why:
                 # Read what they said before asking: a date they gave ("won't
@@ -1650,7 +1653,8 @@ def api_delivery_send_followups():
                             if key in (t.get("po_numbers") or [])
                             for w in [told_to_wait(
                                 rec, ask, by_conv.get(c, []),
-                                list(dict.fromkeys(t.get("po_numbers") or [])), now)]
+                                list(dict.fromkeys(t.get("po_numbers") or [])), now,
+                                priority=priority)]
                             if w), None)
             if why:
                 held_by_conv.setdefault(conv, {})[item["po_number"]] = why
