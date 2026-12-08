@@ -437,12 +437,13 @@ def api_delivery_sync_threads():
                     continue
                 jd_copy = next((m for m in reversed(ms)
                                 if m["mailbox"].lower().startswith("jd@")), None)
+                req_pos = [norm_po(b["po_number"]) for b in requested]
                 cache_threads[conv] = {
                     "conversation_id": conv, "subject": ms[0]["subject"],
                     "reply_to_graph_id": (jd_copy or {}).get("graph_id", ""),
                     "reply_subject": (jd_copy or ms[-1])["subject"],
                     "last_sent": ms[-1]["sent"], "last_from": ms[-1]["from"],
-                    "po_numbers": [norm_po(b["po_number"]) for b in requested],
+                    "po_numbers": req_pos + _named_tracked_pos(ms, tracking, req_pos),
                 }
                 open_pos = []
                 for blk in requested:
@@ -702,6 +703,28 @@ def _answers_only(msg: dict, po_key: str, pos_on_thread: list, cache: dict) -> b
     if asked == [po_key]:
         return True
     return len(asked) > 1 and po_key in asked and speaks_for_all(msg.get("text") or "")
+
+
+def _named_tracked_pos(ms: list, tracking: dict, already: list) -> list:
+    """Tracked POs a Quote and Schedule thread talks about without a "PO #:"
+    request block for them (JD 12/8). Outlook split the 13 Orders thread when
+    JD's 12/4 note added three new orders; every reply after that -- JD's asks
+    about 1248798 / 1253297 / 1260828 / 1260827 / 1248799 and Belinda's
+    "1248798-delivery 1200Pm/16th" -- landed on the split thread, which only
+    listed the new orders. Her dates were tagged "PO ? - needs review" and
+    could never be applied. A tracked PO named in a message's own words on the
+    thread belongs to it."""
+    from integrations.po_delivery import names_po, own_text
+    texts = [own_text(m.get("text") or "") for m in ms]
+    seen = set(already)
+    out = []
+    for key in tracking:
+        if key in seen:
+            continue
+        if any(names_po(t, key) for t in texts):
+            out.append(key)
+            seen.add(key)
+    return out
 
 
 def _message_pos(msg: dict, pos: list, cache: dict) -> list:
