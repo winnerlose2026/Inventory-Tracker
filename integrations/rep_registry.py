@@ -107,8 +107,15 @@ WAREHOUSES: "dict[str, dict]" = {
         "distributor": US_FOODS, "chase_variant": CHASE_STANDARD,
         "watch_only": False,
         "reps": [
-            _rep("Maria Hernandez", "maria.hernandez@usfoods.com"),
+            # Kathleen Thompson (signs "Kathleen Waggener") is the ONLY
+            # Zebulon rep we chase. On 2026-12-07 Regena Taylor (USF Director
+            # of Replenishment - Eastern NC) took Maria off the report: "this
+            # is not a function for a buyer to be completing... Kathleen will
+            # need to provide." Maria stays listed no_chase only so a report
+            # she still sends lands on Zebulon instead of erroring as unknown.
             _rep("Kathleen Thompson", "kathleen.thompson@usfoods.com"),
+            _rep("Maria Hernandez", "maria.hernandez@usfoods.com",
+                 no_chase=True),
         ],
     },
     "La Mirada, CA": {
