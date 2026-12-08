@@ -127,6 +127,21 @@ def test_needs_human_on_get_and_as_an_issue(monkeypatch, health):
     assert "STOPPED" in health.snapshot()["issues"]["po-chase:393072B2"]["message"]
 
 
+def test_chase_replies_on_a_thread_jd_can_reply_on(monkeypatch):
+    """Review f-54c901c9: a newer thread that only names the PO and has no copy
+    in JD's mailbox must not hide the older thread he can reply on."""
+    synced = _synced(base=False)
+    synced["threads"]["conv2"] = {
+        "conversation_id": "conv2", "subject": "Quote and Schedule - 1 Order",
+        "reply_to_graph_id": "", "reply_subject": "Quote and Schedule - 1 Order",
+        "last_sent": (NOW - timedelta(hours=1)).isoformat(), "last_from": ROJEAN,
+        "po_numbers": ["014511763291", "393072B2"]}
+    c, store = _routes(monkeypatch, _inv(), {"393072B2": _scheduled_past()}, synced=synced)
+    out = c.post("/api/pos/delivery/send-followups", json={}, headers=DKEY).get_json()
+    assert out["ok"] and out["sent"] == 1, out
+    assert [s["reply_to"] for s in store["sent"]] == ["r1-jd"]
+
+
 # --------------------------------------------------------------- the sync
 
 def _graph(monkeypatch, pages=None, fail=False):
