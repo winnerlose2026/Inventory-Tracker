@@ -28,10 +28,11 @@ def _msg(mid, h, sender, text, subject, conv):
             "uniqueBody": {"content": text}}
 
 
-def _run(monkeypatch, msgs, dry_run=False):
+def _run(monkeypatch, msgs, dry_run=False, ledger_status="in_transit"):
     import blueprints.email as E
     c, store = _routes(monkeypatch, _inv(eta="2026-10-10T00:00:00"),
                        {"393072B2": _scheduled()}, synced={},
+                       ledger_status=ledger_status,
                        extra_ledger={"014511763291": {
                            "po_number": "014511763291", "status": "in_transit",
                            "distributor": "Cheney Brothers",
@@ -124,3 +125,22 @@ def test_split_request_thread_links_tracked_pos_its_replies_name(monkeypatch):
     got = [g for g in out["confirmed_by_server"] if g["applied"]]
     assert [g["po_number"] for g in got] == ["393072B2"], out["confirmed_by_server"]
     assert store["tracking"]["393072B2"]["status"] == "delivered"
+
+
+def test_a_finished_po_named_in_passing_does_not_join_the_thread(monkeypatch):
+    """Review f-91bd783d: tracking keeps delivered / closed records for good.
+    "same dock as 393072B2" on a one-order request thread must not make it a
+    two-PO thread, or Lineage's bare "This shows delivered" matches no PO."""
+    cheney_only = REQUEST_1012.split("Order\n", 1)[0] + "Order\n" + \
+        REQUEST_1012.split("Order\n")[2]
+    msgs = [
+        _msg("new", 5, "JD@hhbagels.com",
+             "Same dock as 393072B2, thanks.\n" + cheney_only, BASE, "conv2"),
+        _msg("ans", 2, BELINDA, "This shows delivered\nBelinda Morris", BASE, "conv2"),
+    ]
+    out, store, _q = _run(monkeypatch, msgs, ledger_status="arrived")
+    th = store["threads"]["threads"]["conv2"]
+    assert th["po_numbers"] == ["014511763291"]
+    # ...while the same name on a PO still open does link it (the 12/8 fix)
+    out, store, _q = _run(monkeypatch, msgs)
+    assert store["threads"]["threads"]["conv2"]["po_numbers"] == ["014511763291", "393072B2"]

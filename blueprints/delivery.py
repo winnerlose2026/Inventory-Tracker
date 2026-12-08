@@ -443,7 +443,7 @@ def api_delivery_sync_threads():
                     "reply_to_graph_id": (jd_copy or {}).get("graph_id", ""),
                     "reply_subject": (jd_copy or ms[-1])["subject"],
                     "last_sent": ms[-1]["sent"], "last_from": ms[-1]["from"],
-                    "po_numbers": req_pos + _named_tracked_pos(ms, tracking, req_pos),
+                    "po_numbers": req_pos + _named_tracked_pos(ms, tracking, req_pos, ledger),
                 }
                 open_pos = []
                 for blk in requested:
@@ -705,7 +705,8 @@ def _answers_only(msg: dict, po_key: str, pos_on_thread: list, cache: dict) -> b
     return len(asked) > 1 and po_key in asked and speaks_for_all(msg.get("text") or "")
 
 
-def _named_tracked_pos(ms: list, tracking: dict, already: list) -> list:
+def _named_tracked_pos(ms: list, tracking: dict, already: list,
+                       ledger: dict | None = None) -> list:
     """Tracked POs a Quote and Schedule thread talks about without a "PO #:"
     request block for them (JD 12/8). Outlook split the 13 Orders thread when
     JD's 12/4 note added three new orders; every reply after that -- JD's asks
@@ -713,13 +714,18 @@ def _named_tracked_pos(ms: list, tracking: dict, already: list) -> list:
     "1248798-delivery 1200Pm/16th" -- landed on the split thread, which only
     listed the new orders. Her dates were tagged "PO ? - needs review" and
     could never be applied. A tracked PO named in a message's own words on the
-    thread belongs to it."""
+    thread belongs to it -- but only one still open: tracking keeps delivered
+    and closed records forever, and a passing "same dock as <old PO>" must not
+    turn a one-order thread into a multi-PO one (Lineage's bare "This shows
+    delivered" would then match nothing)."""
     from integrations.po_delivery import names_po, own_text
     texts = [own_text(m.get("text") or "") for m in ms]
     seen = set(already)
     out = []
-    for key in tracking:
-        if key in seen:
+    for key, rec in tracking.items():
+        if key in seen or (rec or {}).get("closed_reason"):
+            continue
+        if ledger is not None and not _is_open(ledger.get(key), rec):
             continue
         if any(names_po(t, key) for t in texts):
             out.append(key)
@@ -1642,8 +1648,12 @@ def api_delivery_send_followups():
             # The NEWEST Quote and Schedule thread listing the PO -- not the one
             # it was first registered from: when Isaiah re-requests a PO on a
             # new thread, that is where Lineage is answering.
-            conv = max((c for c, t in threads.items()
-                        if key in (t.get("po_numbers") or []) and not t.get("evidence_only")),
+            # Among those, one JD can reply on: a newer thread with no copy in
+            # his mailbox (it names the PO in passing) must not hide the older
+            # thread that has one.
+            listing = [c for c, t in threads.items()
+                       if key in (t.get("po_numbers") or []) and not t.get("evidence_only")]
+            conv = max([c for c in listing if threads[c].get("reply_to_graph_id")] or listing,
                        key=lambda c: threads[c].get("last_sent") or "", default="")
             if not conv:
                 no_thread.append(rec.get("po_number") or key)
