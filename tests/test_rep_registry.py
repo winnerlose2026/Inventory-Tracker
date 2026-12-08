@@ -41,9 +41,10 @@ OLD_WAREHOUSE_REPS = {
         {"name": "USF Customer Contact (Sales Coordination)",
          "email": "usfcustomercontact@usfoods.com", "no_chase": True},
     ],
+    # 2026-12-07: Kathleen is now Zebulon's covering rep; Maria read-only.
     "Zebulon, NC": [
-        {"name": "Maria Hernandez", "email": "maria.hernandez@usfoods.com"},
         {"name": "Kathleen Thompson", "email": "kathleen.thompson@usfoods.com"},
+        {"name": "Maria Hernandez", "email": "maria.hernandez@usfoods.com", "no_chase": True},
     ],
     "La Mirada, CA": [
         {"name": "Sam Travlos", "email": "sam.travlos@usfoods.com"},
@@ -123,6 +124,7 @@ def test_watch_only_never_email_and_chase_variants():
                                 "charles.youngblood@usfoods.com",
                                 "christy.dunn@usfoods.com",
                                 "kimberly.cobb@usfoods.com",
+                                "maria.hernandez@usfoods.com",
                                 "ozzy.corut@usfoods.com",
                                 "usfcustomercontact@usfoods.com"]
     # The chasers write to exactly who they always have (2026-11-13, when
@@ -132,6 +134,9 @@ def test_watch_only_never_email_and_chase_variants():
     assert RR.chase_recipients("La Mirada, CA") == ["sam.travlos@usfoods.com"]
     assert RR.chase_recipients("Alcoa, TN") == []
     assert RR.chase_recipients("Houston, TX") == ["tom.foley@usfoods.com"]
+    # Zebulon: Kathleen only since 2026-12-07 (USF took Maria, a buyer, off
+    # the report); Maria is still read, never chased.
+    assert RR.chase_recipients("Zebulon, NC") == ["kathleen.thompson@usfoods.com"]
     assert RR.chase_recipients("Ocala, FL") == ["mross@cheneybrothers.com"]
 
 
@@ -158,7 +163,8 @@ def test_api_reps_is_token_gated_and_returns_the_registry(tmp_path, monkeypatch)
     assert by["Houston, TX"]["chase_variant"] == "houston-screenshot"
     assert by["Houston, TX"]["chase_to"] == ["tom.foley@usfoods.com"]
     assert by["Zebulon, NC"]["reps"][0] == {
-        "name": "Maria Hernandez", "email": "maria.hernandez@usfoods.com",
+        "name": "Kathleen Thompson", "email": "kathleen.thompson@usfoods.com",
         "parser": "usf-report", "no_chase": False, "aliases": []}
+    assert by["Zebulon, NC"]["chase_to"] == ["kathleen.thompson@usfoods.com"]
     assert d["never_email"] == RR.never_email()
     assert d["domains"]["usfoods.com"] == "US Foods" and d["overrides"] == {}
