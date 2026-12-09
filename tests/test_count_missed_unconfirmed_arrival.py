@@ -224,3 +224,55 @@ def test_operator_arrival_with_a_big_shrink_count_is_absorbed(monkeypatch):
     inv = _counted_inv(lambda p, o, c: round(p + o) - 10)
     usage = _roll(monkeypatch, inv)
     assert {r["source"] for r in usage} == {"on_order_absorbed"}
+
+
+def test_operator_arrival_is_judged_by_the_projection_alone():
+    # SKU was at 0; 112 cs marked Arrived; 12 cs used before the count, which
+    # shows 100 and holds the PO. No delivery time, so no burn allowance: the
+    # physical "cannot contain it" test must not apply.
+    line = {"receipt": 112, "counted": 100, "weekly_usage": 0, "before": 112}
+    assert count_missed_delivery([line], 0.0)[0]
+    assert not count_missed_delivery([line], 0.0, projection_only=True)[0]
+    # A count on the no-receipt figure is still caught.
+    assert count_missed_delivery([dict(line, counted=3)], 0.0,
+                                 projection_only=True)[0]
+
+
+def test_small_receipt_held_by_the_count_is_not_called_missed():
+    # 20 cs delivery, 50 cs/wk burn, count 48 h later shows 120 = the
+    # with-receipt figure. The burn tolerance (30.6) spans both figures.
+    line = {"receipt": 20, "counted": 120, "weekly_usage": 50, "before": 120}
+    assert not count_missed_delivery([line], 48.0)[0]
+    assert count_missed_delivery([dict(line, counted=101)], 48.0)[0]
+
+
+def test_eta_receipt_on_top_of_the_count_leaves_the_confirmed_one_absorbed(
+        monkeypatch):
+    """50 cs of old stock, a Lineage-confirmed 100 cs at 10:00, an ETA-guess
+    100 cs dated the next day (on top of the count): on-hand 250. The 14:42
+    count shows 150 and holds the confirmed PO; the ETA row must come out of
+    the no-receipt figure too, or both receipts would be kept on top."""
+    with TemporaryDirectory() as td:
+        events = _setup(Path(td), monkeypatch, lambda b, o, c: c)
+        inv, usage = it.load_inventory(), it.load_usage()
+        k = _key("Plain")
+        for kk in list(inv):
+            if kk != k:
+                del inv[kk]
+        events = [e for e in events if e.item.variety == "Plain"]
+        confirmed = [u for u in usage if u["item_key"] == k][0]
+        confirmed.update(amount=-100.0, delivery_confirmed=True,
+                         arrival_date="2026-12-07T10:00:00",
+                         arrival_confirmed=False)
+        eta = dict(confirmed, po_number="ETAPO", amount=-100.0,
+                   arrival_date="2026-12-08T00:00:00")
+        eta.pop("delivery_confirmed")
+        inv[k]["quantity"] = 250.0
+        inv[k]["weekly_usage"] = 0.0
+        events[0].item.quantity = 150.0
+        events[0].item.weekly_usage = 0.0
+        it.save_inventory(inv)
+        it.save_usage([confirmed, eta])
+        rep = sync._apply_events(events, dry_run=False)
+        assert not rep.get("count_missed_delivery")
+        assert it.load_inventory()[k]["quantity"] == 250

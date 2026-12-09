@@ -226,16 +226,18 @@ def _mark_counts_that_missed_deliveries(events: list, inv: dict, usage: list,
         # was wiped by Cheney's 12/7 stock sheet that did not contain it. A
         # receipt that rolled in on a guessed ETA has no arrival evidence, so
         # the count (the truth) keeps absorbing it.
-        if not confirmed and not e.get("arrival_confirmed"):
-            continue
         key = e.get("item_key") or ""
         if key not in counts:
             continue
         cat, counted, wu = counts[key]
         amount = abs(float(e.get("amount") or 0))
         if not receipt_inside_count(e, cat, _rollover_arrival(e)):
+            # Already kept on top of this count -- whatever its kind, it is in
+            # on-hand and must come out of the no-receipt figure below.
             on_top[key] = on_top.get(key, 0.0) + amount
-            continue            # already kept on top of this count
+            continue
+        if not confirmed and not e.get("arrival_confirmed"):
+            continue
         a, c = naive_local_dt(e.get("arrival_date")), naive_local_dt(cat)
         if a is None or c is None:
             continue
@@ -248,8 +250,10 @@ def _mark_counts_that_missed_deliveries(events: list, inv: dict, usage: list,
         if hrs < 0 or hrs > CONFIRMED_DELIVERY_WINDOW_HOURS:
             continue
         g = groups.setdefault((e.get("po_number") or "", wh, cat),
-                              {"hrs": 0.0, "by_key": {}, "rows": []})
+                              {"hrs": 0.0, "by_key": {}, "rows": [],
+                               "lineage": False})
         g["hrs"] = max(g["hrs"], hrs)
+        g["lineage"] = g["lineage"] or confirmed
         # before: on-hand right now, i.e. with this receipt still on top --
         # count_missed_delivery's projection test needs it. It is trimmed
         # below so the "without" figure drops every receipt for the SKU.
@@ -268,7 +272,11 @@ def _mark_counts_that_missed_deliveries(events: list, inv: dict, usage: list,
         for key, line in g["by_key"].items():
             line["before"] -= max(0.0, on_top.get(key, 0.0) - line["receipt"])
     for (po, wh, cat), g in groups.items():
-        is_missed, why = count_missed_delivery(list(g["by_key"].values()), g["hrs"])
+        # An operator-marked arrival has only a day, so no delivery time to
+        # measure burn from: judge it by the projection test alone.
+        is_missed, why = count_missed_delivery(
+            list(g["by_key"].values()), g["hrs"],
+            projection_only=not g["lineage"])
         if not is_missed:
             continue
         for idx in g["rows"]:

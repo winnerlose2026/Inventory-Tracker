@@ -1616,7 +1616,7 @@ def _counts_that_missed_deliveries(inv: dict, tracking: dict, now) -> dict:
         lines = list(g["by_key"].values())
         if g["incomplete"] or not lines:
             continue
-        is_missed, why = count_missed_delivery(lines, 0.0)
+        is_missed, why = count_missed_delivery(lines, 0.0, projection_only=True)
         if is_missed:
             for k in g["by_key"]:
                 missed[(po, k)] = (count_at, why)
