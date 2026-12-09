@@ -276,6 +276,23 @@ def count_missed_delivery(lines: list, hours_after: float) -> "tuple[bool, str]"
         return True, (f"count shows {counted:g} cs across the PO's SKUs, "
                       f"{hrs:.1f} h after {receipt:g} cs were delivered "
                       f"-- it cannot contain the delivery")
+    # Projection test. The check above ignores what was already on the shelf,
+    # so a PO about the size of the count passes as "inside" it. Punta Gorda
+    # PO 064511790048 (2026-12-07): 112 cs rolled in, Cheney's stock sheet
+    # that afternoon counted 110 cs across the four SKUs -- but on-hand had
+    # been 218 cs WITH the receipt (106 without it). When every line carries
+    # ``before`` (on-hand just before this count, receipt included), call it
+    # missed when the count sits closer to the no-receipt figure than to the
+    # with-receipt one, by more than the slack.
+    befores = [l.get("before") for l in lines]
+    if receipt > 0 and all(b is not None for b in befores):
+        before = sum(float(b) for b in befores)
+        without = before - receipt
+        if counted + slack < without + receipt / 2.0:
+            return True, (f"count shows {counted:g} cs across the PO's SKUs; "
+                          f"on-hand was {before:g} cs with the {receipt:g} cs "
+                          f"receipt and {without:g} cs without it -- the count "
+                          f"matches the figure without the delivery")
     return False, ""
 
 

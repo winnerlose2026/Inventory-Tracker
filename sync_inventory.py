@@ -187,7 +187,7 @@ def _mark_counts_that_missed_deliveries(events: list, inv: dict, usage: list,
     from THIS batch. Only ever keeps a receipt; never removes one.
     """
     from core.util import (CONFIRMED_DELIVERY_WINDOW_HOURS, count_missed_delivery,
-                           naive_local_dt, receipt_inside_count)
+                           dock_local_day, naive_local_dt, receipt_inside_count)
     counts: dict = {}           # item_key -> (count_at, counted, weekly_usage)
     for evt in events:
         if getattr(evt, "event_type", "") != "on_hand":
@@ -215,7 +215,16 @@ def _mark_counts_that_missed_deliveries(events: list, inv: dict, usage: list,
         return
     groups: dict = {}
     for idx, e in enumerate(usage):
-        if not rollover_row_live(e) or not e.get("delivery_confirmed"):
+        if not rollover_row_live(e):
+            continue
+        confirmed = bool(e.get("delivery_confirmed"))
+        # Unconfirmed receipts (operator "Arrived", ETA rollovers) carry only
+        # an arrival DAY, so the calendar rule absorbs them into any count that
+        # day. Test those too, but only for a count on the SAME dock day --
+        # Punta Gorda PO 064511790048, marked Arrived for its 12/7 8:30
+        # appointment, was wiped by Cheney's 12/7 stock sheet that did not
+        # contain it.
+        if not confirmed and (e.get("source") or "") != "on_order_rollover":
             continue
         key = e.get("item_key") or ""
         if key not in counts:
@@ -226,15 +235,23 @@ def _mark_counts_that_missed_deliveries(events: list, inv: dict, usage: list,
         a, c = naive_local_dt(e.get("arrival_date")), naive_local_dt(cat)
         if a is None or c is None:
             continue
+        wh = (e.get("warehouse") or inv.get(key, {}).get("warehouse") or "")
+        if not confirmed:
+            if (_rollover_arrival(e) or "")[:10] != dock_local_day(cat, wh):
+                continue
+            a = min(a, c)
         hrs = (c - a).total_seconds() / 3600.0
         if hrs < 0 or hrs > CONFIRMED_DELIVERY_WINDOW_HOURS:
             continue
-        wh = (e.get("warehouse") or inv.get(key, {}).get("warehouse") or "")
         g = groups.setdefault((e.get("po_number") or "", wh, cat),
                               {"hrs": 0.0, "by_key": {}, "rows": []})
         g["hrs"] = max(g["hrs"], hrs)
+        # before: on-hand right now, i.e. with this receipt still on top --
+        # count_missed_delivery's projection test needs it.
         line = g["by_key"].setdefault(key, {"receipt": 0.0, "counted": counted,
-                                            "weekly_usage": wu})
+                                            "weekly_usage": wu,
+                                            "before": float(inv.get(key, {})
+                                                            .get("quantity") or 0)})
         line["receipt"] += abs(float(e.get("amount") or 0))
         g["rows"].append(idx)
     for (po, wh, cat), g in groups.items():
@@ -245,7 +262,7 @@ def _mark_counts_that_missed_deliveries(events: list, inv: dict, usage: list,
             usage[idx]["not_in_count_at"] = cat
             usage[idx]["count_missed_reason"] = why
         report.setdefault("count_missed_delivery", []).append(
-            f"PO {po} ({wh}): the {cat} count does not contain the confirmed "
+            f"PO {po} ({wh}): the {cat} count does not contain the "
             f"delivery -- {why}; receipt kept on top of it.")
 
 
