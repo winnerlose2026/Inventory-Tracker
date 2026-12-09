@@ -231,10 +231,11 @@ def _mark_counts_that_missed_deliveries(events: list, inv: dict, usage: list,
             continue
         cat, counted, wu = counts[key]
         amount = abs(float(e.get("amount") or 0))
+        # Every live receipt for a counted SKU is in on-hand now -- on top of
+        # the count, inside it, an ETA guess or not, tested below or skipped by
+        # a filter -- so all of it must come out of the no-receipt figure.
+        on_top[key] = on_top.get(key, 0.0) + amount
         if not receipt_inside_count(e, cat, _rollover_arrival(e)):
-            # Already kept on top of this count -- whatever its kind, it is in
-            # on-hand and must come out of the no-receipt figure below.
-            on_top[key] = on_top.get(key, 0.0) + amount
             continue
         if not confirmed and not e.get("arrival_confirmed"):
             continue
@@ -262,7 +263,6 @@ def _mark_counts_that_missed_deliveries(events: list, inv: dict, usage: list,
                                             "before": float(inv.get(key, {})
                                                             .get("quantity") or 0)})
         line["receipt"] += amount
-        on_top[key] = on_top.get(key, 0.0) + amount
         g["rows"].append(idx)
     # Each PO group subtracts only its own receipt to get the no-receipt
     # figure, so another live receipt for the same SKU (a second same-day PO)

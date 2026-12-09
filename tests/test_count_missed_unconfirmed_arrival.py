@@ -276,3 +276,35 @@ def test_eta_receipt_on_top_of_the_count_leaves_the_confirmed_one_absorbed(
         rep = sync._apply_events(events, dry_run=False)
         assert not rep.get("count_missed_delivery")
         assert it.load_inventory()[k]["quantity"] == 250
+
+
+def test_eta_guess_row_inside_the_count_does_not_hide_a_held_po(monkeypatch):
+    """50 cs of old stock, a Lineage-confirmed 100 cs and an ETA-guess 100 cs
+    both dated the count's day: on-hand 250. The 14:42 count shows 150 (the
+    ETA truck has not come). Every live receipt comes out of the no-receipt
+    figure, so the count is seen to hold the confirmed PO and is not called
+    missed; on-hand follows the count."""
+    with TemporaryDirectory() as td:
+        events = _setup(Path(td), monkeypatch, lambda b, o, c: c)
+        inv, usage = it.load_inventory(), it.load_usage()
+        k = _key("Plain")
+        for kk in list(inv):
+            if kk != k:
+                del inv[kk]
+        events = [e for e in events if e.item.variety == "Plain"]
+        confirmed = [u for u in usage if u["item_key"] == k][0]
+        confirmed.update(amount=-100.0, delivery_confirmed=True,
+                         arrival_date="2026-12-07T10:00:00",
+                         arrival_confirmed=False)
+        eta = dict(confirmed, po_number="ETAPO", amount=-100.0,
+                   arrival_date="2026-12-07T00:00:00")
+        eta.pop("delivery_confirmed")
+        inv[k]["quantity"] = 250.0
+        inv[k]["weekly_usage"] = 0.0
+        events[0].item.quantity = 150.0
+        events[0].item.weekly_usage = 0.0
+        it.save_inventory(inv)
+        it.save_usage([confirmed, eta])
+        rep = sync._apply_events(events, dry_run=False)
+        assert not rep.get("count_missed_delivery")
+        assert it.load_inventory()[k]["quantity"] == 150
