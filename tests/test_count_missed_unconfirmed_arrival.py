@@ -149,3 +149,78 @@ def test_second_same_day_po_does_not_hide_a_held_one(monkeypatch):
         rep = sync._apply_events(events, dry_run=False)
         assert not rep.get("count_missed_delivery")
         assert it.load_inventory()[k]["quantity"] == 145
+# ---------------------------------------------------------------------------
+# Rollover path: the count is on file first, then an operator marks the PO
+# Arrived (dated the count's day).
+# ---------------------------------------------------------------------------
+
+def _counted_inv(counted_fn, operator=True, with_check=True):
+    inv = {}
+    for v, (before, order, counted, wk) in LINES.items():
+        projected = before - order            # what we expected without the PO
+        c = counted_fn(projected, order, counted)
+        entry = {"po_number": PO, "po_revision": "", "qty": float(order), "unit": "cs",
+                 "ordered_at": "2026-11-12T00:00:00", "eta": "2026-12-07T00:00:00",
+                 "source_received_at": "2026-11-13T19:38:51Z",
+                 "source_sender": "donotreply@cheneybrothers.com"}
+        if operator:
+            entry.update(arrival_date="2026-12-07T00:00:00",
+                         arrival_source="operator", arrival_confirmed=True)
+        inv[_key(v)] = {
+            "name": f"{v} Bagel 4oz [CB - Punta Gorda]",
+            "distributor": "Cheney Brothers", "warehouse": WH, "unit": "cs",
+            "quantity": float(c), "weekly_usage": float(wk),
+            "last_count_at": COUNT_AT, "last_count_qty": float(c),
+            "on_order": [entry]}
+        if with_check:
+            inv[_key(v)]["count_check"] = {"count_at": COUNT_AT,
+                                           "projected": round(projected, 2)}
+    return inv
+
+
+def _roll(monkeypatch, inv):
+    monkeypatch.setattr(it, "load_po_delivery", lambda: {})
+    it._rollover_on_order(inv)
+    usage: list = []
+    it._append_rollover_usage(inv, usage)
+    return usage
+
+
+def test_operator_arrival_after_a_count_without_it_rolls_in(monkeypatch):
+    inv = _counted_inv(lambda p, o, c: c)
+    usage = _roll(monkeypatch, inv)
+    assert inv[_key("Plain")]["quantity"] == 46 + 32
+    assert inv[_key("Everything")]["quantity"] == 23 + 56
+    assert {r["source"] for r in usage} == {"on_order_rollover"}
+    assert all(r.get("not_in_count_at") == COUNT_AT for r in usage)
+    # A re-read of the same sheet keeps the receipt on top of it.
+    assert sync._receipts_after_count(usage, _key("Plain"), COUNT_AT, WH) == 32
+
+
+def test_operator_arrival_inside_the_count_is_absorbed(monkeypatch):
+    inv = _counted_inv(lambda p, o, c: round(p + o))
+    usage = _roll(monkeypatch, inv)
+    assert inv[_key("Plain")]["quantity"] == round(80.29)
+    assert {r["source"] for r in usage} == {"on_order_absorbed"}
+
+
+def test_an_eta_only_rollover_keeps_the_day_rule(monkeypatch):
+    inv = _counted_inv(lambda p, o, c: c, operator=False)
+    usage = _roll(monkeypatch, inv)
+    assert inv[_key("Plain")]["quantity"] == 46
+    assert {r["source"] for r in usage} == {"on_order_absorbed"}
+
+
+def test_no_recorded_projection_keeps_the_day_rule(monkeypatch):
+    inv = _counted_inv(lambda p, o, c: c, with_check=False)
+    usage = _roll(monkeypatch, inv)
+    assert inv[_key("Plain")]["quantity"] == 46
+    assert {r["source"] for r in usage} == {"on_order_absorbed"}
+
+
+def test_operator_arrival_with_a_big_shrink_count_is_absorbed(monkeypatch):
+    # Count holds the PO but sits 10 cs/SKU under the with-PO projection
+    # (178 vs 218; no-PO figure 106): a real correction, not a missed PO.
+    inv = _counted_inv(lambda p, o, c: round(p + o) - 10)
+    usage = _roll(monkeypatch, inv)
+    assert {r["source"] for r in usage} == {"on_order_absorbed"}
