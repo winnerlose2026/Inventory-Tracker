@@ -1775,6 +1775,11 @@ def _rollover_on_order(inv: dict, dry_run: bool = False) -> bool:
                 **_po_doc_identity(entry, item),
                 **({"delivery_confirmed": True}
                    if gate == "delivered" and delivered_at is not None else {}),
+                # An operator marked it Arrived (a dated, real arrival, not an
+                # ETA guess): sync_inventory tests it against a same-day count.
+                **({"arrival_confirmed": True}
+                   if (entry.get("arrival_source") or "") == "operator"
+                   and entry.get("arrival_confirmed") else {}),
                 **({"delivery_time_known": False}
                    if gate == "delivered" and delivered_at is not None
                    and not _delivery_time_known(entry, tracking) else {}),
@@ -2021,7 +2026,8 @@ def _append_rollover_usage(inv: dict, usage: list) -> None:
             # Confirmed delivery (Lineage/DC): arrival_date is a real time.
             # not_in_count_at: the count stamped then did NOT contain this
             # receipt, so re-reads of it keep the cases on top.
-            **{k: audit[k] for k in ("delivery_confirmed", "not_in_count_at",
+            **{k: audit[k] for k in ("delivery_confirmed", "arrival_confirmed",
+                                     "not_in_count_at",
                                      "count_missed_reason") if audit.get(k)},
             # Date-only confirmation: arrival_date is the delivery DAY, not a
             # time (core.util.receipt_inside_count skips the exact rule).

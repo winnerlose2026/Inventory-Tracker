@@ -49,7 +49,7 @@ def test_projection_leaves_a_count_that_holds_the_po():
     assert not count_missed_delivery(lines, 14.0)[0]
 
 
-def _setup(tmp: Path, monkeypatch, counted_fn):
+def _setup(tmp: Path, monkeypatch, counted_fn, arrived=True):
     monkeypatch.setenv("DATA_DIR", str(tmp))
     monkeypatch.setattr(it, "DATA_DIR", tmp)
     monkeypatch.setattr(it, "INVENTORY_FILE", tmp / "inventory.json")
@@ -68,6 +68,7 @@ def _setup(tmp: Path, monkeypatch, counted_fn):
                       "amount": -float(order), "unit": "cs", "po_number": PO,
                       "po_revision": "", "source": "on_order_rollover",
                       "arrival_date": "2026-12-07T00:00:00",
+                      "arrival_confirmed": arrived,
                       "timestamp": "2026-12-07T18:52:29", "warehouse": WH,
                       "note": f"PO {PO} arrived (ETA 2026-12-07)"})
     it.save_inventory(inv)
@@ -103,3 +104,48 @@ def test_same_day_count_that_holds_the_po_absorbs_it(monkeypatch):
         rep = sync._apply_events(events, dry_run=False)
         assert it.load_inventory()[_key("Plain")]["quantity"] == 80
         assert not rep.get("count_missed_delivery")
+
+
+def test_eta_guess_rollover_is_left_to_the_count(monkeypatch):
+    """A PO that rolled in on a guessed ETA has no arrival evidence: the
+    same-day count that lacks it is the truth and absorbs it."""
+    with TemporaryDirectory() as td:
+        events = _setup(Path(td), monkeypatch, lambda b, o, c: c, arrived=False)
+        rep = sync._apply_events(events, dry_run=False)
+        assert not rep.get("count_missed_delivery")
+        assert it.load_inventory()[_key("Plain")]["quantity"] == 46
+
+
+def test_real_downward_correction_is_not_called_missed():
+    # 300 on hand with a 100 cs receipt (200 without); the shelf really holds
+    # the receipt but earlier stock had drifted 80 high: count 220.
+    line = {"receipt": 100, "counted": 220, "weekly_usage": 0, "before": 300}
+    assert not count_missed_delivery([line], 14.0)[0]
+    # A count on the no-receipt figure is still missed.
+    assert count_missed_delivery([dict(line, counted=203)], 14.0)[0]
+
+
+def test_second_same_day_po_does_not_hide_a_held_one(monkeypatch):
+    """Two 100 cs POs on 50 cs of stock (250). The count of 145 holds one
+    of them; each PO is judged against the figure without ALL receipts."""
+    with TemporaryDirectory() as td:
+        tmp = Path(td)
+        events = _setup(tmp, monkeypatch, lambda b, o, c: c)
+        inv, usage = it.load_inventory(), it.load_usage()
+        k = _key("Plain")
+        for kk in list(inv):
+            if kk != k:
+                del inv[kk]
+        usage = [u for u in usage if u["item_key"] == k]
+        events = [e for e in events if e.item.variety == "Plain"]
+        inv[k]["quantity"] = 250.0
+        usage[0]["amount"] = -100.0
+        usage.append(dict(usage[0], po_number="OTHERPO2"))
+        events[0].item.quantity = 145.0
+        events[0].item.weekly_usage = 0.0
+        inv[k]["weekly_usage"] = 0.0
+        it.save_inventory(inv)
+        it.save_usage(usage)
+        rep = sync._apply_events(events, dry_run=False)
+        assert not rep.get("count_missed_delivery")
+        assert it.load_inventory()[k]["quantity"] == 145
