@@ -18,6 +18,8 @@ rewrite each other, trimmed to the newest ``TRIM_KEEP_BYTES`` (at most
 """
 from __future__ import annotations
 
+import functools
+import hashlib
 import json
 import os
 from contextlib import contextmanager
@@ -213,6 +215,41 @@ def record(entry: dict) -> None:
         note_audit_failure("activity-log", exc)
 
 
+@functools.lru_cache(maxsize=1)
+def _actor_key() -> bytes:
+    """Per-deployment key for actor labels, from the session-secret path.
+
+    Read lazily (not at import) and never derived from INVENTORY_API_TOKEN, so
+    the log reveals nothing that helps guess an API token. When no stable key
+    exists (source "random": a per-process value), use a fixed label so one
+    key name keeps one label across workers and restarts."""
+    from core.auth import derive_secret_key
+    key, source = derive_secret_key()
+    if source == "random":
+        return b"activity-actor:unkeyed"
+    return b"activity-actor:" + str(key).encode("utf-8")
+
+
+@functools.lru_cache(maxsize=256)
+def _actor_digest(raw: str, key: bytes) -> str:
+    # PBKDF2 is deliberately slow; the cache keeps it to once per distinct name.
+    return hashlib.pbkdf2_hmac(
+        "sha256", raw.encode("utf-8"), key, 100_000
+    ).hex()[:12]
+
+
+def _safe_actor(actor: str) -> str:
+    """Return a log-safe actor label.
+
+    Token identities can originate from credential-bearing environment config;
+    avoid storing those raw values in clear text in the activity log.
+    """
+    s = str(actor or "")
+    if s.startswith("token:"):
+        return "token#" + _actor_digest(s[len("token:"):], _actor_key())
+    return s
+
+
 def record_request(*, endpoint: str, method: str, path: str, status: int,
                    actor: str, body, payload) -> None:
     req = summarize_request(body)
@@ -225,7 +262,7 @@ def record_request(*, endpoint: str, method: str, path: str, status: int,
         "method": method,
         "path": path,
         "status": int(status),
-        "actor": actor,
+        "actor": _safe_actor(actor),
         "po_number": str(req.get("po_number") or ""),
         "request": req,
         "result": summarize_response(payload),

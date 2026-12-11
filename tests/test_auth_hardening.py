@@ -152,7 +152,20 @@ def test_activity_log_names_the_token(client, monkeypatch):
     finally:
         app_mod.app.config["ACTIVITY_LOG"] = False
     from core import activity
-    assert activity.load()[0]["actor"] == "token:nightly-scan"
+    actor = activity.load()[0]["actor"]
+    assert actor == activity._safe_actor("token:nightly-scan")
+    assert actor.startswith("token#")
+    assert "nightly-scan" not in actor
+
+
+def test_safe_actor_hashes_tokens_and_keeps_users():
+    from core import activity
+    a = activity._safe_actor("token:abc")
+    assert a == activity._safe_actor("token:abc")
+    assert a != activity._safe_actor("token:abd")
+    assert "abc" not in a
+    assert activity._safe_actor("alice") == "alice"
+    assert activity._safe_actor("") == ""
 
 
 # --- admin gate -----------------------------------------------------------
@@ -170,3 +183,46 @@ def test_everyone_is_admin_until_INVENTORY_ADMINS_is_set(client, monkeypatch):
     r = client.post("/api/admin/restore-inventory", json={"items": []},
                     headers=_h(MASTER))
     assert r.status_code == 400
+
+
+def test_safe_actor_key_never_comes_from_the_master_token(monkeypatch):
+    import hashlib
+    from core import activity
+    monkeypatch.delenv("FLASK_SECRET_KEY", raising=False)
+    monkeypatch.delenv("SECRET_KEY", raising=False)
+    monkeypatch.setenv("INVENTORY_API_TOKEN", "master-token-value")
+    activity._actor_key.cache_clear()
+    try:
+        got = activity._safe_actor("token:nightly-scan")
+        guess = hashlib.pbkdf2_hmac(
+            "sha256", b"nightly-scan", b"activity-actor:master-token-value",
+            100_000
+        ).hex()[:12]
+        assert got != "token#" + guess
+        monkeypatch.setenv("FLASK_SECRET_KEY", "one")
+        activity._actor_key.cache_clear()
+        a = activity._safe_actor("token:nightly-scan")
+        monkeypatch.setenv("FLASK_SECRET_KEY", "two")
+        activity._actor_key.cache_clear()
+        assert a != activity._safe_actor("token:nightly-scan")
+    finally:
+        activity._actor_key.cache_clear()
+
+
+def test_safe_actor_label_is_stable_without_a_stable_session_key(monkeypatch):
+    from core import activity, auth
+    seen = []
+
+    def fake():
+        import secrets
+        seen.append(1)
+        return secrets.token_hex(8), "random"
+    monkeypatch.setattr(auth, "derive_secret_key", fake)
+    activity._actor_key.cache_clear()
+    try:
+        a = activity._safe_actor("token:nightly-scan")
+        activity._actor_key.cache_clear()
+        assert a == activity._safe_actor("token:nightly-scan")
+        assert len(seen) == 2
+    finally:
+        activity._actor_key.cache_clear()
