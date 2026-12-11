@@ -160,6 +160,28 @@ def test_answering_a_lineage_question_is_not_a_repeat():
     cache["messages"]["m1"]["id"] = "q1"
     asked = D.lineage_already_said(yes, TRACK, cache, NOW, reply_to="m1")
     assert asked == []
+    # the send endpoint passes the Graph id, not the cache key
+    cache["messages"]["m1"]["graph_id"] = "AAMk-graph-1"
+    assert D.lineage_already_said(yes, TRACK, cache, NOW, reply_to="AAMk-graph-1") == []
+
+
+def test_cancel_or_shortage_on_a_known_appointment_is_news():
+    cache = _cache(_msg("2026-12-10T18:00:00Z", "PO 3209214C delivery 0900AM/23rd"))
+    cancelled = ("US Foods cancelled the 12/23 9:00 AM delivery appointment for PO 3209214C. "
+                 "Please hold the truck.")
+    assert D.lineage_already_said(cancelled, TRACK, cache, NOW) == []
+    short = "PO 3209214C delivered 12/23 at 9:00 AM but was rejected / 20 cs short"
+    assert D.lineage_already_said(short, TRACK, cache, NOW) == []
+
+
+def test_signature_address_does_not_switch_off_the_guard():
+    sig = "\n\nJD\n109 West 27th Street, Suite #3B, New York, NY 10001"
+    cache = _cache(_msg("2026-12-10T18:00:00Z", "PO 3209214C delivery 0900AM/23rd"))
+    same = "Hi Belinda,\n\nPO 3209214C delivery is 12/23 at 9:00 AM." + sig
+    assert D.lineage_already_said(same, TRACK, cache, NOW)
+    # a date move without a clock time still counts as news
+    stays = "Hi Belinda,\n\nPO 3209214C delivery stays 12/23." + sig
+    assert D.lineage_already_said(stays, TRACK, cache, NOW) == []
 
 
 def test_news_with_a_courtesy_question_goes_out():

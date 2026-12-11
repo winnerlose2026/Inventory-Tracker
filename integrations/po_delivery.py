@@ -1355,7 +1355,16 @@ _ASK_RE = re.compile(
 _NEWS_RE = re.compile(
     r"\b(?:short|shortage|damaged?|missing|over|broken|crushed|rejected|refused|wrong|"
     r"moved|changed|rescheduled|delayed|cancel(?:l?ed)?)\b", re.I)
+# News that is not a date move: a cancel, a rejection, a shortage. An email with
+# one of these says more than the appointment it repeats.
+_BAD_NEWS_RE = re.compile(
+    r"\b(?:short|shortage|damaged?|missing|over|broken|crushed|rejected|refused|wrong|"
+    r"cancel(?:l?ed)?)\b", re.I)
 _PICKUP_RE = re.compile(r"\bpick(?:-?up|ing|ed|s)?\b", re.I)
+# A date only states an appointment with a clock time or one of these words;
+# "109 West 27th Street" in a signature is neither.
+_APPT_WORD_RE = re.compile(
+    r"\b(?:pick(?:-?up|ing|ed|s)?|deliver\w*|appoint\w*|appt|truck|arriv\w*|dock|slot)\b", re.I)
 _CLOCK_RE = re.compile(
     r"\b(?P<h>\d{1,2}):(?P<m>\d{2})\s*(?P<ap>[ap])?\.?m?\b"
     r"|\b(?P<hm>\d{1,4})\s*(?P<ap2>[ap])\.?m\.?(?![a-z])", re.I)
@@ -1418,12 +1427,18 @@ def lineage_already_said(body_text: str, tracking: dict, cache: dict,
     named = [k for k in tracking if k and names_po(own, k)]
     msgs = list((cache or {}).get("messages", {}).values())
     threads = (cache or {}).get("threads") or {}
-    replied = (cache or {}).get("messages", {}).get(reply_to) if reply_to else None
+    # reply_to is the Graph id the send endpoint gets; the cache is keyed by
+    # internetMessageId and keeps the Graph id in graph_id. Accept either.
+    replied = None
+    if reply_to:
+        replied = (cache or {}).get("messages", {}).get(reply_to) or next(
+            (m for m in msgs if reply_to in (m.get("graph_id"), m.get("id"))), None)
     hits = []
     for key in named:
         rec = tracking.get(key) or {}
         scope = [ln for ln in lines if names_po(ln, key)] if len(named) > 1 else lines
-        dated = [ln for ln in scope if any(d[1] for d in quote_dates(ln))]
+        dated = [ln for ln in scope if any(d[1] for d in quote_dates(ln))
+                 and (_clock_minutes(ln) or _APPT_WORD_RE.search(ln))]
         ours = [_line_fact(ln) for ln in dated]
         convs = {c for c, t in threads.items() if key in (t.get("po_numbers") or [])}
         pmsgs = [m for m in msgs if (m.get("conversation_id") or "") in convs
@@ -1452,6 +1467,7 @@ def lineage_already_said(body_text: str, tracking: dict, cache: dict,
                         and names_po(own_text(replied.get("text") or ""), key)
                         and _ASK_RE.search(own_text(replied.get("text") or "")))
         if (dated and all(ours) and latest and latest[2] and not asked_us
+                and not any(_BAD_NEWS_RE.search(ln) for ln in scope)
                 and all(any(_same_fact(o, t) for t, _ln in latest[2]) for o in ours)):
             sent, frm, facts = latest
             line = next(ln for t, ln in facts if any(_same_fact(o, t) for o in ours))
