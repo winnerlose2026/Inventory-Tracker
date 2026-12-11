@@ -1032,13 +1032,13 @@
           <tbody id="pending-intransit-tbody"></tbody>
         </table>
       </div>
-      <!-- In Production: POs whose ship date lands within the next 7 days
-           (today → +7). Independent of the Status dropdown below — these
-           are imminent arrivals worth surfacing on their own. -->
+      <!-- Shipping this week: POs whose ship date is today through this
+           Sunday (weeks run Mon-Sun). Independent of the Status dropdown
+           below. Earlier days this week are in the Shipped box above. -->
       <div class="card" id="pending-inprod-card" style="margin-bottom:20px;display:none">
         <div style="padding:12px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:8px">
           <span class="badge badge-violet" style="font-size:10px">In Production</span>
-          <strong>Shipping within 7 days</strong>
+          <strong>Shipping this week</strong>
           <span id="pending-inprod-count" style="color:var(--muted);font-size:12px"></span>
         </div>
         <table class="po-table">
@@ -1058,6 +1058,33 @@
             </tr>
           </thead>
           <tbody id="pending-inprod-tbody"></tbody>
+        </table>
+      </div>
+      <!-- Shipping next week: ship date falls in next Monday through next
+           Sunday. Same rules as the box above, one week further out. -->
+      <div class="card" id="pending-nextweek-card" style="margin-bottom:20px;display:none">
+        <div style="padding:12px 20px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:8px">
+          <span class="badge badge-gray" style="font-size:10px">Next Week</span>
+          <strong>Shipping next week</strong>
+          <span id="pending-nextweek-count" style="color:var(--muted);font-size:12px"></span>
+        </div>
+        <table class="po-table">
+          <colgroup><col style="width:11%"><col style="width:11%"><col style="width:12%"><col style="width:19%"><col style="width:8%"><col style="width:8%"><col style="width:9%"><col style="width:8%"><col style="width:8%"><col style="width:6%"></colgroup>
+          <thead>
+            <tr id="pending-nextweek-thead">
+              <th>PO #</th>
+              <th>Distributor</th>
+              <th>Warehouse</th>
+              <th>Items</th>
+              <th style="text-align:right">Total cs</th>
+              <th>Ordered</th>
+              <th>Ship Date</th>
+              <th>Arrival</th>
+              <th>30-day ETA</th>
+              <th>Status</th>
+            </tr>
+          </thead>
+          <tbody id="pending-nextweek-tbody"></tbody>
         </table>
       </div>
 

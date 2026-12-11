@@ -2667,10 +2667,19 @@ function renderPendingPOs() {
   // the Status dropdown and quick-filter buttons. Excludes arrived /
   // cancelled POs. A PO can carry an Overdue tag here (if it's also >30
   // days old) and still belong in this section; that's intentional.
+  // Boxes follow the calendar week (Monday-Sunday, JD 2026-12-11):
+  //   Shipping this week = ship date today through this Sunday
+  //   Shipping next week = ship date next Monday through next Sunday
   const now = new Date();
-  renderInProductionSection(groups.filter(g =>
-    g._state !== 'arrived' && g._state !== 'cancelled' &&
-    _shipInProductionWindow(g.ship_date, now)));
+  const wk = _shipWeekBounds(now);
+  const _activeShip = (g, from, to) => {
+    if (g._state === 'arrived' || g._state === 'cancelled') return false;
+    const ship = _poDate(g.ship_date);
+    return !!ship && ship >= from && ship <= to;
+  };
+  renderInProductionSection(groups.filter(g => _activeShip(g, wk.today, wk.thisSunday)));
+  renderInProductionSection(groups.filter(g => _activeShip(g, wk.nextMonday, wk.nextSunday)),
+    'pending-nextweek');
 
   // --- In Transit section ---------------------------------------------
   // POs already shipped (ship date passed) and not yet arrived -- en route
@@ -2887,6 +2896,21 @@ function _poDate(s) {
 }
 
 // True when a ship date is set AND lands in [today, today+7].
+// Calendar-week bounds for the Pending POs ship boxes. Weeks run Monday
+// through Sunday. All values are local midnight.
+function _shipWeekBounds(now) {
+  now = now || new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const sinceMonday = (today.getDay() + 6) % 7;   // Mon=0 ... Sun=6
+  const thisSunday = new Date(today);
+  thisSunday.setDate(today.getDate() + (6 - sinceMonday));
+  const nextMonday = new Date(thisSunday);
+  nextMonday.setDate(thisSunday.getDate() + 1);
+  const nextSunday = new Date(nextMonday);
+  nextSunday.setDate(nextMonday.getDate() + 6);
+  return { today, thisSunday, nextMonday, nextSunday };
+}
+
 function _shipInProductionWindow(shipDate, now) {
   const ship = _poDate(shipDate);
   if (!ship) return false;
@@ -3546,10 +3570,13 @@ function _pendingRowHtml(g, now) {
     </tr>${_poAbsorbPromptHtml(g)}`;
 }
 
-function renderInProductionSection(list) {
-  const card = document.getElementById('pending-inprod-card');
-  const tbody = document.getElementById('pending-inprod-tbody');
-  const countEl = document.getElementById('pending-inprod-count');
+// Renders a ship-date box on the Pending POs tab. idPrefix picks the box:
+// 'pending-inprod' (Shipping this week) or 'pending-nextweek'.
+function renderInProductionSection(list, idPrefix) {
+  idPrefix = idPrefix || 'pending-inprod';
+  const card = document.getElementById(idPrefix + '-card');
+  const tbody = document.getElementById(idPrefix + '-tbody');
+  const countEl = document.getElementById(idPrefix + '-count');
   if (!card || !tbody) return;
   list = (list || []).slice()
     .sort((a, b) => (a.ship_date || '').localeCompare(b.ship_date || ''));
