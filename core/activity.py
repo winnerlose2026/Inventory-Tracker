@@ -18,6 +18,7 @@ rewrite each other, trimmed to the newest ``TRIM_KEEP_BYTES`` (at most
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from contextlib import contextmanager
@@ -213,6 +214,20 @@ def record(entry: dict) -> None:
         note_audit_failure("activity-log", exc)
 
 
+def _safe_actor(actor: str) -> str:
+    """Return a log-safe actor label.
+
+    Token identities can originate from credential-bearing environment config;
+    avoid storing those raw values in clear text in the activity log.
+    """
+    s = str(actor or "")
+    if s.startswith("token:"):
+        raw = s[len("token:"):]
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+        return f"token#{digest}"
+    return s
+
+
 def record_request(*, endpoint: str, method: str, path: str, status: int,
                    actor: str, body, payload) -> None:
     req = summarize_request(body)
@@ -225,7 +240,7 @@ def record_request(*, endpoint: str, method: str, path: str, status: int,
         "method": method,
         "path": path,
         "status": int(status),
-        "actor": actor,
+        "actor": _safe_actor(actor),
         "po_number": str(req.get("po_number") or ""),
         "request": req,
         "result": summarize_response(payload),
