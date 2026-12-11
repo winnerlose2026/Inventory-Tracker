@@ -18,8 +18,8 @@ rewrite each other, trimmed to the newest ``TRIM_KEEP_BYTES`` (at most
 """
 from __future__ import annotations
 
+import functools
 import hashlib
-import hmac
 import json
 import os
 from contextlib import contextmanager
@@ -218,6 +218,14 @@ def record(entry: dict) -> None:
         note_audit_failure("activity-log", exc)
 
 
+@functools.lru_cache(maxsize=256)
+def _actor_digest(raw: str) -> str:
+    # PBKDF2 is deliberately slow; the cache keeps it to once per distinct name.
+    return hashlib.pbkdf2_hmac(
+        "sha256", raw.encode("utf-8"), _ACTOR_HASH_KEY, 100_000
+    ).hex()[:12]
+
+
 def _safe_actor(actor: str) -> str:
     """Return a log-safe actor label.
 
@@ -226,13 +234,7 @@ def _safe_actor(actor: str) -> str:
     """
     s = str(actor or "")
     if s.startswith("token:"):
-        raw = s[len("token:"):]
-        digest = hmac.new(
-            _ACTOR_HASH_KEY,
-            raw.encode("utf-8"),
-            hashlib.sha256,
-        ).hexdigest()[:12]
-        return f"token#{digest}"
+        return "token#" + _actor_digest(s[len("token:"):])
     return s
 
 
