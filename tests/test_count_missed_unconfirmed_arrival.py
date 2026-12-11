@@ -308,3 +308,25 @@ def test_eta_guess_row_inside_the_count_does_not_hide_a_held_po(monkeypatch):
         rep = sync._apply_events(events, dry_run=False)
         assert not rep.get("count_missed_delivery")
         assert it.load_inventory()[k]["quantity"] == 150
+
+
+def test_old_receipts_already_in_the_last_count_do_not_hide_a_missed_po(monkeypatch):
+    """Nearly every SKU has earlier POs in the ledger. Those dated before the
+    item's last count are part of that count, so they must not come out of the
+    no-receipt figure: the same-day count that lacks the new PO is still seen
+    as missed and the receipt stays on top."""
+    with TemporaryDirectory() as td:
+        events = _setup(Path(td), monkeypatch, lambda b, o, c: c)
+        usage = it.load_usage()
+        old = []
+        for n in range(20):
+            for u in list(usage):
+                old.append(dict(u, po_number=f"OLD{n}", amount=-112.0,
+                                arrival_date="2026-11-10T00:00:00",
+                                timestamp="2026-11-10T18:00:00"))
+        it.save_usage(usage + old)
+        rep = sync._apply_events(events, dry_run=False)
+        after = it.load_inventory()
+        assert rep.get("count_missed_delivery")
+        assert after[_key("Plain")]["quantity"] == 46 + 32
+        assert after[_key("Everything")]["quantity"] == 23 + 56

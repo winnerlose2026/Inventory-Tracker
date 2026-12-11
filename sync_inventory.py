@@ -214,7 +214,9 @@ def _mark_counts_that_missed_deliveries(events: list, inv: dict, usage: list,
     if not counts:
         return
     groups: dict = {}
-    on_top: dict = {}       # item_key -> cs of live receipts counted in on-hand
+    # item_key -> {usage row index: cs} of the live receipts that sit on top of
+    # the item's CURRENT count, i.e. that on-hand holds beyond that count.
+    on_top: dict = {}
     for idx, e in enumerate(usage):
         if not rollover_row_live(e):
             continue
@@ -231,10 +233,15 @@ def _mark_counts_that_missed_deliveries(events: list, inv: dict, usage: list,
             continue
         cat, counted, wu = counts[key]
         amount = abs(float(e.get("amount") or 0))
-        # Every live receipt for a counted SKU is in on-hand now -- on top of
-        # the count, inside it, an ETA guess or not, tested below or skipped by
-        # a filter -- so all of it must come out of the no-receipt figure.
-        on_top[key] = on_top.get(key, 0.0) + amount
+        # A receipt the item's current count does not hold is in on-hand on
+        # top of it -- an ETA guess or not, tested below or skipped by a
+        # filter -- so it must come out of the no-receipt figure. One the
+        # current count already holds is part of that count (months of earlier
+        # POs are), so it stays.
+        item_wh = e.get("warehouse") or inv.get(key, {}).get("warehouse") or ""
+        if not receipt_inside_count(e, inv.get(key, {}).get("last_count_at") or "",
+                                    _rollover_arrival(e), warehouse=item_wh):
+            on_top.setdefault(key, {})[idx] = amount
         if not receipt_inside_count(e, cat, _rollover_arrival(e)):
             continue
         if not confirmed and not e.get("arrival_confirmed"):
@@ -264,13 +271,17 @@ def _mark_counts_that_missed_deliveries(events: list, inv: dict, usage: list,
                                                             .get("quantity") or 0)})
         line["receipt"] += amount
         g["rows"].append(idx)
+        # The receipt under test is on top of on-hand even when a same-day
+        # count of the item already held it.
+        on_top.setdefault(key, {})[idx] = amount
     # Each PO group subtracts only its own receipt to get the no-receipt
     # figure, so another live receipt for the same SKU (a second same-day PO)
     # would stay inside "without" and make a count that holds it look missed.
     # Take the others out of ``before``; a lone PO is unchanged.
     for g in groups.values():
         for key, line in g["by_key"].items():
-            line["before"] -= max(0.0, on_top.get(key, 0.0) - line["receipt"])
+            line["before"] -= max(0.0, sum(on_top.get(key, {}).values())
+                                  - line["receipt"])
     for (po, wh, cat), g in groups.items():
         # An operator-marked arrival has only a day, so no delivery time to
         # measure burn from: judge it by the projection test alone.
