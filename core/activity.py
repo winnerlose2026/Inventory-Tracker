@@ -19,6 +19,7 @@ rewrite each other, trimmed to the newest ``TRIM_KEEP_BYTES`` (at most
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import os
 from contextlib import contextmanager
@@ -27,6 +28,9 @@ from datetime import datetime
 KEEP_LINES = 20000
 TRIM_BYTES = 8 * 1024 * 1024
 TRIM_KEEP_BYTES = TRIM_BYTES // 2    # hysteresis: trim well below the cap
+_ACTOR_HASH_KEY = (os.environ.get("FLASK_SECRET_KEY")
+                   or os.environ.get("INVENTORY_API_TOKEN")
+                   or "activity-log-key").encode("utf-8")
 
 # Endpoint -> what the operator would call it.
 LABELS = {
@@ -223,7 +227,11 @@ def _safe_actor(actor: str) -> str:
     s = str(actor or "")
     if s.startswith("token:"):
         raw = s[len("token:"):]
-        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+        digest = hmac.new(
+            _ACTOR_HASH_KEY,
+            raw.encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()[:12]
         return f"token#{digest}"
     return s
 
