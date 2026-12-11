@@ -285,6 +285,20 @@ def _gate_requests():
     return redirect(url_for("login", next=nxt))
 
 
+def _activity_actor_name(session_user) -> str:
+    """The signed-in user's name for the activity log, spelled as it is in
+    INVENTORY_USERNAMES. Taken from the configured list, not copied out of the
+    session cookie, which also carries the password fingerprint (CodeQL
+    py/clear-text-storage-sensitive-data, alert 106)."""
+    want = str(session_user or "").strip().lower()
+    raw = (os.environ.get("INVENTORY_USERNAMES")
+           or os.environ.get("INVENTORY_USERNAME", ""))
+    for name in (u.strip() for u in raw.split(",")):
+        if name and name.lower() == want:
+            return name
+    return "user"
+
+
 @app.after_request
 def _record_activity(response):
     """Action log (core/activity.py): every change request under /api/ --
@@ -299,7 +313,7 @@ def _record_activity(response):
             return response
         from core.activity import record_request
         if _user_logged_in():
-            actor = str(session.get("user") or "user")
+            actor = _activity_actor_name(session.get("user"))
         elif getattr(g, "auth_scope", "") == "delivery":
             actor = "Lineage task (delivery key)"
         elif getattr(g, "auth_token_name", ""):
@@ -542,6 +556,9 @@ def _login_clear(ip: str) -> None:
     _throttle_update(_clear)
 
 
+_LOGIN_NEXT_PAGES = {"/": "/", "/report-status": "/report-status"}
+
+
 @app.route("/login", methods=["GET", "POST"])
 def login():
     error = None
@@ -555,6 +572,12 @@ def login():
             or _up_r(_uj_r(request.host_url, next_url)).netloc
                != _up_r(request.host_url).netloc):
         next_url = "/"
+    # Then redirect only to one of the app's own pages, looked up in a fixed
+    # table so the value handed to redirect() is never the request string
+    # (CodeQL py/url-redirection, alert 107). The only browser pages behind
+    # login are "/" and "/report-status"; their query strings carry nothing
+    # the login hop needs to keep.
+    next_url = _LOGIN_NEXT_PAGES.get(_up_r(next_url).path, "/")
 
     if request.method == "POST":
         ip = _client_ip()
