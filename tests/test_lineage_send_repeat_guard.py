@@ -238,3 +238,21 @@ def test_new_date_without_a_clock_time_plus_a_question_goes_out():
     held = D.lineage_already_said(ask, TRACK, cache, NOW)
     assert held and held[0]["kind"] == "ask"
     assert not D._ADDR_RE.search("US Foods now wants PO 3209214C on 12/16 instead.")
+
+
+def test_five_digit_numbers_and_common_words_do_not_look_like_an_address():
+    for line in (
+        "US Foods appt #58213: PO 3209214C on 12/16 at 9:00 AM. Can you confirm?",
+        "US Foods now wants PO 3209214C on 12/16 -- is there any way you can take it?",
+        "PO 3209214C moved to 12/16, 2 drivers on the way. Floor space ok?",
+    ):
+        assert not D._ADDR_RE.search(line), line
+    for line in ("109 West 27th Street, Suite #3B, New York, NY 10001",
+                 "New York, NY 10001", "500 Main St."):
+        assert D._ADDR_RE.search(line), line
+    cache = _cache(_msg("2026-12-11T15:00:00Z", "PO 3209214C delivery 0800AM/14th"))
+    for body in (
+        "US Foods appt #58213: PO 3209214C on 12/16 at 9:00 AM. Can you confirm?",
+        "US Foods now wants PO 3209214C on 12/16 -- is there any way you can take it?",
+    ):
+        assert D.lineage_already_said(body, TRACK, cache, NOW) == [], body

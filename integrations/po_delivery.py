@@ -1363,9 +1363,12 @@ _BAD_NEWS_RE = re.compile(
 _PICKUP_RE = re.compile(r"\bpick(?:-?up|ing|ed|s)?\b", re.I)
 # A street address in a signature ("109 West 27th Street, Suite #3B") has a
 # date-looking number but states no appointment.
+# Only a house number plus a street-type word, or a state and zip, counts: a
+# bare "way", "floor" or 5-digit appointment number is ordinary prose.
 _ADDR_RE = re.compile(
-    r"\b(?:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|suite|ste|floor|"
-    r"highway|hwy|lane|ln|way)\b\.?[ ,]|\b\d{5}(?:-\d{4})?\b", re.I)
+    r"\b\d{1,5}\s+(?:[\w.]+\s+){0,3}(?i:street|st|avenue|ave|road|rd|boulevard|blvd|"
+    r"drive|highway|hwy|lane|ln)\b"
+    r"|\b[A-Z]{2},?\s+\d{5}(?:-\d{4})?\b")
 _CLOCK_RE = re.compile(
     r"\b(?P<h>\d{1,2}):(?P<m>\d{2})\s*(?P<ap>[ap])?\.?m?\b"
     r"|\b(?P<hm>\d{1,4})\s*(?P<ap2>[ap])\.?m\.?(?![a-z])", re.I)
