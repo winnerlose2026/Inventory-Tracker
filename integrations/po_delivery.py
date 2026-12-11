@@ -1177,7 +1177,17 @@ _UNTIL_DAY = re.compile(
     re.I)
 _NEXT_WEEK = re.compile(r"\bnext\s+week\b", re.I)
 _UNTIL_TOMORROW = re.compile(r"\buntil\s+tomorrow\b", re.I)
-_LINE_SPLIT = re.compile(r"\n|(?<=[.!?])\s+(?=[A-Z])")
+# One whitespace char, not \s+: a run of spaces before a lookahead that fails
+# is quadratic (CodeQL py/polynomial-redos). Use _split_lines, which collapses
+# runs of blanks first.
+_LINE_SPLIT = re.compile(r"\n|(?<=[.!?])\s(?=[A-Z])")
+_BLANK_RUN = re.compile(r"[^\S\n]+")
+
+
+def _split_lines(text: str) -> list:
+    """Stripped, non-empty lines and sentences of `text`."""
+    return [ln.strip() for ln in _LINE_SPLIT.split(_BLANK_RUN.sub(" ", text or ""))
+            if ln.strip()]
 
 
 def _at(day: datetime, hour: int) -> datetime:
@@ -1287,7 +1297,7 @@ def told_to_wait(rec: dict, ask: str, messages: list, po_numbers: list,
             continue
         who = person_name(frm) or reporter_name(frm) or frm
         day = sent.astimezone(_ET).strftime("%a %m/%d")
-        lines = [ln.strip() for ln in _LINE_SPLIT.split(own) if ln.strip()]
+        lines = _split_lines(own)
 
         for ln in lines if how != "others" else ():
             if not _COMPLAINT.search(ln):
@@ -1324,6 +1334,175 @@ def told_to_wait(rec: dict, ask: str, messages: list, po_numbers: list,
             reason = (f"{who} answered about it on {day} -- giving them {span} "
                       "before asking again")
     return complaint or reason
+
+
+# ---------------------------------------------------------------------------
+# Every email to Lineage, whoever writes it (JD 12/11). Belinda told us on
+# 12/10 that La Mirada moved 3209214C to 0900AM/23rd with pickup 1100AM/18th;
+# on 12/11 US Foods confirmed the same appointment to us, the tracker took the
+# date from US Foods' email, and a session "updated" Belinda with it at 12:36:
+# "I sent this information to you yesterday." The follow-up job already reads
+# the thread before asking (told_to_wait); one-off sends through
+# /api/email/send did not. lineage_already_said() is that check for any send.
+# ---------------------------------------------------------------------------
+
+LINEAGE_DOMAINS = ("onelineage.com", "lineagelogistics.com")
+REPEAT_LOOKBACK = timedelta(days=30)
+_ASK_RE = re.compile(
+    r"\?|\b(?:can|could|would)\s+you\b|\bplease\s+(?:send|confirm|advise|let\s+(?:us|me)\s+know)"
+    r"|\bany\s+update\b|\bdo\s+you\s+have\b|\blooking\s+for\b|\bchecking\s+in\b", re.I)
+# Something we are telling them, not just asking: a shortage, a damage, a move.
+_NEWS_RE = re.compile(
+    r"\b(?:short|shortage|damaged?|missing|over|broken|crushed|rejected|refused|wrong|"
+    r"moved|changed|rescheduled|delayed|cancel(?:l?ed)?)\b", re.I)
+# News that is not a date move: a cancel, a rejection, a shortage. An email with
+# one of these says more than the appointment it repeats.
+_BAD_NEWS_RE = re.compile(
+    r"\b(?:short|shortage|damaged?|missing|over|broken|crushed|rejected|refused|wrong|"
+    r"cancel(?:l?ed)?)\b", re.I)
+_PICKUP_RE = re.compile(r"\bpick(?:-?up|ing|ed|s)?\b", re.I)
+# A street address in a signature ("109 West 27th Street, Suite #3B") has a
+# date-looking number but states no appointment.
+# Only a house number plus a street-type word, or a state and zip, counts: a
+# bare "way", "floor" or 5-digit appointment number is ordinary prose.
+_ADDR_RE = re.compile(
+    r"\b\d{1,5}\s+(?:(?:[A-Z][\w.]*|\d+(?:st|nd|rd|th))\s+){1,3}"
+    r"(?i:street|st|avenue|ave|road|rd|boulevard|blvd|drive|highway|hwy|lane|ln)\b"
+    r"|\b[A-Z]{2},?\s+\d{5}(?:-\d{4})?\b")
+_CLOCK_RE = re.compile(
+    r"\b(?P<h>\d{1,2}):(?P<m>\d{2})\s*(?P<ap>[ap])?\.?m?\b"
+    r"|\b(?P<hm>\d{1,4})\s*(?P<ap2>[ap])\.?m\.?(?![a-z])", re.I)
+
+
+def is_lineage_addr(addr: str) -> bool:
+    """Lineage's own domains, subdomains included."""
+    d = _domain(addr)
+    return any(d == x or d.endswith("." + x) for x in LINEAGE_DOMAINS)
+
+
+def _clock_minutes(text: str) -> set:
+    """Minutes after midnight for every clock time in `text` ("9:00 AM",
+    "0900AM", "1556PM"), dates removed first."""
+    out = set()
+    for m in _CLOCK_RE.finditer(_DATE_TOKEN.sub(" ", text or "")):
+        if m.group("h") is not None:
+            h, mi, ap = int(m.group("h")), int(m.group("m")), (m.group("ap") or "").lower()
+        else:
+            raw, ap = m.group("hm"), (m.group("ap2") or "").lower()
+            h, mi = (int(raw), 0) if len(raw) <= 2 else (int(raw[:-2]), int(raw[-2:]))
+        if ap == "p" and h < 12:
+            h += 12
+        elif ap == "a" and h == 12:
+            h = 0
+        if h < 24 and mi < 60:
+            out.add(h * 60 + mi)
+    return out
+
+
+def _line_fact(line: str):
+    """(role, (month|None, day), minutes) when the line states exactly one date
+    and one clock time, else None. role is "pickup" or "delivery"."""
+    dates = {d for d in quote_dates(line) if d[1]}
+    times = _clock_minutes(line)
+    if len(dates) != 1 or len(times) != 1:
+        return None
+    return ("pickup" if _PICKUP_RE.search(line) else "delivery",
+            next(iter(dates)), next(iter(times)))
+
+
+def _same_fact(ours, theirs) -> bool:
+    (r1, (m1, d1), t1), (r2, (m2, d2), t2) = ours, theirs
+    return r1 == r2 and t1 == t2 and d1 == d2 and (m1 is None or m2 is None or m1 == m2)
+
+
+def lineage_already_said(body_text: str, tracking: dict, cache: dict,
+                         now: datetime, distributors: Optional[dict] = None,
+                         reply_to: str = "") -> list:
+    """POs this email to Lineage would ask or tell them about again. Each hit
+    {po_number, kind, why}: kind "repeat" when every appointment the email
+    states for the PO (pickup or delivery, date AND time) is what Lineage said
+    in its latest dated message about it (last 30 days); kind "ask" when the
+    email only asks about a PO that told_to_wait() says not to ask about yet,
+    or that Lineage already confirmed delivered. An email that gives a date or
+    a fact of its own is news, never an ask. When unsure, nothing is refused:
+    the check exists to stop a repeat, not to hold back an update."""
+    own = own_text(body_text or "")
+    lines = _split_lines(own)
+    named = [k for k in tracking if k and names_po(own, k)]
+    msgs = list((cache or {}).get("messages", {}).values())
+    threads = (cache or {}).get("threads") or {}
+    # reply_to is the Graph id the send endpoint gets; the cache is keyed by
+    # internetMessageId and keeps the Graph id in graph_id. Accept either.
+    replied = None
+    if reply_to:
+        replied = (cache or {}).get("messages", {}).get(reply_to) or next(
+            (m for m in msgs if reply_to in (m.get("graph_id"), m.get("id"))), None)
+    hits = []
+    for key in named:
+        rec = tracking.get(key) or {}
+        scope = [ln for ln in lines if names_po(ln, key)] if len(named) > 1 else lines
+        dated = [ln for ln in scope if any(d[1] for d in quote_dates(ln))
+                 and not (_ADDR_RE.search(ln) and not names_po(ln, key)
+                          and not _CLOCK_RE.search(ln))]
+        ours = [_line_fact(ln) for ln in dated]
+        convs = {c for c, t in threads.items() if key in (t.get("po_numbers") or [])}
+        pmsgs = [m for m in msgs if (m.get("conversation_id") or "") in convs
+                 or names_po(own_text(m.get("text") or ""), key)]
+        # Lineage's latest dated statement about the PO. Older ones were
+        # replaced by it, so a date moving back to one of them is news.
+        latest = None
+        for m in pmsgs:
+            frm = (m.get("from") or "").lower()
+            sent = parse_dt(m.get("sent") or "")
+            if (not is_lineage_addr(frm) or sent is None
+                    or now - sent > REPEAT_LOOKBACK or is_auto_reply(m)):
+                continue
+            mt = own_text(m.get("text") or "")
+            if not names_po(mt, key):
+                continue
+            others = [k for k in tracking if k != key and names_po(mt, k)]
+            mscope = [ln for ln in _split_lines(mt) if not others or names_po(ln, key)]
+            # A line that asks us something states nothing Lineage told us.
+            told = [ln for ln in mscope if not _ASK_RE.search(ln)]
+            facts = [(f, ln) for ln in told for f in [_line_fact(ln)] if f]
+            if any(d[1] for ln in told for d in quote_dates(ln)) and (
+                    latest is None or sent > latest[0]):
+                latest = (sent, frm, facts)
+        asked_us = bool(replied and is_lineage_addr(replied.get("from") or "")
+                        and names_po(own_text(replied.get("text") or ""), key)
+                        and _ASK_RE.search(own_text(replied.get("text") or "")))
+        if (dated and all(ours) and latest and latest[2] and not asked_us
+                and not any(_BAD_NEWS_RE.search(ln) for ln in scope)
+                and all(any(_same_fact(o, t) for t, _ln in latest[2]) for o in ours)):
+            sent, frm, facts = latest
+            line = next(ln for t, ln in facts if any(_same_fact(o, t) for o in ours))
+            hits.append({"po_number": key, "kind": "repeat",
+                         "why": f"{person_name(frm) or frm} already told us this on "
+                                f"{sent.astimezone(_ET).strftime('%a %m/%d %I:%M %p')}: "
+                                f"\"{line[:140]}\""})
+            continue
+        if dated or any(_NEWS_RE.search(ln) for ln in scope):
+            continue                       # it gives a date or a fact: not a bare ask
+        if any(_ASK_RE.search(ln) for ln in scope):
+            if rec.get("status") == "delivered" and rec.get("delivery_final") is not False:
+                hits.append({"po_number": key, "kind": "ask",
+                             "why": "already confirmed delivered "
+                                    f"{(rec.get('delivered_at') or '')[:10]}"})
+                continue
+            appt = parse_dt(rec.get("delivery_appt") or "")
+            kind = "confirm_delivery" if appt and appt < now else "schedule"
+            # Same inputs as the follow-up job: this PO's threads, their POs,
+            # and the shorter US Foods / Cheney hold.
+            priority = is_priority_distributor(
+                rec.get("distributor") or (distributors or {}).get(key) or "")
+            for c in sorted(convs) or [""]:
+                tpos = list(dict.fromkeys((threads.get(c) or {}).get("po_numbers") or [key]))
+                cmsgs = [m for m in pmsgs if (m.get("conversation_id") or "") == c] if c else pmsgs
+                why = told_to_wait(rec, kind, cmsgs, tpos, now, priority=priority)
+                if why:
+                    hits.append({"po_number": key, "kind": "ask", "why": why})
+                    break
+    return hits
 
 
 # The people who answer on the Lineage threads, for a greeting and a hold
