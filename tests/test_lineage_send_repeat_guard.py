@@ -81,7 +81,7 @@ def test_send_endpoint_refuses_repeats_to_lineage_only(monkeypatch):
     import integrations.po_delivery as P
     real = P.lineage_already_said
     monkeypatch.setattr(P, "lineage_already_said",
-                        lambda t, tr, c, now: real(t, tr, c, NOW))
+                        lambda t, tr, c, now, **kw: real(t, tr, c, NOW, **kw))
     body = {"body": SENT_1236}
     assert E._lineage_repeat_check(body, ["bmorris@onelineage.com"])
     assert E._lineage_repeat_check(body, ["robin.bell@usfoods.com"]) == []
@@ -89,3 +89,117 @@ def test_send_endpoint_refuses_repeats_to_lineage_only(monkeypatch):
                                    ["bmorris@onelineage.com"]) == []
     html = {"html": "<p>" + SENT_1236.replace("\n", "<br>") + "</p>"}
     assert E._lineage_repeat_check(html, ["bmorris@onelineage.com"])
+
+
+def test_html_to_text_handles_pathological_input_fast():
+    """CodeQL py/polynomial-redos: a long run of '<' must not go quadratic."""
+    import time
+    from blueprints.email import _html_to_text
+    t0 = time.time()
+    _html_to_text("<" * 200000)
+    assert time.time() - t0 < 2
+
+
+def test_html_to_text_keeps_line_breaks_and_entities():
+    from blueprints.email import _html_to_text
+    out = _html_to_text("<p>PO 3209214C &amp; more</p><div>Pickup<br/>Fri 12/18</div>")
+    lines = [ln.strip() for ln in out.split("\n") if ln.strip()]
+    assert lines == ["PO 3209214C & more", "Pickup", "Fri 12/18"]
+
+
+def test_line_split_long_space_run_is_fast_and_equivalent():
+    import time
+    t0 = time.time()
+    D._split_lines("a." + " " * 100000 + "b")
+    assert time.time() - t0 < 2
+    parts = D._split_lines("Done.   Next line\nThird")
+    assert parts == ["Done.", "Next line", "Third"]
+
+
+def _cache(*msgs):
+    return {"threads": CACHE["threads"],
+            "messages": {f"m{i}": m for i, m in enumerate(msgs)}}
+
+
+def _msg(sent, text, frm=BEL):
+    return {"conversation_id": "c13", "from": frm, "sent": sent, "text": text}
+
+
+def test_moving_back_to_a_date_lineage_replaced_is_news():
+    """Lineage gave 12/20 on 12/05 and replaced it on 12/10; a move back to 12/20
+    is not something they already told us."""
+    cache = _cache(_msg("2026-12-05T18:00:00Z", "PO 3209214C delivery 0800AM/20th"),
+                   _msg("2026-12-10T18:00:00Z", "PO 3209214C delivery 0900AM/23rd"))
+    back = "Hi Belinda,\n\nPO 3209214C delivery is now 12/20 at 8:00 AM.\n\nThanks"
+    assert D.lineage_already_said(back, TRACK, cache, NOW) == []
+    same = "Hi Belinda,\n\nPO 3209214C delivery is 12/23 at 9:00 AM.\n\nThanks"
+    assert D.lineage_already_said(same, TRACK, cache, NOW)
+
+
+def test_a_new_time_or_role_on_a_known_day_is_news():
+    cache = _cache(_msg("2026-12-10T18:00:00Z",
+                        "delivery appt changed to 0900AM/23rd for PO 3209214C\nWe can pick up 1100AM/18th"))
+    later = "Hi,\n\nPO 3209214C: US Foods moved the appointment to 2:00 PM 12/23."
+    assert D.lineage_already_said(later, TRACK, cache, NOW) == []
+    role = "Hi,\n\nPO 3209214C delivery is now 12/18 at 11:00 AM."
+    assert D.lineage_already_said(role, TRACK, cache, NOW) == []
+    no_time = "Hi,\n\nPO 3209214C delivery stays 12/23."
+    assert D.lineage_already_said(no_time, TRACK, cache, NOW) == []
+
+
+def test_answering_a_lineage_question_is_not_a_repeat():
+    cache = _cache(_msg("2026-12-11T15:00:00Z",
+                        "Can you confirm PO 3209214C delivery is still 0900AM/23rd?"))
+    yes = "Yes -- PO 3209214C is still set for 12/23 at 9:00 AM."
+    assert D.lineage_already_said(yes, TRACK, cache, NOW) == []
+    # their statement, then a later question: the question adds nothing to what they said
+    cache = _cache(_msg("2026-12-10T18:00:00Z", "PO 3209214C delivery 0900AM/23rd"),
+                   _msg("2026-12-11T15:00:00Z", "Is PO 3209214C still 12/23?"))
+    assert D.lineage_already_said(yes, TRACK, cache, NOW)
+    cache["messages"]["m1"]["text"] = "Is PO 3209214C still 12/23 0900AM?"
+    cache["messages"]["m1"]["id"] = "q1"
+    asked = D.lineage_already_said(yes, TRACK, cache, NOW, reply_to="m1")
+    assert asked == []
+
+
+def test_news_with_a_courtesy_question_goes_out():
+    cache = _cache(_msg("2026-12-11T15:00:00Z", "PO 3209214C delivery 0900AM/23rd"))
+    moved = "US Foods moved PO 3209214C to 12/22 at 9 AM. Can you confirm pickup still works?"
+    assert D.lineage_already_said(moved, TRACK, cache, NOW) == []
+    short = "PO 1248798 arrived 20 cs short -- can you check?"
+    assert D.lineage_already_said(short, TRACK, cache, NOW) == []
+
+
+def test_us_foods_ask_uses_the_24h_hold():
+    # Belinda answered 30 weekday hours ago: fine for a US Foods PO (24h hold),
+    # still held for anyone else (48h).
+    now = datetime(2026, 12, 11, 17, 36, tzinfo=UTC)
+    cache = _cache(_msg("2026-12-10T10:00:00Z", "2897175G delivery 0800AM/14th"))
+    ask = "Hi Belinda,\n\nAny update on PO 2897175G?"
+    assert D.lineage_already_said(ask, TRACK, cache, now,
+                                  distributors={"2897175G": "US Foods"}) == []
+    assert D.lineage_already_said(ask, TRACK, cache, now,
+                                  distributors={"2897175G": "Other Dist"})
+
+
+def test_lineage_subdomains_and_second_domain_count():
+    assert D.is_lineage_addr("x@us.onelineage.com")
+    assert D.is_lineage_addr("x@lineagelogistics.com")
+    assert not D.is_lineage_addr("x@notonelineage.com")
+    cache = _cache(_msg("2026-12-10T18:00:00Z", "PO 3209214C delivery 0900AM/23rd",
+                        frm="x@lineagelogistics.com"))
+    assert D.lineage_already_said("PO 3209214C delivery is 12/23 at 9:00 AM",
+                                  TRACK, cache, NOW)
+
+
+def test_api_token_caller_cannot_override(monkeypatch):
+    import blueprints.email as E
+    monkeypatch.setattr("inventory_tracker.load_po_delivery", lambda: TRACK)
+    monkeypatch.setattr("inventory_tracker.load_po_delivery_threads", lambda: CACHE)
+    import integrations.po_delivery as P
+    real = P.lineage_already_said
+    monkeypatch.setattr(P, "lineage_already_said",
+                        lambda t, tr, c, now, **kw: real(t, tr, c, NOW, **kw))
+    body = {"body": SENT_1236, "allow_repeat": True, "repeat_reason": "ok"}
+    assert E._lineage_repeat_check(body, ["bmorris@onelineage.com"], token_caller=True)
+    assert E._lineage_repeat_check(body, ["bmorris@onelineage.com"], token_caller=False) == []

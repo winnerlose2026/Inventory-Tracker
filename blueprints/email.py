@@ -5,6 +5,7 @@ import contextlib
 import os
 import re
 from datetime import datetime, timedelta
+from html.parser import HTMLParser
 
 from flask import Blueprint, jsonify, request
 
@@ -798,29 +799,70 @@ def _reply_original_allowed(msg: dict) -> bool:
 
 # --- /api/email/send duplicate protection ------------------------------------
 SEND_DEDUP_TTL = timedelta(hours=24)
-def _lineage_repeat_check(body: dict, recipients: list) -> list:
+class _HtmlText(HTMLParser):
+    """Visible text of an HTML email, line breaks at block ends. A parser, not
+    a tag regex: `<[^>]+>` backtracks badly on a long run of `<`
+    (CodeQL py/polynomial-redos)."""
+
+    _BREAKS = {"br", "p", "div", "li"}
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+
+    def handle_starttag(self, tag, attrs):
+        self.parts.append("\n" if tag == "br" else " ")
+
+    def handle_startendtag(self, tag, attrs):
+        self.parts.append("\n" if tag == "br" else " ")
+
+    def handle_endtag(self, tag):
+        self.parts.append("\n" if tag in self._BREAKS else " ")
+
+    def handle_data(self, data):
+        self.parts.append(data)
+
+
+def _html_to_text(html_str: str) -> str:
+    parser = _HtmlText()
+    try:
+        parser.feed(html_str)
+        parser.close()
+    except Exception:  # noqa: BLE001 - malformed HTML: use what was parsed
+        pass
+    return "".join(parser.parts)
+
+
+def _lineage_repeat_check(body: dict, recipients: list, token_caller: bool = False) -> list:
     """Hits from po_delivery.lineage_already_said for an email going to
     Lineage, [] otherwise. JD's explicit override: allow_repeat true with a
-    non-empty repeat_reason (logged). A failure to read the tracker never
-    blocks a send."""
-    from integrations.po_delivery import LINEAGE_DOMAIN, lineage_already_said
-    if not any(str(a).lower().endswith(LINEAGE_DOMAIN) for a in recipients):
+    non-empty repeat_reason from a signed-in user (logged); an API-token
+    caller cannot override. A failure to read the tracker never blocks a
+    send."""
+    from integrations.po_delivery import is_lineage_addr, lineage_already_said
+    if not any(is_lineage_addr(str(a)) for a in recipients):
         return []
-    if body.get("allow_repeat") and str(body.get("repeat_reason") or "").strip():
+    if (not token_caller and body.get("allow_repeat")
+            and str(body.get("repeat_reason") or "").strip()):
         _log_exc(RuntimeError(str(body.get("repeat_reason"))[:200]), "lineage repeat override")
         return []
-    import re as _re
     text = body.get("html") or body.get("body") or ""
     if body.get("html"):
-        text = _re.sub(r"(?i)<br\s*/?>|</p>|</div>|</li>", "\n", text)
-        text = _re.sub(r"<[^>]+>", " ", text)
-        import html as _h
-        text = _h.unescape(text)
+        text = _html_to_text(text)
     try:
         from inventory_tracker import load_po_delivery, load_po_delivery_threads
         from datetime import datetime as _dt, timezone as _tz
-        return lineage_already_said(text, load_po_delivery() or {},
-                                    load_po_delivery_threads() or {}, _dt.now(_tz.utc))
+        distributors = {}
+        try:
+            from blueprints.delivery import _ledger_by_po
+            distributors = {k: (v or {}).get("distributor", "")
+                            for k, v in _ledger_by_po().items()}
+        except Exception as exc:  # noqa: BLE001
+            _log_exc(exc, "lineage repeat check: distributors unavailable")
+        return lineage_already_said(
+            text, load_po_delivery() or {}, load_po_delivery_threads() or {},
+            _dt.now(_tz.utc), distributors=distributors,
+            reply_to=str(body.get("reply_to_message_id") or "").strip())
     except Exception as exc:  # noqa: BLE001
         _log_exc(exc, "lineage repeat check skipped")
         return []
@@ -1039,13 +1081,13 @@ def api_email_send():
         # Nothing goes to Lineage that repeats what they already told us, or
         # asks what they answered / said to wait on (JD 12/11). Applies to
         # every caller -- scheduled jobs and one-off sessions alike.
-        repeat = _lineage_repeat_check(body, to + cc)
+        from core.auth import _user_logged_in as _logged_in
+        repeat = _lineage_repeat_check(body, to + cc, token_caller=not _logged_in())
         if repeat:
             return jsonify({
                 "ok": False, "sent": False, "refused_repeat": repeat,
                 "error": "not sent: Lineage already has this -- drop these POs "
-                         "from the email (or don't send it). Only JD can override, "
-                         "with allow_repeat + repeat_reason.",
+                         "from the email (or don't send it).",
             }), 409
 
         subject = (body.get("subject") or "").strip()
