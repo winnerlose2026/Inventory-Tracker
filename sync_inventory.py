@@ -14,6 +14,8 @@ Usage:
     python sync_inventory.py --usfoods    # sync only US Foods
 """
 
+import copy
+import dataclasses
 import os
 import re
 import sys
@@ -1351,6 +1353,19 @@ def _with_count_date_fallback(evt):
     return out
 
 
+def _without_rep_usage(evt):
+    """A copy of ``evt`` whose item carries no weekly_usage (the caller's
+    event objects are left untouched)."""
+    try:
+        return dataclasses.replace(
+            evt, item=dataclasses.replace(evt.item, weekly_usage=None))
+    except TypeError:          # not a dataclass (tests, ad-hoc callers)
+        e2 = copy.copy(evt)
+        e2.item = copy.copy(evt.item)
+        e2.item.weekly_usage = None
+        return e2
+
+
 def _apply_email_event(evt, inv: dict, usage: list, now: str,
                        report: dict, dry_run: bool) -> None:
     """Apply a single EmailEvent to the inventory/usage log."""
@@ -1362,6 +1377,20 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
         )
         return
     item = inv[key]
+    # Count-usage warehouses (Houston): weekly_usage comes from our own
+    # count history (integrations/count_usage.py), so the rep's typed figure
+    # is kept for reference only and never overwrites it.
+    if (evt.event_type in ("on_hand", "usage_rate")
+            and getattr(evt.item, "weekly_usage", None) is not None):
+        from integrations.count_usage import uses_count_usage
+        if uses_count_usage(item):
+            if not dry_run:
+                item["rep_weekly_usage"] = round(float(evt.item.weekly_usage), 2)
+                item["rep_usage_reported_at"] = getattr(evt, "count_date", "") or now
+            if evt.event_type == "usage_rate":
+                report["unchanged"] += 1
+                return
+            evt = _without_rep_usage(evt)
     if evt.event_type in ("on_hand", "restock", "usage"):
         evt, _unit_err = _event_in_case_units(evt, item)
         if _unit_err:
@@ -2424,6 +2453,26 @@ def _apply_events(events: list,
                       key=lambda e: getattr(e, "count_date", "") or ""):
         _apply_email_event(evt, inv, usage, now, report, dry_run)
 
+    # Count-usage warehouses (Houston): refresh weekly_usage from the counts
+    # now that this batch's counts / deliveries are in.
+    _cu_audit = []
+    if not dry_run:
+        try:
+            from integrations.count_usage import (
+                apply_count_usage, audit_rows, count_usage_warehouses)
+            _cu_whs = count_usage_warehouses()
+            if any((inv.get(_find_local_key(inv, e.item) or "") or {})
+                   .get("warehouse") in _cu_whs for e in (events or [])):
+                from inventory_tracker import load_inventory_audit
+                _cu = apply_count_usage(inv, usage, load_inventory_audit(0), now,
+                                        warehouses=_cu_whs)
+                _cu_audit = audit_rows(_cu, now)
+                if _cu_audit:
+                    report["count_usage_updated"] = len(_cu_audit)
+        except Exception as exc:  # noqa: BLE001 -- never block an ingest on this
+            print("[apply_events] count-usage refresh failed: "
+                  + type(exc).__name__, file=sys.stderr)
+
     if not dry_run:
         save_inventory_and_usage(inv, usage)
         # Append an audit trail of every applied change (roadmap #9) so a bad
@@ -2445,7 +2494,7 @@ def _apply_events(events: list,
                        if c.get(k) not in (None, "")},
                 }
                 for c in (report.get("changes") or []) if isinstance(c, dict)
-            ])
+            ] + _cu_audit)
         except Exception:  # noqa: BLE001 — audit is best-effort
             pass
     return report
