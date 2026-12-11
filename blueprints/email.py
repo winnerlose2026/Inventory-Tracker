@@ -798,6 +798,34 @@ def _reply_original_allowed(msg: dict) -> bool:
 
 # --- /api/email/send duplicate protection ------------------------------------
 SEND_DEDUP_TTL = timedelta(hours=24)
+def _lineage_repeat_check(body: dict, recipients: list) -> list:
+    """Hits from po_delivery.lineage_already_said for an email going to
+    Lineage, [] otherwise. JD's explicit override: allow_repeat true with a
+    non-empty repeat_reason (logged). A failure to read the tracker never
+    blocks a send."""
+    from integrations.po_delivery import LINEAGE_DOMAIN, lineage_already_said
+    if not any(str(a).lower().endswith(LINEAGE_DOMAIN) for a in recipients):
+        return []
+    if body.get("allow_repeat") and str(body.get("repeat_reason") or "").strip():
+        _log_exc(RuntimeError(str(body.get("repeat_reason"))[:200]), "lineage repeat override")
+        return []
+    import re as _re
+    text = body.get("html") or body.get("body") or ""
+    if body.get("html"):
+        text = _re.sub(r"(?i)<br\s*/?>|</p>|</div>|</li>", "\n", text)
+        text = _re.sub(r"<[^>]+>", " ", text)
+        import html as _h
+        text = _h.unescape(text)
+    try:
+        from inventory_tracker import load_po_delivery, load_po_delivery_threads
+        from datetime import datetime as _dt, timezone as _tz
+        return lineage_already_said(text, load_po_delivery() or {},
+                                    load_po_delivery_threads() or {}, _dt.now(_tz.utc))
+    except Exception as exc:  # noqa: BLE001
+        _log_exc(exc, "lineage repeat check skipped")
+        return []
+
+
 _SENT_LOG_NAME = "sent_log.json"
 _SENT_LOG_MAX = 2000
 
@@ -1007,6 +1035,18 @@ def api_email_send():
                          + " (set EMAIL_SEND_ALLOWED_DOMAINS to change)",
                 "refused": refused,
             }), 400
+
+        # Nothing goes to Lineage that repeats what they already told us, or
+        # asks what they answered / said to wait on (JD 12/11). Applies to
+        # every caller -- scheduled jobs and one-off sessions alike.
+        repeat = _lineage_repeat_check(body, to + cc)
+        if repeat:
+            return jsonify({
+                "ok": False, "sent": False, "refused_repeat": repeat,
+                "error": "not sent: Lineage already has this -- drop these POs "
+                         "from the email (or don't send it). Only JD can override, "
+                         "with allow_repeat + repeat_reason.",
+            }), 409
 
         subject = (body.get("subject") or "").strip()
         html = body.get("html")

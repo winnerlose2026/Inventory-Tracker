@@ -1326,6 +1326,91 @@ def told_to_wait(rec: dict, ask: str, messages: list, po_numbers: list,
     return complaint or reason
 
 
+# ---------------------------------------------------------------------------
+# Every email to Lineage, whoever writes it (JD 12/11). Belinda told us on
+# 12/10 that La Mirada moved 3209214C to 0900AM/23rd with pickup 1100AM/18th;
+# on 12/11 US Foods confirmed the same appointment to us, the tracker took the
+# date from US Foods' email, and a session "updated" Belinda with it at 12:36:
+# "I sent this information to you yesterday." The follow-up job already reads
+# the thread before asking (told_to_wait); one-off sends through
+# /api/email/send did not. lineage_already_said() is that check for any send.
+# ---------------------------------------------------------------------------
+
+LINEAGE_DOMAIN = "@onelineage.com"
+REPEAT_LOOKBACK = timedelta(days=30)
+_ASK_RE = re.compile(
+    r"\?|\b(?:can|could|would)\s+you\b|\bplease\s+(?:send|confirm|advise|let\s+(?:us|me)\s+know)"
+    r"|\bany\s+update\b|\bdo\s+you\s+have\b|\blooking\s+for\b|\bchecking\s+in\b", re.I)
+
+
+def _same_day(ours, theirs) -> bool:
+    (m1, d1), (m2, d2) = ours, theirs
+    return bool(d1) and d1 == d2 and (m1 is None or m2 is None or m1 == m2)
+
+
+def lineage_already_said(body_text: str, tracking: dict, cache: dict,
+                         now: datetime) -> list:
+    """POs this email to Lineage would ask or tell them about again. Each hit
+    {po_number, kind, why}: kind "repeat" when every date the email gives for
+    the PO is one Lineage already gave us for it (last 30 days); kind "ask"
+    when the email asks about a PO that told_to_wait() says not to ask about
+    yet, or that Lineage already confirmed delivered."""
+    own = own_text(body_text or "")
+    lines = [ln.strip() for ln in _LINE_SPLIT.split(own) if ln.strip()]
+    named = [k for k in tracking if k and names_po(own, k)]
+    msgs = list((cache or {}).get("messages", {}).values())
+    threads = (cache or {}).get("threads") or {}
+    hits = []
+    for key in named:
+        rec = tracking.get(key) or {}
+        scope = [ln for ln in lines if names_po(ln, key)] if len(named) > 1 else lines
+        ours = {d for ln in scope for d in quote_dates(ln) if d[1]}
+        convs = {c for c, t in threads.items() if key in (t.get("po_numbers") or [])}
+        pmsgs = [m for m in msgs if (m.get("conversation_id") or "") in convs
+                 or names_po(own_text(m.get("text") or ""), key)]
+        who = None
+        theirs = []
+        for m in pmsgs:
+            frm = (m.get("from") or "").lower()
+            sent = parse_dt(m.get("sent") or "")
+            if (not frm.endswith(LINEAGE_DOMAIN) or sent is None
+                    or now - sent > REPEAT_LOOKBACK or is_auto_reply(m)):
+                continue
+            mt = own_text(m.get("text") or "")
+            if not names_po(mt, key):
+                continue
+            mlines = [ln for ln in _LINE_SPLIT.split(mt) if ln.strip()]
+            others = [k for k in tracking if k != key and names_po(mt, k)]
+            mscope = [ln for ln in mlines if names_po(ln, key)] if others else mlines
+            ds = [d for ln in mscope for d in quote_dates(ln) if d[1]]
+            if ds:
+                theirs.append((sent, frm, ds, next((ln for ln in mscope if names_po(ln, key)),
+                                                   mscope[0])))
+        if ours and theirs and all(any(_same_day(o, t) for _s, _f, ds, _l in theirs for t in ds)
+                                   for o in ours):
+            sent, frm, _ds, line = max(theirs, key=lambda x: x[0])
+            hits.append({"po_number": key, "kind": "repeat",
+                         "why": f"{person_name(frm) or frm} already told us this on "
+                                f"{sent.astimezone(_ET).strftime('%a %m/%d %I:%M %p')}: "
+                                f"\"{line[:140]}\""})
+            continue
+        if any(_ASK_RE.search(ln) for ln in scope):
+            if rec.get("status") == "delivered" and rec.get("delivery_final") is not False:
+                hits.append({"po_number": key, "kind": "ask",
+                             "why": "already confirmed delivered "
+                                    f"{(rec.get('delivered_at') or '')[:10]}"})
+                continue
+            appt = parse_dt(rec.get("delivery_appt") or "")
+            kind = "confirm_delivery" if appt and appt < now else "schedule"
+            thread_pos = sorted({key} | {p for c in convs
+                                         for p in (threads.get(c) or {}).get("po_numbers") or []}
+                                | {p for p in tracking if p})
+            why = told_to_wait(rec, kind, pmsgs, thread_pos, now)
+            if why:
+                hits.append({"po_number": key, "kind": "ask", "why": why})
+    return hits
+
+
 # The people who answer on the Lineage threads, for a greeting and a hold
 # reason that read like a person wrote them.
 PEOPLE = {"bmorris@onelineage.com": "Belinda", "rwilt@onelineage.com": "Rojean",
