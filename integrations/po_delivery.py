@@ -1361,10 +1361,11 @@ _BAD_NEWS_RE = re.compile(
     r"\b(?:short|shortage|damaged?|missing|over|broken|crushed|rejected|refused|wrong|"
     r"cancel(?:l?ed)?)\b", re.I)
 _PICKUP_RE = re.compile(r"\bpick(?:-?up|ing|ed|s)?\b", re.I)
-# A date only states an appointment with a clock time or one of these words;
-# "109 West 27th Street" in a signature is neither.
-_APPT_WORD_RE = re.compile(
-    r"\b(?:pick(?:-?up|ing|ed|s)?|deliver\w*|appoint\w*|appt|truck|arriv\w*|dock|slot)\b", re.I)
+# A street address in a signature ("109 West 27th Street, Suite #3B") has a
+# date-looking number but states no appointment.
+_ADDR_RE = re.compile(
+    r"\b(?:street|st|avenue|ave|road|rd|boulevard|blvd|drive|dr|suite|ste|floor|"
+    r"highway|hwy|lane|ln|way)\b\.?[ ,]|\b\d{5}(?:-\d{4})?\b", re.I)
 _CLOCK_RE = re.compile(
     r"\b(?P<h>\d{1,2}):(?P<m>\d{2})\s*(?P<ap>[ap])?\.?m?\b"
     r"|\b(?P<hm>\d{1,4})\s*(?P<ap2>[ap])\.?m\.?(?![a-z])", re.I)
@@ -1438,7 +1439,7 @@ def lineage_already_said(body_text: str, tracking: dict, cache: dict,
         rec = tracking.get(key) or {}
         scope = [ln for ln in lines if names_po(ln, key)] if len(named) > 1 else lines
         dated = [ln for ln in scope if any(d[1] for d in quote_dates(ln))
-                 and (_clock_minutes(ln) or _APPT_WORD_RE.search(ln))]
+                 and not _ADDR_RE.search(ln)]
         ours = [_line_fact(ln) for ln in dated]
         convs = {c for c, t in threads.items() if key in (t.get("po_numbers") or [])}
         pmsgs = [m for m in msgs if (m.get("conversation_id") or "") in convs

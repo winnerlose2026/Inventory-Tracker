@@ -225,3 +225,16 @@ def test_api_token_caller_cannot_override(monkeypatch):
     body = {"body": SENT_1236, "allow_repeat": True, "repeat_reason": "ok"}
     assert E._lineage_repeat_check(body, ["bmorris@onelineage.com"], token_caller=True)
     assert E._lineage_repeat_check(body, ["bmorris@onelineage.com"], token_caller=False) == []
+
+
+def test_new_date_without_a_clock_time_plus_a_question_goes_out():
+    cache = _cache(_msg("2026-12-11T15:00:00Z", "PO 3209214C delivery 0800AM/14th"))
+    moved = "US Foods now wants PO 3209214C on 12/16 instead. Can you confirm that works?"
+    assert D.lineage_already_said(moved, TRACK, cache, NOW) == []
+    # ...but a bare ask with only a street address is still an ask
+    sig = "\n\nJD\n109 West 27th Street, Suite #3B, New York, NY 10001"
+    cache = _cache(_msg("2026-12-11T15:00:00Z", "PO 3209214C delivery 0800AM/14th"))
+    ask = "Can you confirm PO 3209214C delivery time?" + sig
+    held = D.lineage_already_said(ask, TRACK, cache, NOW)
+    assert held and held[0]["kind"] == "ask"
+    assert not D._ADDR_RE.search("US Foods now wants PO 3209214C on 12/16 instead.")
