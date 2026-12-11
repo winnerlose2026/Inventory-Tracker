@@ -220,9 +220,13 @@ def _actor_key() -> bytes:
     """Per-deployment key for actor labels, from the session-secret path.
 
     Read lazily (not at import) and never derived from INVENTORY_API_TOKEN, so
-    the log reveals nothing that helps guess an API token."""
+    the log reveals nothing that helps guess an API token. When no stable key
+    exists (source "random": a per-process value), use a fixed label so one
+    key name keeps one label across workers and restarts."""
     from core.auth import derive_secret_key
-    key, _source = derive_secret_key()
+    key, source = derive_secret_key()
+    if source == "random":
+        return b"activity-actor:unkeyed"
     return b"activity-actor:" + str(key).encode("utf-8")
 
 

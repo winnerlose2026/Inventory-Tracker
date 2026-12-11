@@ -207,3 +207,22 @@ def test_safe_actor_key_never_comes_from_the_master_token(monkeypatch):
         assert a != activity._safe_actor("token:nightly-scan")
     finally:
         activity._actor_key.cache_clear()
+
+
+def test_safe_actor_label_is_stable_without_a_stable_session_key(monkeypatch):
+    from core import activity, auth
+    seen = []
+
+    def fake():
+        import secrets
+        seen.append(1)
+        return secrets.token_hex(8), "random"
+    monkeypatch.setattr(auth, "derive_secret_key", fake)
+    activity._actor_key.cache_clear()
+    try:
+        a = activity._safe_actor("token:nightly-scan")
+        activity._actor_key.cache_clear()
+        assert a == activity._safe_actor("token:nightly-scan")
+        assert len(seen) == 2
+    finally:
+        activity._actor_key.cache_clear()
