@@ -251,7 +251,8 @@ def receipt_inside_count(row: dict, count_at: str, arrival_day: str,
     return arrival_day <= cd
 
 
-def count_missed_delivery(lines: list, hours_after: float) -> "tuple[bool, str]":
+def count_missed_delivery(lines: list, hours_after: float,
+                          projection_only: bool = False) -> "tuple[bool, str]":
     """Do a count's figures prove it does NOT contain a confirmed delivery?
 
     ``lines`` -- one dict per PO line at ONE warehouse, all read from the same
@@ -264,6 +265,10 @@ def count_missed_delivery(lines: list, hours_after: float) -> "tuple[bool, str]"
     physically cannot include the receipt. Only ever decides "missed" -- it
     never removes a receipt -- and callers only consult it inside
     CONFIRMED_DELIVERY_WINDOW_HOURS of a confirmed delivery.
+
+    ``projection_only`` skips that physical test: an operator-marked arrival
+    has only a day, so there is no delivery time to allow burn from, and a
+    count that holds the PO after some use would read as "cannot contain it".
     """
     if not lines:
         return False, ""
@@ -272,10 +277,32 @@ def count_missed_delivery(lines: list, hours_after: float) -> "tuple[bool, str]"
     counted = sum(float(l.get("counted") or 0) for l in lines)
     burn = sum(float(l.get("weekly_usage") or 0) / 7.0 * hrs / 24.0 for l in lines)
     slack = max(2.0, 0.05 * receipt)
-    if receipt > 0 and counted + 2.0 * burn + slack < receipt:
+    if (not projection_only and receipt > 0
+            and counted + 2.0 * burn + slack < receipt):
         return True, (f"count shows {counted:g} cs across the PO's SKUs, "
                       f"{hrs:.1f} h after {receipt:g} cs were delivered "
                       f"-- it cannot contain the delivery")
+    # Projection test. The check above ignores what was already on the shelf,
+    # so a PO about the size of the count passes as "inside" it. Punta Gorda
+    # PO 064511790048 (2026-12-07): 112 cs rolled in, Cheney's stock sheet
+    # that afternoon counted 110 cs across the four SKUs -- but on-hand had
+    # been 218 cs WITH the receipt (106 without it). When every line carries
+    # ``before`` (on-hand just before this count, receipt included), call it
+    # missed only when the count MATCHES the no-receipt figure (within the
+    # slack and the burn) AND sits nearer it than the with-receipt figure (a
+    # small receipt would otherwise overlap both). A count far below is a real
+    # downward correction that may well hold the receipt, so it stays with
+    # the first test.
+    befores = [l.get("before") for l in lines]
+    if receipt > 0 and all(b is not None for b in befores):
+        before = sum(float(b) for b in befores)
+        without = before - receipt
+        if (abs(counted - without) <= slack + 2.0 * burn
+                and counted < without + receipt / 2.0):
+            return True, (f"count shows {counted:g} cs across the PO's SKUs; "
+                          f"on-hand was {before:g} cs with the {receipt:g} cs "
+                          f"receipt and {without:g} cs without it -- the count "
+                          f"matches the figure without the delivery")
     return False, ""
 
 

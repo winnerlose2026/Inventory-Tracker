@@ -1559,6 +1559,7 @@ def _counts_that_missed_deliveries(inv: dict, tracking: dict, now) -> dict:
                            dock_local_day as _dock_local_day)
     missed: dict = {}
     groups: dict = {}
+    op_groups: dict = {}
     for key, item in inv.items():
         count_at = item.get("last_count_at") or ""
         if not count_at:
@@ -1569,6 +1570,12 @@ def _counts_that_missed_deliveries(inv: dict, tracking: dict, now) -> dict:
         for entry in (item.get("on_order") or []):
             _wh = item.get("warehouse") or ""
             gate, delivered_at = _delivery_gate(entry, tracking, _wh)
+            if (gate != "delivered"
+                    and (entry.get("arrival_source") or "") == "operator"
+                    and entry.get("arrival_confirmed")):
+                _operator_arrival_line(op_groups, key, item, entry, count_at,
+                                       _wh, now, _dock_local_day)
+                continue
             if gate != "delivered" or delivered_at is None or delivered_at > now:
                 continue
             _d_day = (_dock_local_day(delivered_at, _wh)
@@ -1602,7 +1609,58 @@ def _counts_that_missed_deliveries(inv: dict, tracking: dict, now) -> dict:
         if is_missed:
             for k in g["by_key"]:
                 missed[(po, k)] = (count_at, why)
+    # Operator-marked arrivals: judged ONLY by the projection test, and only
+    # when every line of the PO at that warehouse has a projection recorded
+    # for the same count (a partial group could misjudge the whole PO).
+    for (po, _wh, count_at), g in op_groups.items():
+        lines = list(g["by_key"].values())
+        if g["incomplete"] or not lines:
+            continue
+        is_missed, why = count_missed_delivery(lines, 0.0, projection_only=True)
+        if is_missed:
+            for k in g["by_key"]:
+                missed[(po, k)] = (count_at, why)
     return missed
+
+
+def _operator_arrival_line(op_groups: dict, key: str, item: dict, entry: dict,
+                           count_at: str, wh: str, now, dock_day) -> None:
+    """Collect one pending line of a PO an operator marked Arrived (with a
+    date) for the projection test in _counts_that_missed_deliveries.
+
+    The calendar-day rule absorbs such a line into any count taken the same
+    dock day. That is wrong when the count was taken before the truck: the
+    mirror of Punta Gorda PO 064511790048 (12/7), where Cheney's stock sheet
+    counted 110 cs across the PO's SKUs against ~106 projected without the
+    112 cs delivery and ~218 with it. Only a SAME-day count is tested --
+    a later day's count genuinely contains the delivery.
+
+    ``before`` for count_missed_delivery is the on-hand the count would show
+    WITH the delivery: the projection recorded for that count
+    (item["count_check"], which excludes this still-pending line) plus the
+    line's cases.
+    """
+    trigger = _rollover_trigger(entry)
+    if trigger is None or trigger > now:
+        return
+    if trigger.date().isoformat() != dock_day(count_at, wh):
+        return
+    po = entry.get("po_number") or ""
+    g = op_groups.setdefault((po, wh, count_at),
+                             {"by_key": {}, "incomplete": False})
+    chk = item.get("count_check") or {}
+    projected = chk.get("projected")
+    if (item.get("last_count_qty") is None or projected is None
+            or (chk.get("count_at") or "") != count_at):
+        g["incomplete"] = True
+        return
+    qty = float(entry.get("qty") or 0)
+    line = g["by_key"].setdefault(key, {
+        "receipt": 0.0, "counted": float(item.get("last_count_qty") or 0),
+        "weekly_usage": float(item.get("weekly_usage") or 0),
+        "before": float(projected)})
+    line["receipt"] += qty
+    line["before"] += qty
 
 
 def _rollover_on_order(inv: dict, dry_run: bool = False) -> bool:
@@ -1640,7 +1698,8 @@ def _rollover_on_order(inv: dict, dry_run: bool = False) -> bool:
         tracking = {}
         tracking_ok = False
     try:
-        missed = _counts_that_missed_deliveries(inv, tracking, now) if tracking else {}
+        # Always: operator-marked arrivals are tested without Lineage too.
+        missed = _counts_that_missed_deliveries(inv, tracking, now)
     except Exception:  # noqa: BLE001 -- fall back to the plain day rule
         missed = {}
     try:
@@ -1775,6 +1834,11 @@ def _rollover_on_order(inv: dict, dry_run: bool = False) -> bool:
                 **_po_doc_identity(entry, item),
                 **({"delivery_confirmed": True}
                    if gate == "delivered" and delivered_at is not None else {}),
+                # An operator marked it Arrived (a dated, real arrival, not an
+                # ETA guess): sync_inventory tests it against a same-day count.
+                **({"arrival_confirmed": True}
+                   if (entry.get("arrival_source") or "") == "operator"
+                   and entry.get("arrival_confirmed") else {}),
                 **({"delivery_time_known": False}
                    if gate == "delivered" and delivered_at is not None
                    and not _delivery_time_known(entry, tracking) else {}),
@@ -2021,7 +2085,8 @@ def _append_rollover_usage(inv: dict, usage: list) -> None:
             # Confirmed delivery (Lineage/DC): arrival_date is a real time.
             # not_in_count_at: the count stamped then did NOT contain this
             # receipt, so re-reads of it keep the cases on top.
-            **{k: audit[k] for k in ("delivery_confirmed", "not_in_count_at",
+            **{k: audit[k] for k in ("delivery_confirmed", "arrival_confirmed",
+                                     "not_in_count_at",
                                      "count_missed_reason") if audit.get(k)},
             # Date-only confirmation: arrival_date is the delivery DAY, not a
             # time (core.util.receipt_inside_count skips the exact rule).

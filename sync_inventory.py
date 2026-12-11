@@ -187,7 +187,7 @@ def _mark_counts_that_missed_deliveries(events: list, inv: dict, usage: list,
     from THIS batch. Only ever keeps a receipt; never removes one.
     """
     from core.util import (CONFIRMED_DELIVERY_WINDOW_HOURS, count_missed_delivery,
-                           naive_local_dt, receipt_inside_count)
+                           dock_local_day, naive_local_dt, receipt_inside_count)
     counts: dict = {}           # item_key -> (count_at, counted, weekly_usage)
     for evt in events:
         if getattr(evt, "event_type", "") != "on_hand":
@@ -214,38 +214,87 @@ def _mark_counts_that_missed_deliveries(events: list, inv: dict, usage: list,
     if not counts:
         return
     groups: dict = {}
+    # item_key -> {usage row index: cs} of the live receipts that sit on top of
+    # the item's CURRENT count, i.e. that on-hand holds beyond that count.
+    on_top: dict = {}
     for idx, e in enumerate(usage):
-        if not rollover_row_live(e) or not e.get("delivery_confirmed"):
+        if not rollover_row_live(e):
             continue
+        confirmed = bool(e.get("delivery_confirmed"))
+        # An operator-confirmed arrival ("Arrived" on the Pending tab) carries
+        # only a DAY, so the calendar rule absorbs it into any count that day.
+        # Test those too, but only for a count on the SAME dock day -- Punta
+        # Gorda PO 064511790048, marked Arrived for its 12/7 8:30 appointment,
+        # was wiped by Cheney's 12/7 stock sheet that did not contain it. A
+        # receipt that rolled in on a guessed ETA has no arrival evidence, so
+        # the count (the truth) keeps absorbing it.
         key = e.get("item_key") or ""
         if key not in counts:
             continue
         cat, counted, wu = counts[key]
+        amount = abs(float(e.get("amount") or 0))
+        # A receipt the item's current count does not hold is in on-hand on
+        # top of it -- an ETA guess or not, tested below or skipped by a
+        # filter -- so it must come out of the no-receipt figure. One the
+        # current count already holds is part of that count (months of earlier
+        # POs are), so it stays.
+        item_wh = e.get("warehouse") or inv.get(key, {}).get("warehouse") or ""
+        if not receipt_inside_count(e, inv.get(key, {}).get("last_count_at") or "",
+                                    _rollover_arrival(e), warehouse=item_wh):
+            on_top.setdefault(key, {})[idx] = amount
         if not receipt_inside_count(e, cat, _rollover_arrival(e)):
-            continue            # already kept on top of this count
+            continue
+        if not confirmed and not e.get("arrival_confirmed"):
+            continue
         a, c = naive_local_dt(e.get("arrival_date")), naive_local_dt(cat)
         if a is None or c is None:
             continue
+        wh = (e.get("warehouse") or inv.get(key, {}).get("warehouse") or "")
+        if not confirmed:
+            if (_rollover_arrival(e) or "")[:10] != dock_local_day(cat, wh):
+                continue
+            a = min(a, c)
         hrs = (c - a).total_seconds() / 3600.0
         if hrs < 0 or hrs > CONFIRMED_DELIVERY_WINDOW_HOURS:
             continue
-        wh = (e.get("warehouse") or inv.get(key, {}).get("warehouse") or "")
         g = groups.setdefault((e.get("po_number") or "", wh, cat),
-                              {"hrs": 0.0, "by_key": {}, "rows": []})
+                              {"hrs": 0.0, "by_key": {}, "rows": [],
+                               "lineage": False})
         g["hrs"] = max(g["hrs"], hrs)
+        g["lineage"] = g["lineage"] or confirmed
+        # before: on-hand right now, i.e. with this receipt still on top --
+        # count_missed_delivery's projection test needs it. It is trimmed
+        # below so the "without" figure drops every receipt for the SKU.
         line = g["by_key"].setdefault(key, {"receipt": 0.0, "counted": counted,
-                                            "weekly_usage": wu})
-        line["receipt"] += abs(float(e.get("amount") or 0))
+                                            "weekly_usage": wu,
+                                            "before": float(inv.get(key, {})
+                                                            .get("quantity") or 0)})
+        line["receipt"] += amount
         g["rows"].append(idx)
+        # The receipt under test is on top of on-hand even when a same-day
+        # count of the item already held it.
+        on_top.setdefault(key, {})[idx] = amount
+    # Each PO group subtracts only its own receipt to get the no-receipt
+    # figure, so another live receipt for the same SKU (a second same-day PO)
+    # would stay inside "without" and make a count that holds it look missed.
+    # Take the others out of ``before``; a lone PO is unchanged.
+    for g in groups.values():
+        for key, line in g["by_key"].items():
+            line["before"] -= max(0.0, sum(on_top.get(key, {}).values())
+                                  - line["receipt"])
     for (po, wh, cat), g in groups.items():
-        is_missed, why = count_missed_delivery(list(g["by_key"].values()), g["hrs"])
+        # An operator-marked arrival has only a day, so no delivery time to
+        # measure burn from: judge it by the projection test alone.
+        is_missed, why = count_missed_delivery(
+            list(g["by_key"].values()), g["hrs"],
+            projection_only=not g["lineage"])
         if not is_missed:
             continue
         for idx in g["rows"]:
             usage[idx]["not_in_count_at"] = cat
             usage[idx]["count_missed_reason"] = why
         report.setdefault("count_missed_delivery", []).append(
-            f"PO {po} ({wh}): the {cat} count does not contain the confirmed "
+            f"PO {po} ({wh}): the {cat} count does not contain the "
             f"delivery -- {why}; receipt kept on top of it.")
 
 
