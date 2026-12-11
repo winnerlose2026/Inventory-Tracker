@@ -247,7 +247,12 @@ def _safe_actor(actor: str) -> str:
     s = str(actor or "")
     if s.startswith("token:"):
         return "token#" + _actor_digest(s[len("token:"):], _actor_key())
-    return s
+
+    # Keep only known static labels in clear text; hash everything else so
+    # untrusted or credential-derived actor values are never persisted raw.
+    if s in {"user", "API token", "cron / script", "Lineage task (delivery key)"}:
+        return s
+    return "actor#" + _actor_digest(s, _actor_key())
 
 
 def record_request(*, endpoint: str, method: str, path: str, status: int,
