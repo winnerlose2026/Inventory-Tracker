@@ -74,6 +74,10 @@ def usage_rate(item: dict, key: str, basis: str, count_items: "dict | None",
                oc: dict) -> "tuple[float, str]":
     """(weekly usage, basis actually used) for one SKU."""
     reps = _f(item.get("weekly_usage"))
+    if (item.get("usage_source") or "") == "counts":
+        # Count-usage warehouse (integrations/count_usage.py): weekly_usage
+        # is already what the counts show.
+        return reps, "counts"
     if basis == "counts":
         c = (count_items or {}).get(key) or {}
         if (c.get("usage_4w") is not None
@@ -227,7 +231,9 @@ def plan_orders(inv: dict, cfg: dict, basis: str = "reps",
         safety = int(oc["safety_days_top4"] if variety in top4 else oc["safety_days_other"])
         by_wh.setdefault(it.get("warehouse") or "", []).append({
             "key": key, "variety": variety, "top4": variety in top4,
-            "weekly": wk, "basis": used_basis, "reps_weekly": _f(it.get("weekly_usage")),
+            "weekly": wk, "basis": used_basis, "reps_weekly": _f(it.get("rep_weekly_usage")
+                                                  if (it.get("usage_source") or "") == "counts"
+                                                  else it.get("weekly_usage")),
             "d": wk / 7.0, "q": max(0.0, _f(it.get("quantity"))),
             "arrivals": sorted(arrivals), "safety": safety,
             "distributor": it.get("distributor") or "",

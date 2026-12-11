@@ -14,8 +14,6 @@ Usage:
     python sync_inventory.py --usfoods    # sync only US Foods
 """
 
-import copy
-import dataclasses
 import os
 import re
 import sys
@@ -1353,17 +1351,18 @@ def _with_count_date_fallback(evt):
     return out
 
 
-def _without_rep_usage(evt):
-    """A copy of ``evt`` whose item carries no weekly_usage (the caller's
-    event objects are left untouched)."""
+def _usage_field(item: dict) -> tuple:
+    """Where a rep's reported weekly usage goes: (usage field, stamp field).
+    Count-usage warehouses (Houston, integrations/count_usage.py) take their
+    weekly_usage from our own counts, so the rep's figure is kept for
+    reference as rep_weekly_usage instead."""
     try:
-        return dataclasses.replace(
-            evt, item=dataclasses.replace(evt.item, weekly_usage=None))
-    except TypeError:          # not a dataclass (tests, ad-hoc callers)
-        e2 = copy.copy(evt)
-        e2.item = copy.copy(evt.item)
-        e2.item.weekly_usage = None
-        return e2
+        from integrations.count_usage import uses_count_usage
+        if uses_count_usage(item):
+            return "rep_weekly_usage", "rep_usage_reported_at"
+    except Exception:  # noqa: BLE001 -- fall back to the normal field
+        pass
+    return "weekly_usage", "last_usage_report_at"
 
 
 def _apply_email_event(evt, inv: dict, usage: list, now: str,
@@ -1377,20 +1376,6 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
         )
         return
     item = inv[key]
-    # Count-usage warehouses (Houston): weekly_usage comes from our own
-    # count history (integrations/count_usage.py), so the rep's typed figure
-    # is kept for reference only and never overwrites it.
-    if (evt.event_type in ("on_hand", "usage_rate")
-            and getattr(evt.item, "weekly_usage", None) is not None):
-        from integrations.count_usage import uses_count_usage
-        if uses_count_usage(item):
-            if not dry_run:
-                item["rep_weekly_usage"] = round(float(evt.item.weekly_usage), 2)
-                item["rep_usage_reported_at"] = getattr(evt, "count_date", "") or now
-            if evt.event_type == "usage_rate":
-                report["unchanged"] += 1
-                return
-            evt = _without_rep_usage(evt)
     if evt.event_type in ("on_hand", "restock", "usage"):
         evt, _unit_err = _event_in_case_units(evt, item)
         if _unit_err:
@@ -1438,12 +1423,13 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
         # weekly_usage reference ONLY: it does not touch cases on hand and
         # writes no movement entry to the usage ledger (usage here is
         # reported, not inferred from a count delta).
+        _wu_f, _wu_at = _usage_field(item)
         new_wu = evt.item.weekly_usage
-        old_wu = item.get("weekly_usage")
+        old_wu = item.get(_wu_f)
         wu_changed = (new_wu is not None
                       and abs(float(new_wu) - float(old_wu or 0)) >= 1e-9)
         if not dry_run:
-            item["last_usage_report_at"] = getattr(evt, "count_date", "") or now
+            item[_wu_at] = getattr(evt, "count_date", "") or now
         if not wu_changed:
             report["unchanged"] += 1
             return
@@ -1460,7 +1446,7 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
         report["updated"] += 1
         if dry_run:
             return
-        item["weekly_usage"] = round(float(new_wu), 2)
+        item[_wu_f] = round(float(new_wu), 2)
         item["updated"] = now
         item["last_synced"] = now
         item["last_synced_from"] = "Email Inbox"
@@ -1574,8 +1560,9 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
         # average weekly usage. Treat the event as a no-op only when NEITHER
         # changed, so a weekly-usage refresh still lands even if cases on hand
         # happen to match.
+        _wu_f, _wu_at = _usage_field(item)
         new_wu = evt.item.weekly_usage
-        old_wu = item.get("weekly_usage")
+        old_wu = item.get(_wu_f)
         wu_changed = (new_wu is not None
                       and abs(float(new_wu) - float(old_wu or 0)) >= 1e-9)
         # The very same count document, read again (the 6-hourly scan re-reads
@@ -1593,8 +1580,8 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
         )
         if _is_replay:
             if wu_changed and not dry_run:
-                item["weekly_usage"] = round(float(new_wu), 2)
-                item["last_usage_report_at"] = getattr(evt, "count_date", "") or now
+                item[_wu_f] = round(float(new_wu), 2)
+                item[_wu_at] = getattr(evt, "count_date", "") or now
                 item["updated"] = now
                 report["changes"].append({
                     "name": item["name"],
@@ -1712,11 +1699,12 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
     item["last_synced_from"] = "Email Inbox"
     # On-hand worksheets also refresh the variety's average weekly usage.
     if evt.event_type == "on_hand" and evt.item.weekly_usage is not None:
-        item["weekly_usage"] = round(float(evt.item.weekly_usage), 2)
+        _wu_f, _wu_at = _usage_field(item)
+        item[_wu_f] = round(float(evt.item.weekly_usage), 2)
         # The worksheet's usage figure is as of this count -- stamp it, so
         # a later worksheet that silently loses its usage column shows as
         # OLD usage instead of hiding behind a fresh count.
-        item["last_usage_report_at"] = getattr(evt, "count_date", "") or now
+        item[_wu_at] = getattr(evt, "count_date", "") or now
     entry = {
         "item_key": key,
         "item_name": item["name"],
@@ -2472,6 +2460,10 @@ def _apply_events(events: list,
         except Exception as exc:  # noqa: BLE001 -- never block an ingest on this
             print("[apply_events] count-usage refresh failed: "
                   + type(exc).__name__, file=sys.stderr)
+            _report_issue(report, "count-usage:refresh",
+                          "Houston weekly usage was not refreshed from the counts "
+                          f"({type(exc).__name__}); it keeps its last figure until a "
+                          "refresh succeeds (POST /api/admin/count-usage).", "error")
 
     if not dry_run:
         save_inventory_and_usage(inv, usage)

@@ -52,9 +52,16 @@ def _gate() -> tuple:
         return 3, 14.0
 
 
+EXCLUDED_CATEGORIES = ("bagels-lto",)
+
+
 def uses_count_usage(item: dict, warehouses: "set | None" = None) -> bool:
+    """Does this SKU take its weekly_usage from the counts? The same test
+    apply_count_usage uses, so a SKU it never refreshes (an LTO) keeps
+    taking the rep's figure."""
     whs = count_usage_warehouses() if warehouses is None else warehouses
-    return (item.get("warehouse") or "") in whs
+    return ((item.get("warehouse") or "") in whs
+            and (item.get("category") or "") not in EXCLUDED_CATEGORIES)
 
 
 def apply_count_usage(inv: dict, usage: list, audit: list, now: str,
@@ -67,9 +74,7 @@ def apply_count_usage(inv: dict, usage: list, audit: list, now: str,
     from integrations.stock_insights import count_checks
 
     whs = count_usage_warehouses() if warehouses is None else set(warehouses)
-    subset = {k: it for k, it in inv.items()
-              if (it.get("warehouse") or "") in whs
-              and (it.get("category") or "") != "bagels-lto"}
+    subset = {k: it for k, it in inv.items() if uses_count_usage(it, whs)}
     if not subset:
         return []
     min_windows, min_days = _gate()
@@ -90,6 +95,23 @@ def apply_count_usage(inv: dict, usage: list, audit: list, now: str,
               and (c.get("usage_4w_days") or 0) >= min_days)
         if not ok:
             row["skipped"] = "too little clean count history"
+            # Not taken over yet: keep tracking the rep's newest figure (the
+            # ingest stores it as rep_weekly_usage for these warehouses).
+            rep = it.get("rep_weekly_usage")
+            if (it.get("usage_source") or "") != "counts" and rep is not None:
+                try:
+                    if abs(float(rep) - float(old or 0)) >= MIN_CHANGE_CS_WK:
+                        row["new_weekly_usage"] = round(float(rep), 2)
+                        row["changed"] = True
+                        row["fallback"] = "rep"
+                        if not dry_run:
+                            it["weekly_usage"] = round(float(rep), 2)
+                            it["last_usage_report_at"] = (
+                                it.get("rep_usage_reported_at")
+                                or it.get("last_usage_report_at") or "")
+                            it["updated"] = now
+                except (TypeError, ValueError):
+                    pass
             out.append(row)
             continue
         new = round(float(c["usage_4w"]), 2)
@@ -107,6 +129,10 @@ def apply_count_usage(inv: dict, usage: list, audit: list, now: str,
         if "rep_weekly_usage" not in it and old is not None:
             it["rep_weekly_usage"] = old
         it["usage_source"] = "counts"
+        # Freshness (order_plan / demand_model read last_usage_report_at):
+        # the figure is as fresh as the count it comes from.
+        if it.get("last_count_at"):
+            it["last_usage_report_at"] = it["last_count_at"]
         it["usage_counts_basis"] = {
             "as_of": it.get("last_count_at") or "",
             "windows": c.get("usage_4w_windows"),

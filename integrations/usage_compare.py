@@ -148,7 +148,9 @@ def backtest(inv: dict, usage: list, audit: list, exclude_categories=("bagels-lt
             sku["reps_wk"] = round(s_rep / s_days * 7.0, 1)
         if s_cnt_days:
             sku["counts_wk"] = round(s_cnt / s_cnt_days * 7.0, 1)
-        sku["reps_now"] = round(_f(it.get("weekly_usage")), 1)
+        sku["reps_now"] = round(_f(it.get("rep_weekly_usage")
+                                   if (it.get("usage_source") or "") == "counts"
+                                   else it.get("weekly_usage")), 1)
         w["skus"].append(sku)
 
     rows = []

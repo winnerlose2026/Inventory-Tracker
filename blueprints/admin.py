@@ -523,6 +523,12 @@ def api_admin_count_usage():
             save_inventory(inv)
             if changed:
                 append_audit_safely(audit_rows(rows, now), "admin-count-usage")
+        if not dry_run:
+            try:
+                from core import feed_health
+                feed_health.clear_issue("count-usage:refresh")
+            except Exception:  # noqa: BLE001
+                pass
         return jsonify({"ok": True, "dry_run": dry_run, "warehouses": sorted(whs),
                         "updated": len(changed), "skus": rows})
     except Exception as exc:  # noqa: BLE001

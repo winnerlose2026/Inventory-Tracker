@@ -85,6 +85,7 @@ _SCAN_OWNED_ISSUE_PREFIXES = (
     "po-parse:", "po-failure:", "junk-mail:", "unmapped:", "unknown-rep:",
     "fetch-failed:", "truncated:", "partial-parse:", "bad-cell:",
     "date-header:", "folders:", "unreadable:", "unparsed:", "unmatched:",
+    "count-usage:",
 )
 
 

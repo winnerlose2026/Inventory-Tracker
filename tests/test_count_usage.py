@@ -103,6 +103,7 @@ def test_ingest_keeps_tom_usage_as_reference_only():
     import sync_inventory as sync
     inv = it.load_inventory()
     inv[HOU]["weekly_usage"] = 12.5
+    inv[HOU]["usage_source"] = "counts"      # counts already took over
     inv[ZEB]["weekly_usage"] = 3.0
     it.save_inventory(inv)
     when = (datetime.now() - timedelta(hours=2)).isoformat(timespec="seconds") + "Z"
@@ -118,3 +119,50 @@ def test_ingest_keeps_tom_usage_as_reference_only():
     inv = it.load_inventory()
     assert inv[HOU]["weekly_usage"] == 12.5
     assert inv[HOU]["rep_weekly_usage"] == 22.0
+
+
+def test_counts_stamp_usage_freshness_and_planner_basis():
+    it = _seed()
+    inv = it.load_inventory()
+    start = datetime.now() - timedelta(days=36)
+    audit, last_at = _history(inv[HOU]["name"], [260, 248, 236, 224, 212, 200], start)
+    inv[HOU].update(weekly_usage=19.0, last_count_at=last_at, last_count_qty=200.0,
+                    quantity=200.0, last_usage_report_at="2026-10-13T14:26:49Z")
+    from integrations.count_usage import apply_count_usage
+    from integrations.order_plan import ORDER_DEFAULTS, usage_rate
+    apply_count_usage(inv, [], audit, "now")
+    assert inv[HOU]["last_usage_report_at"] == last_at
+    wk, basis = usage_rate(inv[HOU], HOU, "reps", {}, ORDER_DEFAULTS)
+    assert basis == "counts" and abs(wk - 12.0) < 0.2
+
+
+def test_lto_sku_keeps_taking_the_rep_figure():
+    it = _seed()
+    import sync_inventory as sync
+    from integrations.count_usage import uses_count_usage
+    key = "pumpernickel bagel 4oz [usf - houston]"
+    inv = it.load_inventory()
+    assert not uses_count_usage(inv[key])
+    when = (datetime.now() - timedelta(hours=2)).isoformat(timespec="seconds") + "Z"
+    from integrations.base import SyncItem
+    from integrations.email_scanner import EmailEvent
+    sync._apply_events([EmailEvent(
+        event_type="usage_rate",
+        item=SyncItem(quantity=0, distributor="US Foods", variety="Pumpernickel",
+                      warehouse="Houston, TX", unit="cs", weekly_usage=3.0),
+        source_message_id="m-lto", source_subject="r", count_date=when,
+        source_received_at=when, source_sender="rep@usfoods.com")])
+    assert it.load_inventory()[key]["weekly_usage"] == 3.0
+
+
+def test_below_the_gate_follows_the_rep_until_counts_take_over():
+    it = _seed()
+    inv = it.load_inventory()
+    start = datetime.now() - timedelta(days=8)
+    audit, last_at = _history(inv[HOU]["name"], [100, 90], start)
+    inv[HOU].update(weekly_usage=19.0, rep_weekly_usage=15.0,
+                    rep_usage_reported_at=last_at, last_count_at=last_at,
+                    last_count_qty=90.0, quantity=90.0)
+    from integrations.count_usage import apply_count_usage
+    apply_count_usage(inv, [], audit, "now")
+    assert inv[HOU]["weekly_usage"] == 15.0
