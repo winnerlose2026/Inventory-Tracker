@@ -419,6 +419,26 @@ def api_warehouses():
     return jsonify(WAREHOUSES)
 
 
+# Fixed top-to-bottom order of SKUs inside each warehouse on the Inventory
+# tab. Locked by JD on 2026-12-09 from the Reports tab's "Top Variety by
+# Location" card (all warehouses, week of 11/30-12/06/2026). It is a
+# snapshot on purpose -- it must NOT follow the weekly ranking. Varieties
+# not listed (e.g. Pumpernickel) sort after these, alphabetically.
+VARIETY_DISPLAY_ORDER = (
+    "Plain", "Everything", "Cinnamon Raisin", "Sesame", "Jalapeno Cheddar",
+    "Asiago", "Poppy Seed", "Onion", "Egg", "Whole Wheat", "Blueberry",
+    "Whole Wheat Everything",
+)
+_VARIETY_RANK = {v.lower(): i for i, v in enumerate(VARIETY_DISPLAY_ORDER)}
+
+
+def _variety_display_key(item: dict):
+    """Sort key for an Inventory row: locked variety rank, then name."""
+    name = item.get("name") or ""
+    variety = (item.get("variety") or name.split(" Bagel")[0]).strip().lower()
+    return (_VARIETY_RANK.get(variety, len(VARIETY_DISPLAY_ORDER)), name.lower())
+
+
 @inventory_bp.route("/api/distributors")
 def api_distributors():
     inv = load_inventory()
@@ -455,7 +475,7 @@ def api_distributors():
                 "total_value": round(sum(x["quantity"] * x["price"] for x in wh_items), 2),
                 "total_on_order": round(sum(x.get("on_order_qty", 0) for x in wh_items), 2),
                 "low_stock_count": sum(1 for x in wh_items if x["quantity"] <= x["low_stock_threshold"]),
-                "items": sorted(wh_items, key=lambda x: x["name"]),
+                "items": sorted(wh_items, key=_variety_display_key),
             })
 
         summary.append({
