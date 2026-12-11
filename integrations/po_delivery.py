@@ -1366,8 +1366,8 @@ _PICKUP_RE = re.compile(r"\bpick(?:-?up|ing|ed|s)?\b", re.I)
 # Only a house number plus a street-type word, or a state and zip, counts: a
 # bare "way", "floor" or 5-digit appointment number is ordinary prose.
 _ADDR_RE = re.compile(
-    r"\b\d{1,5}\s+(?:[\w.]+\s+){0,3}(?i:street|st|avenue|ave|road|rd|boulevard|blvd|"
-    r"drive|highway|hwy|lane|ln)\b"
+    r"\b\d{1,5}\s+(?:(?:[A-Z][\w.]*|\d+(?:st|nd|rd|th))\s+){1,3}"
+    r"(?i:street|st|avenue|ave|road|rd|boulevard|blvd|drive|highway|hwy|lane|ln)\b"
     r"|\b[A-Z]{2},?\s+\d{5}(?:-\d{4})?\b")
 _CLOCK_RE = re.compile(
     r"\b(?P<h>\d{1,2}):(?P<m>\d{2})\s*(?P<ap>[ap])?\.?m?\b"
@@ -1442,7 +1442,8 @@ def lineage_already_said(body_text: str, tracking: dict, cache: dict,
         rec = tracking.get(key) or {}
         scope = [ln for ln in lines if names_po(ln, key)] if len(named) > 1 else lines
         dated = [ln for ln in scope if any(d[1] for d in quote_dates(ln))
-                 and not _ADDR_RE.search(ln)]
+                 and not (_ADDR_RE.search(ln) and not names_po(ln, key)
+                          and not _CLOCK_RE.search(ln))]
         ours = [_line_fact(ln) for ln in dated]
         convs = {c for c, t in threads.items() if key in (t.get("po_numbers") or [])}
         pmsgs = [m for m in msgs if (m.get("conversation_id") or "") in convs

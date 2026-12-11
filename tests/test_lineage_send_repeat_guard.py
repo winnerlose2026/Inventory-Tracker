@@ -256,3 +256,15 @@ def test_five_digit_numbers_and_common_words_do_not_look_like_an_address():
         "US Foods now wants PO 3209214C on 12/16 -- is there any way you can take it?",
     ):
         assert D.lineage_already_said(body, TRACK, cache, NOW) == [], body
+
+
+def test_trucking_prose_with_a_number_is_not_an_address():
+    for line in ("US Foods now wants PO 3209214C on 12/16, it is a 2 hour drive",
+                 "3 trucks on the road", "5 pallets in the lane"):
+        assert not D._ADDR_RE.search(line), line
+    cache = _cache(_msg("2026-12-11T15:00:00Z", "PO 3209214C delivery 0800AM/14th"))
+    body = "US Foods now wants PO 3209214C on 12/16, it is a 2 hour drive -- can you take it?"
+    assert D.lineage_already_said(body, TRACK, cache, NOW) == []
+    # a line that names the PO or a clock time is never skipped as an address
+    body = "PO 3209214C on 12/16 at 9:00 AM, 500 Main St dock. Can you confirm?"
+    assert D.lineage_already_said(body, TRACK, cache, NOW) == []
