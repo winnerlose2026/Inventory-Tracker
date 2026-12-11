@@ -21,6 +21,7 @@ def client(monkeypatch):
 @pytest.mark.parametrize("nxt,want", [
     ("/", "/"),
     ("/report-status", "/report-status"),
+    ("/healthz/deep", "/healthz/deep"),
     ("/report-status?refresh=1", "/report-status"),
     ("/?tab=pending", "/"),
     ("https://evil.example/", "/"),
@@ -52,5 +53,15 @@ def test_freight_scan_rejects_unconfigured_mailbox(client, monkeypatch):
     monkeypatch.setenv("MS365_USER", "jd@hhbagels.com")
     r = client.post("/api/freight/scan", headers={"X-Inventory-Token": MASTER},
                     json={"mailboxes": "jd@hhbagels.com/../../users/other"})
+    assert r.status_code == 400
+    assert "MS365_USER" in r.get_json()["error"]
+
+
+def test_freight_scan_rejects_partly_unknown_mailboxes(client, monkeypatch):
+    for k in ("MS365_TENANT_ID", "MS365_CLIENT_ID", "MS365_CLIENT_SECRET"):
+        monkeypatch.setenv(k, "x")
+    monkeypatch.setenv("MS365_USER", "jd@hhbagels.com")
+    r = client.post("/api/freight/scan", headers={"X-Inventory-Token": MASTER},
+                    json={"mailboxes": "jd@hhbagels.com,shared@hhbagels.com"})
     assert r.status_code == 400
     assert "MS365_USER" in r.get_json()["error"]

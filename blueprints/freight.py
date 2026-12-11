@@ -330,10 +330,11 @@ def api_freight_scan():
     requested = {m.strip().lower()
                  for m in (body.get("mailboxes") or "").split(",") if m.strip()}
     if requested:
-        mailboxes = [m for m in configured if m.lower() in requested]
-        if not mailboxes:
+        unknown = sorted(requested - {m.lower() for m in configured})
+        if unknown or not configured:
             return jsonify({"ok": False,
                             "error": "mailboxes must be ones listed in MS365_USER"}), 400
+        mailboxes = [m for m in configured if m.lower() in requested]
     else:
         mailboxes = configured
 

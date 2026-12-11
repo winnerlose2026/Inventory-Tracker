@@ -556,7 +556,8 @@ def _login_clear(ip: str) -> None:
     _throttle_update(_clear)
 
 
-_LOGIN_NEXT_PAGES = {"/": "/", "/report-status": "/report-status"}
+_LOGIN_NEXT_PAGES = {"/": "/", "/report-status": "/report-status",
+                     "/healthz/deep": "/healthz/deep"}
 
 
 @app.route("/login", methods=["GET", "POST"])
@@ -574,8 +575,8 @@ def login():
         next_url = "/"
     # Then redirect only to one of the app's own pages, looked up in a fixed
     # table so the value handed to redirect() is never the request string
-    # (CodeQL py/url-redirection, alert 107). The only browser pages behind
-    # login are "/" and "/report-status"; their query strings carry nothing
+    # (CodeQL py/url-redirection, alert 107). The browser pages behind
+    # login are "/", "/report-status" and "/healthz/deep"; their query strings carry nothing
     # the login hop needs to keep.
     next_url = _LOGIN_NEXT_PAGES.get(_up_r(next_url).path, "/")
 
