@@ -85,7 +85,6 @@ _SCAN_OWNED_ISSUE_PREFIXES = (
     "po-parse:", "po-failure:", "junk-mail:", "unmapped:", "unknown-rep:",
     "fetch-failed:", "truncated:", "partial-parse:", "bad-cell:",
     "date-header:", "folders:", "unreadable:", "unparsed:", "unmatched:",
-    "count-usage:",
 )
 
 
@@ -391,6 +390,7 @@ def _api_email_scan_locked(body: dict, trigger: str = "api"):
         else:
             new_failures = _raise_scan_issues(issues)
             _clear_resolved_scan_issues(report, issues, lookback_days)
+            _clear_report_resolved(report)
             _clear_proved_resolved(scan, issues)
             _record_scan_attempt(report, trigger, failed=False)
     except Exception as exc:  # noqa: BLE001
@@ -491,6 +491,21 @@ def _clear_resolved_scan_issues(report: dict, issues: list, lookback_days: int) 
             feed_health.clear_issues_with_prefix(prefix, keep)
     except Exception as exc:  # noqa: BLE001
         _log_exc(exc, "clear resolved scan issues")
+
+
+def _clear_report_resolved(report: dict) -> None:
+    """Close the issues the apply path proved fixed in this run
+    (report["resolved_issues"], e.g. count-usage:refresh after a refresh
+    succeeded). Never raises."""
+    keys = [str(k) for k in (report or {}).get("resolved_issues") or [] if k]
+    if not keys:
+        return
+    try:
+        from core import feed_health
+        for k in keys:
+            feed_health.clear_issue(k)
+    except Exception as exc:  # noqa: BLE001
+        _log_exc(exc, "clear resolved report issues")
 
 
 def _raise_scan_issues(issues: list) -> list:
@@ -1930,6 +1945,7 @@ def _api_email_ingest_events_locked():
         except Exception as exc:  # noqa: BLE001 -- best-effort bookkeeping
             _log_exc(exc, "record screenshot hashes")
         _raise_scan_issues(list(report.get("issues") or []) + caller_issues)
+        _clear_report_resolved(report)
     return jsonify({"dry_run": dry_run, "reports": [report]})
 
 
@@ -2026,6 +2042,7 @@ def api_ingest_cheney_inventory_csv():
 
     if not dry_run:
         _raise_scan_issues(list(report.get("issues") or []))
+        _clear_report_resolved(report)
     return jsonify({"dry_run": dry_run, "reports": [report]})
 
 

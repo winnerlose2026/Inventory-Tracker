@@ -94,7 +94,7 @@ def _evt(event_type, wh, qty, wu, when):
         event_type=event_type,
         item=SyncItem(quantity=qty, distributor="US Foods", variety="Plain",
                       warehouse=wh, unit="cs", weekly_usage=wu),
-        source_message_id=f"m-{wh}-{event_type}", source_subject="Weekly report",
+        source_message_id=f"m-{wh}-{event_type}-{qty}", source_subject="Weekly report",
         count_date=when, source_received_at=when, source_sender="rep@usfoods.com")
 
 
@@ -166,3 +166,25 @@ def test_below_the_gate_follows_the_rep_until_counts_take_over():
     from integrations.count_usage import apply_count_usage
     apply_count_usage(inv, [], audit, "now")
     assert inv[HOU]["weekly_usage"] == 15.0
+
+
+def test_refresh_failure_alert_closes_only_after_a_refresh_succeeds(monkeypatch):
+    it = _seed()
+    import sync_inventory as sync
+    import integrations.count_usage as cu
+    when = (datetime.now() - timedelta(hours=2)).isoformat(timespec="seconds") + "Z"
+
+    real = cu.apply_count_usage
+
+    def boom(*a, **k):
+        raise RuntimeError("x")
+    monkeypatch.setattr(cu, "apply_count_usage", boom)
+    rep = sync._apply_events([_evt("on_hand", "Houston, TX", 180, None, when)])
+    assert any(i["key"] == "count-usage:refresh" for i in rep.get("issues") or [])
+    assert "count-usage:refresh" not in (rep.get("resolved_issues") or [])
+
+    monkeypatch.setattr(cu, "apply_count_usage", real)
+    rep = sync._apply_events([_evt("on_hand", "Zebulon, NC", 40, None, when)])
+    assert "count-usage:refresh" not in (rep.get("resolved_issues") or [])  # no retry, no close
+    rep = sync._apply_events([_evt("on_hand", "Houston, TX", 170, None, when)])
+    assert "count-usage:refresh" in (rep.get("resolved_issues") or [])

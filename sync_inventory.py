@@ -2455,6 +2455,7 @@ def _apply_events(events: list,
                 _cu = apply_count_usage(inv, usage, load_inventory_audit(0), now,
                                         warehouses=_cu_whs)
                 _cu_audit = audit_rows(_cu, now)
+                report.setdefault("resolved_issues", []).append("count-usage:refresh")
                 if _cu_audit:
                     report["count_usage_updated"] = len(_cu_audit)
         except Exception as exc:  # noqa: BLE001 -- never block an ingest on this
