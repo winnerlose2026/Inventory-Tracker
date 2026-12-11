@@ -1351,6 +1351,20 @@ def _with_count_date_fallback(evt):
     return out
 
 
+def _usage_field(item: dict) -> tuple:
+    """Where a rep's reported weekly usage goes: (usage field, stamp field).
+    Count-usage warehouses (Houston, integrations/count_usage.py) take their
+    weekly_usage from our own counts, so the rep's figure is kept for
+    reference as rep_weekly_usage instead."""
+    try:
+        from integrations.count_usage import uses_count_usage
+        if uses_count_usage(item):
+            return "rep_weekly_usage", "rep_usage_reported_at"
+    except Exception:  # noqa: BLE001 -- fall back to the normal field
+        pass
+    return "weekly_usage", "last_usage_report_at"
+
+
 def _apply_email_event(evt, inv: dict, usage: list, now: str,
                        report: dict, dry_run: bool) -> None:
     """Apply a single EmailEvent to the inventory/usage log."""
@@ -1409,12 +1423,13 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
         # weekly_usage reference ONLY: it does not touch cases on hand and
         # writes no movement entry to the usage ledger (usage here is
         # reported, not inferred from a count delta).
+        _wu_f, _wu_at = _usage_field(item)
         new_wu = evt.item.weekly_usage
-        old_wu = item.get("weekly_usage")
+        old_wu = item.get(_wu_f)
         wu_changed = (new_wu is not None
                       and abs(float(new_wu) - float(old_wu or 0)) >= 1e-9)
         if not dry_run:
-            item["last_usage_report_at"] = getattr(evt, "count_date", "") or now
+            item[_wu_at] = getattr(evt, "count_date", "") or now
         if not wu_changed:
             report["unchanged"] += 1
             return
@@ -1431,7 +1446,7 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
         report["updated"] += 1
         if dry_run:
             return
-        item["weekly_usage"] = round(float(new_wu), 2)
+        item[_wu_f] = round(float(new_wu), 2)
         item["updated"] = now
         item["last_synced"] = now
         item["last_synced_from"] = "Email Inbox"
@@ -1545,8 +1560,9 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
         # average weekly usage. Treat the event as a no-op only when NEITHER
         # changed, so a weekly-usage refresh still lands even if cases on hand
         # happen to match.
+        _wu_f, _wu_at = _usage_field(item)
         new_wu = evt.item.weekly_usage
-        old_wu = item.get("weekly_usage")
+        old_wu = item.get(_wu_f)
         wu_changed = (new_wu is not None
                       and abs(float(new_wu) - float(old_wu or 0)) >= 1e-9)
         # The very same count document, read again (the 6-hourly scan re-reads
@@ -1564,8 +1580,8 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
         )
         if _is_replay:
             if wu_changed and not dry_run:
-                item["weekly_usage"] = round(float(new_wu), 2)
-                item["last_usage_report_at"] = getattr(evt, "count_date", "") or now
+                item[_wu_f] = round(float(new_wu), 2)
+                item[_wu_at] = getattr(evt, "count_date", "") or now
                 item["updated"] = now
                 report["changes"].append({
                     "name": item["name"],
@@ -1683,11 +1699,12 @@ def _apply_email_event(evt, inv: dict, usage: list, now: str,
     item["last_synced_from"] = "Email Inbox"
     # On-hand worksheets also refresh the variety's average weekly usage.
     if evt.event_type == "on_hand" and evt.item.weekly_usage is not None:
-        item["weekly_usage"] = round(float(evt.item.weekly_usage), 2)
+        _wu_f, _wu_at = _usage_field(item)
+        item[_wu_f] = round(float(evt.item.weekly_usage), 2)
         # The worksheet's usage figure is as of this count -- stamp it, so
         # a later worksheet that silently loses its usage column shows as
         # OLD usage instead of hiding behind a fresh count.
-        item["last_usage_report_at"] = getattr(evt, "count_date", "") or now
+        item[_wu_at] = getattr(evt, "count_date", "") or now
     entry = {
         "item_key": key,
         "item_name": item["name"],
@@ -2424,6 +2441,31 @@ def _apply_events(events: list,
                       key=lambda e: getattr(e, "count_date", "") or ""):
         _apply_email_event(evt, inv, usage, now, report, dry_run)
 
+    # Count-usage warehouses (Houston): refresh weekly_usage from the counts
+    # now that this batch's counts / deliveries are in.
+    _cu_audit = []
+    if not dry_run:
+        try:
+            from integrations.count_usage import (
+                apply_count_usage, audit_rows, count_usage_warehouses)
+            _cu_whs = count_usage_warehouses()
+            if any((inv.get(_find_local_key(inv, e.item) or "") or {})
+                   .get("warehouse") in _cu_whs for e in (events or [])):
+                from inventory_tracker import load_inventory_audit
+                _cu = apply_count_usage(inv, usage, load_inventory_audit(0), now,
+                                        warehouses=_cu_whs)
+                _cu_audit = audit_rows(_cu, now)
+                report.setdefault("resolved_issues", []).append("count-usage:refresh")
+                if _cu_audit:
+                    report["count_usage_updated"] = len(_cu_audit)
+        except Exception as exc:  # noqa: BLE001 -- never block an ingest on this
+            print("[apply_events] count-usage refresh failed: "
+                  + type(exc).__name__, file=sys.stderr)
+            _report_issue(report, "count-usage:refresh",
+                          "Houston weekly usage was not refreshed from the counts "
+                          f"({type(exc).__name__}); it keeps its last figure until a "
+                          "refresh succeeds (POST /api/admin/count-usage).", "error")
+
     if not dry_run:
         save_inventory_and_usage(inv, usage)
         # Append an audit trail of every applied change (roadmap #9) so a bad
@@ -2445,7 +2487,7 @@ def _apply_events(events: list,
                        if c.get(k) not in (None, "")},
                 }
                 for c in (report.get("changes") or []) if isinstance(c, dict)
-            ])
+            ] + _cu_audit)
         except Exception:  # noqa: BLE001 — audit is best-effort
             pass
     return report

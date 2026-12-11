@@ -15,6 +15,7 @@
 /api/admin/bakery-sales/ingest POST
 /api/admin/bakery-workbook/status GET
 /api/admin/bakery-workbook/upload POST
+/api/admin/count-usage POST
 /api/admin/labor/ingest POST
 /api/admin/po-order-date POST
 /api/admin/production/reclassify POST
