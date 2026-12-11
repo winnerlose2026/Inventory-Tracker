@@ -183,3 +183,27 @@ def test_everyone_is_admin_until_INVENTORY_ADMINS_is_set(client, monkeypatch):
     r = client.post("/api/admin/restore-inventory", json={"items": []},
                     headers=_h(MASTER))
     assert r.status_code == 400
+
+
+def test_safe_actor_key_never_comes_from_the_master_token(monkeypatch):
+    import hashlib
+    from core import activity
+    monkeypatch.delenv("FLASK_SECRET_KEY", raising=False)
+    monkeypatch.delenv("SECRET_KEY", raising=False)
+    monkeypatch.setenv("INVENTORY_API_TOKEN", "master-token-value")
+    activity._actor_key.cache_clear()
+    try:
+        got = activity._safe_actor("token:nightly-scan")
+        guess = hashlib.pbkdf2_hmac(
+            "sha256", b"nightly-scan", b"activity-actor:master-token-value",
+            100_000
+        ).hex()[:12]
+        assert got != "token#" + guess
+        monkeypatch.setenv("FLASK_SECRET_KEY", "one")
+        activity._actor_key.cache_clear()
+        a = activity._safe_actor("token:nightly-scan")
+        monkeypatch.setenv("FLASK_SECRET_KEY", "two")
+        activity._actor_key.cache_clear()
+        assert a != activity._safe_actor("token:nightly-scan")
+    finally:
+        activity._actor_key.cache_clear()

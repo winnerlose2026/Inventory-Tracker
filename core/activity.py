@@ -28,9 +28,6 @@ from datetime import datetime
 KEEP_LINES = 20000
 TRIM_BYTES = 8 * 1024 * 1024
 TRIM_KEEP_BYTES = TRIM_BYTES // 2    # hysteresis: trim well below the cap
-_ACTOR_HASH_KEY = (os.environ.get("FLASK_SECRET_KEY")
-                   or os.environ.get("INVENTORY_API_TOKEN")
-                   or "activity-log-key").encode("utf-8")
 
 # Endpoint -> what the operator would call it.
 LABELS = {
@@ -218,11 +215,22 @@ def record(entry: dict) -> None:
         note_audit_failure("activity-log", exc)
 
 
+@functools.lru_cache(maxsize=1)
+def _actor_key() -> bytes:
+    """Per-deployment key for actor labels, from the session-secret path.
+
+    Read lazily (not at import) and never derived from INVENTORY_API_TOKEN, so
+    the log reveals nothing that helps guess an API token."""
+    from core.auth import derive_secret_key
+    key, _source = derive_secret_key()
+    return b"activity-actor:" + str(key).encode("utf-8")
+
+
 @functools.lru_cache(maxsize=256)
-def _actor_digest(raw: str) -> str:
+def _actor_digest(raw: str, key: bytes) -> str:
     # PBKDF2 is deliberately slow; the cache keeps it to once per distinct name.
     return hashlib.pbkdf2_hmac(
-        "sha256", raw.encode("utf-8"), _ACTOR_HASH_KEY, 100_000
+        "sha256", raw.encode("utf-8"), key, 100_000
     ).hex()[:12]
 
 
@@ -234,7 +242,7 @@ def _safe_actor(actor: str) -> str:
     """
     s = str(actor or "")
     if s.startswith("token:"):
-        return "token#" + _actor_digest(s[len("token:"):])
+        return "token#" + _actor_digest(s[len("token:"):], _actor_key())
     return s
 
 
