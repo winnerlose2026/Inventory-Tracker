@@ -320,9 +320,23 @@ def api_freight_scan():
     except (TypeError, ValueError):
         max_messages = 500
     max_messages = max(1, min(max_messages, 5000))
-    mailboxes_raw = (body.get("mailboxes")
-                     or _os.environ.get("MS365_USER", "")).strip()
-    mailboxes = [m.strip() for m in mailboxes_raw.split(",") if m.strip()]
+    # Mailboxes are only ever the configured ones (MS365_USER). A request may
+    # narrow the scan to some of them but cannot name another mailbox: the
+    # value goes into the Graph URL path, so a caller-chosen string could aim
+    # the app's Graph token at any path (CodeQL py/partial-ssrf, alert 108).
+    # The list is built from the env values, never from the request string.
+    configured = [m.strip() for m in _os.environ.get("MS365_USER", "").split(",")
+                  if m.strip()]
+    requested = {m.strip().lower()
+                 for m in (body.get("mailboxes") or "").split(",") if m.strip()}
+    if requested:
+        unknown = sorted(requested - {m.lower() for m in configured})
+        if unknown or not configured:
+            return jsonify({"ok": False,
+                            "error": "mailboxes must be ones listed in MS365_USER"}), 400
+        mailboxes = [m for m in configured if m.lower() in requested]
+    else:
+        mailboxes = configured
 
     tenant = _os.environ.get("MS365_TENANT_ID")
     client_id = _os.environ.get("MS365_CLIENT_ID")
@@ -458,7 +472,7 @@ def api_freight_scan():
         domain_seen: dict = {}
         lineage_subjects: list = []
         for mb in mailboxes:
-            user = urllib.parse.quote(mb)
+            user = urllib.parse.quote(mb, safe="@")
             # ALL_MAIL search ALL folders (not just Inbox) because Lineage
             # invoices may have been auto-filed via Outlook rules or
             # manually moved. Use AllItems via the standard "messages"
