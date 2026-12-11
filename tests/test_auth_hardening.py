@@ -152,7 +152,20 @@ def test_activity_log_names_the_token(client, monkeypatch):
     finally:
         app_mod.app.config["ACTIVITY_LOG"] = False
     from core import activity
-    assert activity.load()[0]["actor"] == "token:nightly-scan"
+    actor = activity.load()[0]["actor"]
+    assert actor == activity._safe_actor("token:nightly-scan")
+    assert actor.startswith("token#")
+    assert "nightly-scan" not in actor
+
+
+def test_safe_actor_hashes_tokens_and_keeps_users():
+    from core import activity
+    a = activity._safe_actor("token:abc")
+    assert a == activity._safe_actor("token:abc")
+    assert a != activity._safe_actor("token:abd")
+    assert "abc" not in a
+    assert activity._safe_actor("alice") == "alice"
+    assert activity._safe_actor("") == ""
 
 
 # --- admin gate -----------------------------------------------------------
