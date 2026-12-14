@@ -410,6 +410,17 @@ def api_delivery_sync_threads():
             cache_threads = {}
             threads, registered, not_in_tracker = [], [], []
             untracked, requested_arrived = {}, {}
+            # POs a person marked Arrived on the Pending POs tab: that IS the
+            # confirmation the "never confirmed delivered" warning asks for
+            # (JD 12/14), so they are not re-flagged.
+            try:
+                from inventory_tracker import load_status_overrides
+                _ov = load_status_overrides() or {}
+            except Exception:  # noqa: BLE001
+                _ov = {}
+            hand_arrived = {k for k, v in _ov.items()
+                            if str((v.get("status") if isinstance(v, dict) else v) or "")
+                            .lower() == "arrived"}
             for conv, ms in convs.items():
                 ms.sort(key=lambda m: m["sent"])
                 for m in ms:
@@ -464,7 +475,7 @@ def api_delivery_sync_threads():
                         # already says arrived: it rolled in on a date, or a
                         # count absorbed it, with no delivery on record.
                         if ((trk is None or trk.get("status") in ("requested", "scheduled"))
-                                and lr is not None
+                                and lr is not None and key not in hand_arrived
                                 and (lr.get("status") or "") == "arrived"):
                             requested_arrived[key] = {
                                 **_seen, "arrival_date": lr.get("arrival_date") or "",
