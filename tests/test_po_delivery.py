@@ -750,3 +750,26 @@ def test_a_lineage_reply_with_no_words_holds_what_was_asked():
     # past two business days the hold ends
     assert "2897175G" not in quiet_pos([ask, pic], ["2897175G"],
                                        datetime(2026, 12, 16, 19, 0, tzinfo=timezone.utc))
+
+
+def test_a_lineage_invoice_confirms_the_po_delivered(monkeypatch):
+    """JD 12/14: a Lineage freight invoice means the PO was delivered."""
+    import blueprints.delivery as B
+    rec_sched, _, _ = D.apply_event(None, _requested(), NOW)
+    rec_sched, _, err = D.apply_event(rec_sched, SCHEDULED_1015, NOW)
+    assert not err
+    store = {"tracking": {"393072B2": rec_sched}}
+    monkeypatch.setattr(it, "load_po_delivery", lambda: store["tracking"])
+    monkeypatch.setattr(it, "save_po_delivery", lambda d: store.update(tracking=d))
+    monkeypatch.setattr(B, "_ledger_by_po", lambda: {"393072B2": {"status": "in_transit"}})
+    monkeypatch.setattr(B, "_now", lambda: NOW + timedelta(days=10))
+    monkeypatch.setattr(B, "_apply_to_inventory", lambda k, r: {})
+    invs = [{"invoice_number": "7012345678", "invoice_date": "2026-10-23",
+             "po_numbers": ["393072B2"]}]
+    out = B.apply_invoice_deliveries(invs)
+    assert [c["po_number"] for c in out["confirmed"]] == ["393072B2"]
+    rec = store["tracking"]["393072B2"]
+    assert rec["status"] == "delivered" and rec["delivered_at"].startswith("2026-10-19")
+    assert rec["delivery_final"] and "invoice" in rec["delivery_confirmed_by"]
+    # idempotent
+    assert B.apply_invoice_deliveries(invs)["confirmed"] == []

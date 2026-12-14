@@ -1066,6 +1066,73 @@ def _apply_events(events: list, limited: bool = False, dry_run: bool = False,
     return out
 
 
+def apply_invoice_deliveries(invoices: "list | None" = None, dry_run: bool = False) -> dict:
+    """A Lineage freight invoice means the PO was delivered (JD 12/14). For
+    every invoiced PO the tracker still holds as not delivered: confirm it --
+    dated to its passed delivery appointment when there is one (on or before
+    the invoice date), else to the invoice date, flagged estimated (the
+    latest it can have arrived; JD 11/12 "marked as arrived" matters more
+    than the exact day, which a later message can correct). Idempotent."""
+    from inventory_tracker import (data_lock, load_freight_invoices,
+                                   load_po_delivery, save_po_delivery)
+    from integrations.po_delivery import (LINEAGE_INVOICE_SENDER, apply_event,
+                                          norm_po, parse_dt)
+    results, touched = [], []
+    with data_lock():
+        if invoices is None:
+            invoices = load_freight_invoices() or []
+        tracking = load_po_delivery()
+        ledger = _ledger_by_po()
+        now = _now()
+        for invc in invoices:
+            if not isinstance(invc, dict):
+                continue
+            ino = str(invc.get("invoice_number") or "").strip()
+            idate = str(invc.get("invoice_date") or "").strip()[:10]
+            idt = parse_dt(idate) if idate else None
+            pos = list(invc.get("po_numbers") or []) or (
+                [invc["po_number"]] if invc.get("po_number") else [])
+            for po in pos:
+                key = norm_po(po)
+                rec, lr = tracking.get(key), ledger.get(key)
+                if not key or (rec is None and lr is None):
+                    continue
+                if (rec or {}).get("status") == "delivered":
+                    continue
+                if str((lr or {}).get("status") or "") in ("arrived", "cancelled", "canceled"):
+                    continue
+                appt = parse_dt((rec or {}).get("delivery_appt") or "")
+                if appt and appt <= now and (idt is None or appt.date() <= idt.date()):
+                    at, est = str(rec["delivery_appt"])[:10], False
+                elif idt is not None and idt <= now:
+                    at, est = idate, True
+                else:
+                    continue
+                ev = {"po_number": po, "event": "delivered", "delivered_at": at,
+                      "date_estimated": est, "time_known": False, "source": "lineage-invoice",
+                      "evidence": {"message_id": str(invc.get("source_message_id") or f"invoice:{ino}"),
+                                   "sender": LINEAGE_INVOICE_SENDER, "sent": idate,
+                                   "quote": "Lineage billed the freight invoice for this shipment"}}
+                new, change, err = apply_event(rec, ev, now)
+                if err or change is None:
+                    results.append({"po_number": po, "invoice": ino, "applied": False,
+                                    "reason": err or "no change"})
+                    continue
+                tracking[key] = new
+                touched.append(key)
+                results.append({"po_number": po, "invoice": ino, "applied": True,
+                                "delivered_at": at, "date_estimated": est})
+        if touched and not dry_run:
+            save_po_delivery(tracking)
+            for key in dict.fromkeys(touched):
+                try:
+                    _apply_to_inventory(key, tracking[key])
+                except Exception as exc:  # noqa: BLE001
+                    _log_exc(exc, "invoice delivery -> inventory")
+    return {"dry_run": dry_run, "confirmed": [r for r in results if r["applied"]],
+            "skipped": [r for r in results if not r["applied"]]}
+
+
 def _server_confirmations(tracking: dict, ledger: dict, cache: dict, now) -> list:
     """Delivery events the server can read off the synced threads by itself:
     one per held PO, from the oldest plain confirmation (Lineage or the DC,
