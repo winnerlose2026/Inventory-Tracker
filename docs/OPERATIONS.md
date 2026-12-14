@@ -30,7 +30,7 @@ chasers and the off-site backup pull.
 | lineage-po-followups | 14:50, 20:50 Mon-Fri | Render cron (to be created) | `scripts/lineage_followups.py` |
 | production-ocr | every 10 min | Render cron `production-ocr` | `scripts/cowork_graph_scan.py --production-ocr-only` |
 | external-watchdog | every 30 min | Render cron `external-watchdog` | `scripts/external_watchdog.py`: checks `/readyz` and the `scheduler` / `watchdog` / `backup` feeds from OUTSIDE the web service; on a problem mails `ALERT_EMAIL_TO` (once per UTC day per problem set) and exits 1 so Render emails the owner. Needs `APP_URL`, `INVENTORY_API_TOKEN` (read + send); `EXTERNAL_WATCHDOG_EMAIL=off` = exit status only. |
-| backup-offsite | daily 09:37 UTC | GitHub Actions `offsite-backup.yml` (secret `BACKUP_API_TOKEN`) | pulls `/api/admin/backups/latest`, then `POST /api/admin/backup/offsite-ack` |
+| backup-offsite | daily | cloud task | pulls `/api/admin/backups/latest`, then `POST /api/admin/backup/offsite-ack` |
 | inventory chasers | Mon/Tue | cloud tasks | remind warehouses for the weekly count (`/api/email/send`) |
 
 `INPROCESS_SCHEDULER=off` stops every in-process job. A watchdog run during a

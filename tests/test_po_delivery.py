@@ -729,22 +729,23 @@ def test_create_reply_400_without_a_match_says_why(monkeypatch):
         B._create_reply("jd@hhbagels.com", "old-id", "<m@x>")
 
 
-def test_a_picture_only_lineage_reply_holds_every_po_on_the_thread():
+def test_a_lineage_reply_with_no_words_holds_what_was_asked():
     """12/11 Belinda answered JD's 2897175G appointment question with only a
     screenshot; on 12/14 the server was about to ask again."""
     from datetime import datetime, timezone
-    from integrations.po_delivery import quiet_pos, picture_only
+    from integrations.po_delivery import quiet_pos, no_words, UNREAD_REPLY_PREFIX
+    ask = {"from": "jd@hhbagels.com", "sent": "2026-12-11T16:41:00+00:00",
+           "text": "Checking in on PO 2897175G. Can you send the appointment?"}
     sent = datetime(2026, 12, 11, 16, 51, tzinfo=timezone.utc)
-    now = datetime(2026, 12, 14, 19, 0, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 14, 21, 0, tzinfo=timezone.utc)
     pic = {"from": "bmorris@onelineage.com", "sent": sent.isoformat(),
-           "has_attachments": True,
            "text": "Belinda Morris\nLogistics Specialist, Senior\n46500 Humboldt Dr.\n,\nNovi\n"
                    "m: +1 (248) 6574856\nonelineage.com | Nasdaq: LINE"}
-    assert picture_only(pic)
-    q = quiet_pos([pic], ["2897175G", "2842504C"], now)
-    assert set(q) == {"2897175G", "2842504C"} and "picture" in q["2897175G"]
-    # words, not a picture: the old rules apply
-    worded = dict(pic, text="014511791574-delivered 0900AM/10th\nBelinda Morris")
-    assert not picture_only(worded)
+    assert no_words(pic)
+    q = quiet_pos([ask, pic], ["2897175G", "2842504C"], now)
+    assert set(q) == {"2897175G"} and q["2897175G"].startswith(UNREAD_REPLY_PREFIX)
+    # a short reply that names a PO has words: the old rules apply
+    assert not no_words(dict(pic, text="1266050 ok\nBelinda Morris"))
     # past two business days the hold ends
-    assert quiet_pos([pic], ["2897175G"], datetime(2026, 12, 16, 19, 0, tzinfo=timezone.utc)) == {}
+    assert "2897175G" not in quiet_pos([ask, pic], ["2897175G"],
+                                       datetime(2026, 12, 16, 19, 0, tzinfo=timezone.utc))

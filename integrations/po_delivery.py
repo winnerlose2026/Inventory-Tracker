@@ -1096,27 +1096,28 @@ def weekday_elapsed(since: datetime, now: datetime) -> timedelta:
     return total
 
 
+UNREAD_REPLY_PREFIX = "needs a person: "
+
 # Signature / footer lines Lineage's mail client appends: not "words".
 _SIG_NOISE = re.compile(
-    r"(logistics specialist|supervisor, logistics|46500 humboldt|novi|united states|"
+    r"(logistics specialist(, senior)?|supervisor, logistics|46500 humboldt( dr\.?)?|novi|united states|"
     r"onelineage\.com|nasdaq: line|the information contained in this message.*|"
     r"#exclaimer#|\bm: ?\+?[\d\s().-]+|\bt: ?\+?[\d\s().-]+|\bmi\b|48377)",
     re.IGNORECASE | re.DOTALL)
 
 
-def picture_only(m: dict) -> bool:
-    """A reply whose answer is a pasted picture: attachments, and nothing but
-    a signature for text. 12/11 Belinda answered "appointment at Zebulon for
-    2897175G?" with a screenshot of the appointment (12/14 8-9 AM) and no
-    words; the server read that as silence and lined up the same question
-    again for 12/14 (JD's rule 12/11: never re-ask what they answered)."""
-    if not m.get("has_attachments"):
-        return False
+def no_words(m: dict) -> bool:
+    """A reply with no words of its own once the signature is gone -- in
+    practice a pasted screenshot (the text view drops pictures, inline or
+    attached). 12/11 Belinda answered JD's "appointment at Zebulon for
+    2897175G?" with only a screenshot of it (12/14 8-9 AM); the server read
+    that as silence and lined up the same question again (JD's rule 12/11:
+    never re-ask what they answered in the last 2 business days)."""
     words = _SIG_NOISE.sub(" ", own_text(m.get("text") or ""))
     lines = [ln.strip() for ln in words.splitlines() if ln.strip()]
     for name in ("belinda morris", "rojean wilt", "dylan arnold"):
         lines = [ln for ln in lines if ln.lower() != name]
-    return len(re.sub(r"[^A-Za-z0-9]", "", " ".join(lines))) < 12
+    return len(re.sub(r"[^A-Za-z0-9]", "", " ".join(lines))) < 4
 
 
 def quiet_pos(messages: list, po_numbers: list, now: datetime) -> dict:
@@ -1139,15 +1140,18 @@ def quiet_pos(messages: list, po_numbers: list, now: datetime) -> dict:
             continue
         reporter = sender_may_report(m.get("from") or "")
         recent = now - sent < THREAD_QUIET_FOR
-        if reporter and picture_only(m):
-            # Their answer is in a picture the server can't read: hold every
-            # PO on the thread for the full answered-hold (2 business days)
-            # and say why, so a person reads it instead of a re-ask going out.
+        if reporter and no_words(m):
+            # A reply with no words (a pasted screenshot): the answer is in
+            # something the server can't read. Hold what the H&H message it
+            # answers asked about (every PO only when that can't be told) for
+            # 2 business days -- JD's 12/11 rule, which postdates the 24 h
+            # priority hold -- and say "read it", so the caller raises it.
             if weekday_elapsed(sent, now) < ANSWERED_HOLD_FOR:
-                why = (f"{m.get('from')} replied with a picture on "
-                       f"{sent.astimezone(_ET).strftime('%a %m/%d %I:%M %p')} ET "
-                       "-- the answer may be in it; read it before asking again")
-                for p in po_numbers:
+                targets = asked_in_answered(m, messages, po_numbers) or list(po_numbers)
+                why = (f"{UNREAD_REPLY_PREFIX}{m.get('from')} replied with no words "
+                       f"(a picture?) on {sent.astimezone(_ET).strftime('%a %m/%d %I:%M %p')} "
+                       "ET -- read it before asking again")
+                for p in targets:
                     quiet[p] = why
             continue
         if not recent and not (reporter and weekday_elapsed(sent, now) < REPORTER_QUIET_FOR):

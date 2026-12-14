@@ -279,7 +279,7 @@ def _fetch_thread_messages(lookback_days: int, subject: str = THREAD_SUBJECT,
         url = (f"{GRAPH_BASE}/users/{urllib.parse.quote(user)}/messages?"
                f"$search={search}&$top=100&$select=id,subject,conversationId,"
                "sentDateTime,from,toRecipients,ccRecipients,internetMessageId,"
-               "uniqueBody,categories,hasAttachments")
+               "uniqueBody,categories")
         pages = 0
         while url:
             if pages >= _MAX_THREAD_PAGES:
@@ -320,7 +320,6 @@ def _fetch_thread_messages(lookback_days: int, subject: str = THREAD_SUBJECT,
                     "to": [addr(r) for r in m.get("toRecipients") or []],
                     "cc": [addr(r) for r in m.get("ccRecipients") or []],
                     "categories": list(m.get("categories") or []),
-                    "has_attachments": bool(m.get("hasAttachments")),
                     # full text: a long request lists every PO block
                     "text": clean_body(((m.get("uniqueBody") or {}).get("content") or ""),
                                        limit=20000),
@@ -1682,6 +1681,24 @@ def api_delivery_send_followups():
             by_conv.setdefault(m.get("conversation_id") or "", []).append(m)
         quiet_by_conv = {c: quiet_pos(by_conv.get(c, []), t.get("po_numbers") or [], now)
                          for c, t in threads.items()}
+        # A Lineage reply with no words (a screenshot) holds its POs; a person
+        # has to read it, so say so where JD looks (12/14, 2897175G).
+        if not dry_run:
+            try:
+                from core import feed_health
+                from integrations.po_delivery import UNREAD_REPLY_PREFIX
+                unread = sorted({f"{p}: {why[len(UNREAD_REPLY_PREFIX):]}"
+                                 for q in quiet_by_conv.values() for p, why in q.items()
+                                 if why.startswith(UNREAD_REPLY_PREFIX)})
+                if unread:
+                    feed_health.raise_issue(
+                        "lineage-unread-reply",
+                        "Lineage answered with a picture the tracker can't read -- "
+                        "open it and record the date: " + "; ".join(unread)[:600], "warn")
+                else:
+                    feed_health.clear_issue("lineage-unread-reply")
+            except Exception as exc:  # noqa: BLE001
+                _log_exc(exc, "lineage unread-reply issue")
 
         groups, no_thread, held_by_conv = {}, [], {}
         for key, rec in tracking.items():
