@@ -1085,15 +1085,17 @@ def apply_invoice_deliveries(invoices: "list | None" = None, dry_run: bool = Fal
     latest it can have arrived; JD 11/12 "marked as arrived" matters more
     than the exact day, which a later message can correct). Idempotent."""
     from inventory_tracker import (data_lock, load_freight_invoices,
-                                   load_po_delivery, save_po_delivery)
+                                   load_po_delivery, load_po_delivery_threads,
+                                   save_po_delivery)
     from integrations.po_delivery import (LINEAGE_INVOICE_SENDER, apply_event,
-                                          norm_po, parse_dt)
+                                          awaiting_final, norm_po, parse_dt)
     results, touched = [], []
     with data_lock():
         if invoices is None:
             invoices = load_freight_invoices() or []
         tracking = load_po_delivery()
         ledger = _ledger_by_po()
+        cache = load_po_delivery_threads() or {}
         now = _now()
         for invc in invoices:
             if not isinstance(invc, dict):
@@ -1108,12 +1110,27 @@ def apply_invoice_deliveries(invoices: "list | None" = None, dry_run: bool = Fal
                 rec, lr = tracking.get(key), ledger.get(key)
                 if not key or (rec is None and lr is None):
                     continue
-                if (rec or {}).get("status") == "delivered":
+                # A final delivery stands; a carrier's provisional one is
+                # finalized by the invoice. A ledger-arrived PO is confirmed
+                # too (no stock moves -- it has no rows left on order), which
+                # ends its "never confirmed delivered" warning.
+                if (rec or {}).get("status") == "delivered" and not awaiting_final(rec):
                     continue
-                if str((lr or {}).get("status") or "") in ("arrived", "cancelled", "canceled"):
+                if str((lr or {}).get("status") or "") in ("cancelled", "canceled"):
+                    continue
+                # One truck's invoice must not release a split PO whole.
+                if _split_unconfirmed(key, cache):
+                    results.append({"po_number": po, "invoice": ino, "applied": False,
+                                    "reason": "split delivery: other truck(s) unconfirmed"})
                     continue
                 appt = parse_dt((rec or {}).get("delivery_appt") or "")
-                if appt and appt <= now and (idt is None or appt.date() <= idt.date()):
+                if appt is not None and appt > now:
+                    # The tracker expects the truck later: an early invoice
+                    # never moves stock in ahead of the appointment.
+                    results.append({"po_number": po, "invoice": ino, "applied": False,
+                                    "reason": "delivery appointment still ahead"})
+                    continue
+                if appt is not None and (idt is None or appt.date() <= idt.date()):
                     at, est = str(rec["delivery_appt"])[:10], False
                 elif idt is not None and idt <= now:
                     at, est = idate, True

@@ -263,8 +263,9 @@ LINEAGE_INVOICE_SENDER = "noreply@tms.blujaysolutions.net"
 
 
 def is_lineage_invoice(addr: str) -> bool:
-    d = _domain(addr)
-    return bool(d) and any(d == x or d.endswith("." + x) for x in LINEAGE_INVOICE_DOMAINS)
+    """Only Lineage's own billing sender: BluJay is a multi-tenant TMS, so
+    other shippers' and carriers' mail comes from the same domain."""
+    return (addr or "").strip().lower() == LINEAGE_INVOICE_SENDER
 
 
 def may_confirm_delivery(addr: str) -> bool:
