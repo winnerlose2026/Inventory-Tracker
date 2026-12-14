@@ -279,7 +279,7 @@ def _fetch_thread_messages(lookback_days: int, subject: str = THREAD_SUBJECT,
         url = (f"{GRAPH_BASE}/users/{urllib.parse.quote(user)}/messages?"
                f"$search={search}&$top=100&$select=id,subject,conversationId,"
                "sentDateTime,from,toRecipients,ccRecipients,internetMessageId,"
-               "uniqueBody,categories")
+               "uniqueBody,categories,hasAttachments")
         pages = 0
         while url:
             if pages >= _MAX_THREAD_PAGES:
@@ -320,6 +320,7 @@ def _fetch_thread_messages(lookback_days: int, subject: str = THREAD_SUBJECT,
                     "to": [addr(r) for r in m.get("toRecipients") or []],
                     "cc": [addr(r) for r in m.get("ccRecipients") or []],
                     "categories": list(m.get("categories") or []),
+                    "has_attachments": bool(m.get("hasAttachments")),
                     # full text: a long request lists every PO block
                     "text": clean_body(((m.get("uniqueBody") or {}).get("content") or ""),
                                        limit=20000),
@@ -441,6 +442,7 @@ def api_delivery_sync_threads():
                 cache_threads[conv] = {
                     "conversation_id": conv, "subject": ms[0]["subject"],
                     "reply_to_graph_id": (jd_copy or {}).get("graph_id", ""),
+                    "reply_to_message_id": (jd_copy or {}).get("message_id", ""),
                     "reply_subject": (jd_copy or ms[-1])["subject"],
                     "last_sent": ms[-1]["sent"], "last_from": ms[-1]["from"],
                     "po_numbers": req_pos + _named_tracked_pos(ms, tracking, req_pos, ledger),
@@ -501,6 +503,8 @@ def api_delivery_sync_threads():
                 threads.append({
                     "conversation_id": conv, "subject": ms[0]["subject"],
                     "reply_to_graph_id": reply_to["graph_id"],
+                    "reply_to_message_id": reply_to.get("message_id", ""),
+                    "reply_to_mailbox": reply_to.get("mailbox", ""),
                     "reply_subject": reply_to["subject"],
                     "open_pos": open_pos,
                     "messages": [{**{k: m[k] for k in ("message_id", "sent", "from",
@@ -1520,11 +1524,53 @@ def _graph_call(sender: str):
     return call, f"{GRAPH_BASE}/users/{urllib.parse.quote(sender)}/messages"
 
 
-def _create_reply(sender: str, reply_to_graph_id: str) -> str:
-    """createReply on the thread's latest message; returns the draft id."""
+def _graph_error_text(exc) -> str:
+    """Graph's own error code + message from an HTTPError body ('' if none)."""
+    try:
+        body = exc.read().decode("utf-8", "replace")  # type: ignore[attr-defined]
+        err = (json.loads(body) or {}).get("error") or {}
+        return ("%s: %s" % (err.get("code") or "", err.get("message") or "")).strip(": ")[:300]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _resolve_graph_id(sender: str, internet_message_id: str) -> str:
+    """The CURRENT Graph id of a message in ``sender``'s mailbox, found by its
+    permanent internetMessageId. Graph ids change when a message is moved
+    between folders (Inbox rules, archiving), so a stored id can go stale."""
+    if not internet_message_id:
+        return ""
+    call, box = _graph_call(sender)
+    flt = urllib.parse.quote("internetMessageId eq '%s'" % internet_message_id.replace("'", "''"))
+    res = json.loads(call("GET", f"{box}?$filter={flt}&$select=id,isDraft,parentFolderId&$top=5") or "{}")
+    for m in res.get("value") or []:
+        if not m.get("isDraft") and m.get("id"):
+            return m["id"]
+    return ""
+
+
+def _create_reply(sender: str, reply_to_graph_id: str, internet_message_id: str = "") -> str:
+    """createReply on the thread's latest message; returns the draft id.
+
+    12/14: three Lineage follow-ups failed 4 days running with a bare
+    "HTTP 400" on createReply. On a 400/404 the message is looked up again by
+    its internetMessageId and the reply retried once; Graph's own error text
+    goes into the raised error so the next failure says why."""
+    import urllib.error
     call, box = _graph_call(sender)
     uq = urllib.parse.quote
-    draft = json.loads(call("POST", f"{box}/{uq(reply_to_graph_id)}/createReply") or "{}")
+    try:
+        raw = call("POST", f"{box}/{uq(reply_to_graph_id)}/createReply")
+    except urllib.error.HTTPError as exc:
+        why = _graph_error_text(exc)
+        if exc.code not in (400, 404):
+            raise RuntimeError(f"HTTP {exc.code} {why}".strip()) from exc
+        fresh = _resolve_graph_id(sender, internet_message_id)
+        if not fresh or fresh == reply_to_graph_id:
+            raise RuntimeError(f"HTTP {exc.code} {why} (message not found again "
+                               "by internetMessageId)".strip()) from exc
+        raw = call("POST", f"{box}/{uq(fresh)}/createReply")
+    draft = json.loads(raw or "{}")
     draft_id = draft.get("id")
     if not draft_id:
         raise RuntimeError("createReply returned no draft id")
@@ -1765,7 +1811,8 @@ def api_delivery_send_followups():
             keys = [i["key"] for i in items]
             # 2) createReply. Nothing exists yet if it fails: drop the claim.
             try:
-                draft_id = _create_reply(FOLLOWUP_FROM, th["reply_to_graph_id"])
+                draft_id = _create_reply(FOLLOWUP_FROM, th["reply_to_graph_id"],
+                                         th.get("reply_to_message_id") or "")
             except Exception as exc:  # noqa: BLE001
                 _set_chase_state(keys, claim, drop=True)
                 out["error"] = _safe_err(exc, "graph createReply")

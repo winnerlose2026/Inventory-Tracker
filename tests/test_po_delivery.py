@@ -341,7 +341,7 @@ def _routes(monkeypatch, inv, tracking, ledger_status="in_transit", synced=None,
 
     drafts = {}
 
-    def create(sender, reply_to):
+    def create(sender, reply_to, internet_message_id=""):
         draft_id = f"draft-{len(drafts) + 1}"
         drafts[draft_id] = {"from": sender, "reply_to": reply_to}
         return draft_id
@@ -689,3 +689,62 @@ def test_no_second_ask_after_lineage_answered_the_first(monkeypatch):
     for h in (21, 49):
         out, _ = run("Both shows delivered today", h=h)
         assert out["sent"] == 1, h
+
+
+def test_create_reply_retries_with_a_fresh_id_after_a_400(monkeypatch):
+    """12/14: createReply 400'd on a stored Graph id for 4 days. The message
+    is found again by internetMessageId and the reply retried."""
+    import io
+    import json as _j
+    import urllib.error
+    import blueprints.delivery as B
+    calls = []
+
+    def call(method, url, data=None):
+        calls.append((method, url))
+        if method == "POST" and "/old-id/createReply" in url:
+            raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(
+                b'{"error":{"code":"ErrorInvalidIdMalformed","message":"Id is malformed."}}'))
+        if method == "GET":
+            return _j.dumps({"value": [{"id": "new-id", "isDraft": False}]})
+        return _j.dumps({"id": "draft-1"})
+    monkeypatch.setattr(B, "_graph_call", lambda sender: (call, "https://g/users/jd/messages"))
+    assert B._create_reply("jd@hhbagels.com", "old-id", "<m@x>") == "draft-1"
+    assert any("/new-id/createReply" in u for _, u in calls)
+
+
+def test_create_reply_400_without_a_match_says_why(monkeypatch):
+    import io
+    import urllib.error
+    import pytest
+    import blueprints.delivery as B
+
+    def call(method, url, data=None):
+        if method == "GET":
+            return '{"value": []}'
+        raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(
+            b'{"error":{"code":"ErrorInvalidIdMalformed","message":"Id is malformed."}}'))
+    monkeypatch.setattr(B, "_graph_call", lambda sender: (call, "https://g/users/jd/messages"))
+    with pytest.raises(RuntimeError, match="ErrorInvalidIdMalformed"):
+        B._create_reply("jd@hhbagels.com", "old-id", "<m@x>")
+
+
+def test_a_picture_only_lineage_reply_holds_every_po_on_the_thread():
+    """12/11 Belinda answered JD's 2897175G appointment question with only a
+    screenshot; on 12/14 the server was about to ask again."""
+    from datetime import datetime, timezone
+    from integrations.po_delivery import quiet_pos, picture_only
+    sent = datetime(2026, 12, 11, 16, 51, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 14, 19, 0, tzinfo=timezone.utc)
+    pic = {"from": "bmorris@onelineage.com", "sent": sent.isoformat(),
+           "has_attachments": True,
+           "text": "Belinda Morris\nLogistics Specialist, Senior\n46500 Humboldt Dr.\n,\nNovi\n"
+                   "m: +1 (248) 6574856\nonelineage.com | Nasdaq: LINE"}
+    assert picture_only(pic)
+    q = quiet_pos([pic], ["2897175G", "2842504C"], now)
+    assert set(q) == {"2897175G", "2842504C"} and "picture" in q["2897175G"]
+    # words, not a picture: the old rules apply
+    worded = dict(pic, text="014511791574-delivered 0900AM/10th\nBelinda Morris")
+    assert not picture_only(worded)
+    # past two business days the hold ends
+    assert quiet_pos([pic], ["2897175G"], datetime(2026, 12, 16, 19, 0, tzinfo=timezone.utc)) == {}

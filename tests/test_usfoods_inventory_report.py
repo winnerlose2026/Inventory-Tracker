@@ -609,3 +609,16 @@ if __name__ == "__main__":
     test_count_date_falls_back_to_send_when_no_subject_date()
     test_count_date_survives_rfc2047_encoded_subject()
     print("\nAll usfoods_inventory_report tests passed.")
+
+
+def test_month_labelled_forecast_column_is_not_a_second_candidate():
+    """La Mirada 12/2: 'Forecast' plus an old 'SEPT FORECAST' column raised a
+    partial-parse warning every week. The dated snapshot is dropped quietly."""
+    from integrations.usfoods_inventory_report import _pick_column, _usage_rank
+    warn = []
+    header = ["Item", "Forecast", "SEPT FORECAST"]
+    assert _pick_column([1, 2], _usage_rank, header, "usage", warn) == 1
+    assert warn == []
+    warn = []
+    assert _pick_column([1, 2], _usage_rank, ["Item", "Forecast", "Cases"], "usage", warn) in (1, 2)
+    assert warn            # two live candidates are still reported

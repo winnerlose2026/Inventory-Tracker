@@ -1096,6 +1096,29 @@ def weekday_elapsed(since: datetime, now: datetime) -> timedelta:
     return total
 
 
+# Signature / footer lines Lineage's mail client appends: not "words".
+_SIG_NOISE = re.compile(
+    r"(logistics specialist|supervisor, logistics|46500 humboldt|novi|united states|"
+    r"onelineage\.com|nasdaq: line|the information contained in this message.*|"
+    r"#exclaimer#|\bm: ?\+?[\d\s().-]+|\bt: ?\+?[\d\s().-]+|\bmi\b|48377)",
+    re.IGNORECASE | re.DOTALL)
+
+
+def picture_only(m: dict) -> bool:
+    """A reply whose answer is a pasted picture: attachments, and nothing but
+    a signature for text. 12/11 Belinda answered "appointment at Zebulon for
+    2897175G?" with a screenshot of the appointment (12/14 8-9 AM) and no
+    words; the server read that as silence and lined up the same question
+    again for 12/14 (JD's rule 12/11: never re-ask what they answered)."""
+    if not m.get("has_attachments"):
+        return False
+    words = _SIG_NOISE.sub(" ", own_text(m.get("text") or ""))
+    lines = [ln.strip() for ln in words.splitlines() if ln.strip()]
+    for name in ("belinda morris", "rojean wilt", "dylan arnold"):
+        lines = [ln for ln in lines if ln.lower() != name]
+    return len(re.sub(r"[^A-Za-z0-9]", "", " ".join(lines))) < 12
+
+
 def quiet_pos(messages: list, po_numbers: list, now: datetime) -> dict:
     """POs on a thread someone wrote about recently -> {po_key: reason}.
 
@@ -1116,6 +1139,17 @@ def quiet_pos(messages: list, po_numbers: list, now: datetime) -> dict:
             continue
         reporter = sender_may_report(m.get("from") or "")
         recent = now - sent < THREAD_QUIET_FOR
+        if reporter and picture_only(m):
+            # Their answer is in a picture the server can't read: hold every
+            # PO on the thread for the full answered-hold (2 business days)
+            # and say why, so a person reads it instead of a re-ask going out.
+            if weekday_elapsed(sent, now) < ANSWERED_HOLD_FOR:
+                why = (f"{m.get('from')} replied with a picture on "
+                       f"{sent.astimezone(_ET).strftime('%a %m/%d %I:%M %p')} ET "
+                       "-- the answer may be in it; read it before asking again")
+                for p in po_numbers:
+                    quiet[p] = why
+            continue
         if not recent and not (reporter and weekday_elapsed(sent, now) < REPORTER_QUIET_FOR):
             continue
         up = text.upper() if not reporter else own_text(text).upper()
