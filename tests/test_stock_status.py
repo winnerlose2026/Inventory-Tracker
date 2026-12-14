@@ -78,7 +78,7 @@ def test_stale_count_is_held_and_weekly_marker(monkeypatch, tmp_path):
     monkeypatch.setattr(lsa.it, "DATA_DIR", tmp_path)
     sent = []
     monkeypatch.setattr(lsa, "_send", lambda to, cc, s, b, k: (sent.append((to, s, b)) or (True, "sent")))
-    monkeypatch.setattr(lsa, "_record", lambda summary: None)
+    monkeypatch.setattr(lsa, "_record", lambda summary, **k: None)
     inv = _inv(_item("Plain", "La Mirada, CA", 20.0, 10.0),
                _item("Plain", "Zebulon, NC", 20.0, 10.0, count=NOW - timedelta(days=20)))
     res = lsa.run(NOW, inv=inv)
@@ -96,7 +96,7 @@ def test_cheney_facilities_share_one_email_to_ross(monkeypatch, tmp_path):
     monkeypatch.setattr(lsa.it, "DATA_DIR", tmp_path)
     sent = []
     monkeypatch.setattr(lsa, "_send", lambda to, cc, s, b, k: (sent.append((to, s, b)) or (True, "sent")))
-    monkeypatch.setattr(lsa, "_record", lambda summary: None)
+    monkeypatch.setattr(lsa, "_record", lambda summary, **k: None)
     inv = _inv(_item("Plain", "Ocala, FL", 40.0, 10.0, dist="Cheney Brothers"),
                _item("Plain", "Punta Gorda, FL", 25.0, 10.0, dist="Cheney Brothers"))
     lsa.run(NOW, inv=inv)
@@ -108,7 +108,7 @@ def test_watch_only_alcoa_is_never_emailed(monkeypatch, tmp_path):
     monkeypatch.setattr(lsa.it, "DATA_DIR", tmp_path)
     sent = []
     monkeypatch.setattr(lsa, "_send", lambda *a: (sent.append(a) or (True, "sent")))
-    monkeypatch.setattr(lsa, "_record", lambda summary: None)
+    monkeypatch.setattr(lsa, "_record", lambda summary, **k: None)
     res = lsa.run(NOW, inv=_inv(_item("Plain", "Alcoa, TN", 5.0, 10.0)))
     assert not sent and res["held"][0]["reason"] == "no rep we may email"
 
