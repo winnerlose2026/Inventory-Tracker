@@ -16,6 +16,7 @@ same from outside). All times UTC.
   toast-nightly           08:15 daily               POST /api/toast/nightly-pull
   backup                  hourly at :20             POST /api/admin/backup/run
   watchdog                hourly at :40             POST /api/watchdog/run
+  low-stock-alert         Tuesdays 19:05            POST /api/planning/low-stock-alert/run
   scheduler (heartbeat)   every 5 minutes           (writes feed health directly)
   catch-up                once, ~90 s after start   re-runs a job whose last
                                                     success predates its most
@@ -348,6 +349,16 @@ def _run_watchdog() -> None:
                 f"HTTP {status}" if status else "watchdog endpoint not reached")
 
 
+def _run_low_stock_alert() -> None:
+    """Weekly low-stock warning to the US Foods / Cheney reps
+    (integrations/low_stock_alert.py). The module records its own feed; this
+    only notes a run that never got there."""
+    status, _res = _post("/api/planning/low-stock-alert/run", timeout=300)
+    if not (200 <= status < 300):
+        _record("low-stock-alert", False,
+                f"HTTP {status}" if status else "low-stock-alert endpoint not reached")
+
+
 def _heartbeat() -> None:
     """Every 5 minutes: prove the scheduler thread is alive (/readyz and the
     watchdog read feed "scheduler")."""
@@ -366,6 +377,9 @@ _CATCH_UP = (
     ("graph-renew", _run_graph_renew, ((9, 0), (21, 0)), False),
     ("production-scan", _run_production_scan, ((23, 30),), False),
     ("toast-nightly", _run_toast_nightly, ((8, 15),), False),
+    # Weekly: (weekday Mon=0, hour, minute). The module's once-per-ISO-week
+    # marker stops a double send if the regular fire also ran.
+    ("low-stock-alert", _run_low_stock_alert, ((1, 19, 5),), False),
 )
 
 # How long after start-up the catch-up pass runs (see start_scheduler).
@@ -373,10 +387,21 @@ CATCH_UP_DELAY_S = 90
 
 
 def _last_fire(now, fires):
-    """The most recent scheduled fire time at or before `now` (UTC)."""
+    """The most recent scheduled fire time at or before `now` (UTC). A fire is
+    (hour or None, minute), or (weekday Mon=0, hour, minute) for weekly."""
     from datetime import timedelta
     best = None
-    for hour, minute in fires:
+    for fire in fires:
+        if len(fire) == 3:
+            wd, hour, minute = fire
+            cand = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            cand -= timedelta(days=(cand.weekday() - wd) % 7)
+            if cand > now:
+                cand -= timedelta(days=7)
+            if best is None or cand > best:
+                best = cand
+            continue
+        hour, minute = fire
         if hour is None:
             cand = now.replace(minute=minute, second=0, microsecond=0)
             if cand > now:
@@ -535,6 +560,17 @@ def start_scheduler() -> BackgroundScheduler | None:
         max_instances=1,
         coalesce=True,
         misfire_grace_time=900,
+    )
+    # Low-stock rep warning -- Tuesdays 19:05 UTC (2:05pm ET in winter), after
+    # Monday's inventory reports and the Mon/Tue chasers. Weekly while a SKU
+    # stays under 6 weeks of supply; once per warehouse per ISO week.
+    sched.add_job(
+        _run_low_stock_alert,
+        CronTrigger(day_of_week="tue", hour=19, minute=5, timezone=UTC),
+        id="low-stock-alert-weekly",
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3 * 3600,
     )
     # Heartbeat every 5 minutes.
     sched.add_job(

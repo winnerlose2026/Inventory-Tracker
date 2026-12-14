@@ -70,6 +70,8 @@
 /api/planning/config GET
 /api/planning/demand GET
 /api/planning/guide GET
+/api/planning/low-stock-alert GET
+/api/planning/low-stock-alert/run POST
 /api/planning/plan GET
 /api/pos/absorb-pending POST
 /api/pos/arrived/adjust POST

@@ -125,3 +125,28 @@ def api_planning_plan():
     except Exception as exc:  # noqa: BLE001
         _log_exc(exc, "planning plan")
         return jsonify({"ok": False, "error": "internal error"}), 500
+
+
+@planning_bp.route("/api/planning/low-stock-alert")
+def api_low_stock_alert_preview():
+    """What the weekly low-stock rep email would say right now (nothing is
+    sent): the SKUs under the 6-week Short line with on-order counted, grouped
+    into one email per rep team. Gated by the auth hook."""
+    from integrations import low_stock_alert
+    return jsonify(low_stock_alert.run(send=False))
+
+
+@planning_bp.route("/api/planning/low-stock-alert/run", methods=["POST"])
+def api_low_stock_alert_run():
+    """Send the weekly low-stock warnings to the US Foods / Cheney reps (the
+    scheduler calls this Tuesdays 19:05 UTC). Body (all optional):
+    {"send": bool (default true), "force": bool (re-send this week),
+     "warehouses": ["La Mirada, CA", ...]}."""
+    from flask import request
+    from integrations import low_stock_alert
+    body = request.get_json(silent=True) or {}
+    whs = body.get("warehouses")
+    whs = [str(w) for w in whs] if isinstance(whs, list) else None
+    res = low_stock_alert.run(send=body.get("send", True) is not False,
+                              force=body.get("force") is True, warehouses=whs)
+    return jsonify(res)

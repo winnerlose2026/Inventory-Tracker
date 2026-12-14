@@ -193,7 +193,8 @@ def test_scheduler_registers_every_job(monkeypatch):
                        "graph-subscriptions-renew-pm", "graph-subscriptions-renew-retry",
                        "production-scan-daily",
                        "delivery-sync-20m", "toast-nightly-pull", "backup-hourly",
-                       "watchdog-hourly", "scheduler-heartbeat", "catch-up-once"}
+                       "watchdog-hourly", "low-stock-alert-weekly",
+                       "scheduler-heartbeat", "catch-up-once"}
         # gunicorn.conf.py formats every job's next run time at start-up
         assert all(f"{j.next_run_time:%H:%M %Z}" for j in sched.get_jobs())
         assert _feeds()["scheduler"]["ok"] is True

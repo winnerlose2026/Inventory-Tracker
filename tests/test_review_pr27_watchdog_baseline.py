@@ -8,7 +8,11 @@ from core import feed_health
 from integrations import backups, watchdog
 from test_watchdog import _all_green, _roomy_disk, sent  # noqa: F401  (fixtures)
 
-NOW = datetime(2026, 11, 12, 15, 40, tzinfo=timezone.utc)
+# Relative to the real clock: make_snapshot() prunes by today's date, so a
+# fixed NOW let the pre-restore snapshot age past KEEP_PRE_DAYS and vanish
+# (this test started failing on 2026-12-13 with no code change).
+NOW = (datetime.now(timezone.utc) - timedelta(days=1)).replace(
+    hour=15, minute=40, second=0, microsecond=0)
 
 
 def _snap(dt, inv, label="hourly"):
