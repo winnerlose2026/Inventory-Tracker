@@ -377,6 +377,9 @@ _CATCH_UP = (
     ("graph-renew", _run_graph_renew, ((9, 0), (21, 0)), False),
     ("production-scan", _run_production_scan, ((23, 30),), False),
     ("toast-nightly", _run_toast_nightly, ((8, 15),), False),
+    # Weekly: (weekday Mon=0, hour, minute). The module's once-per-ISO-week
+    # marker stops a double send if the regular fire also ran.
+    ("low-stock-alert", _run_low_stock_alert, ((1, 19, 5),), False),
 )
 
 # How long after start-up the catch-up pass runs (see start_scheduler).
@@ -384,10 +387,21 @@ CATCH_UP_DELAY_S = 90
 
 
 def _last_fire(now, fires):
-    """The most recent scheduled fire time at or before `now` (UTC)."""
+    """The most recent scheduled fire time at or before `now` (UTC). A fire is
+    (hour or None, minute), or (weekday Mon=0, hour, minute) for weekly."""
     from datetime import timedelta
     best = None
-    for hour, minute in fires:
+    for fire in fires:
+        if len(fire) == 3:
+            wd, hour, minute = fire
+            cand = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
+            cand -= timedelta(days=(cand.weekday() - wd) % 7)
+            if cand > now:
+                cand -= timedelta(days=7)
+            if best is None or cand > best:
+                best = cand
+            continue
+        hour, minute = fire
         if hour is None:
             cand = now.replace(minute=minute, second=0, microsecond=0)
             if cand > now:

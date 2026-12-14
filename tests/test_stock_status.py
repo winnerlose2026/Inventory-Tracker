@@ -111,3 +111,25 @@ def test_watch_only_alcoa_is_never_emailed(monkeypatch, tmp_path):
     monkeypatch.setattr(lsa, "_record", lambda summary: None)
     res = lsa.run(NOW, inv=_inv(_item("Plain", "Alcoa, TN", 5.0, 10.0)))
     assert not sent and res["held"][0]["reason"] == "no rep we may email"
+
+
+def test_filtered_run_never_clears_issues(monkeypatch, tmp_path):
+    monkeypatch.setattr(lsa.it, "DATA_DIR", tmp_path)
+    calls = []
+    import core.feed_health as fh
+    monkeypatch.setattr(fh, "clear_issue", lambda k: calls.append(("clear", k)))
+    monkeypatch.setattr(fh, "raise_issue", lambda *a: calls.append(("raise", a[0])))
+    monkeypatch.setattr(fh, "record", lambda *a, **k: calls.append(("record", a[0])))
+    monkeypatch.setattr(lsa, "_send", lambda *a: (True, "sent"))
+    lsa.run(NOW, inv=_inv(_item("Plain", "La Mirada, CA", 20.0, 10.0)),
+            warehouses=["La Mirada, CA"])
+    assert not [c for c in calls if c[0] in ("clear", "record")]
+
+
+def test_weekly_catch_up_fire_time():
+    import scheduler
+    from datetime import timezone
+    now = datetime(2026, 12, 15, 19, 30, tzinfo=timezone.utc)      # Tue
+    assert scheduler._last_fire(now, ((1, 19, 5),)) == now.replace(minute=5)
+    now = datetime(2026, 12, 15, 18, 0, tzinfo=timezone.utc)
+    assert scheduler._last_fire(now, ((1, 19, 5),)).day == 8

@@ -304,19 +304,20 @@ def run(now: "datetime | None" = None, *, send: bool = True, force: bool = False
         want = {w.strip().lower() for w in warehouses}
         whs = [w for w in whs if w["warehouse"].lower() in want]
     state = _load_state()
+    new_marks: dict = {}          # this run's sent markers, merged in at the end
     do_send = send and enabled()
     emails, held = [], []
     for rcpt, group in group_by_recipients(whs):
+        if not rcpt:
+            for w in group:
+                held.append({"warehouse": w["warehouse"], "reason": "no rep we may email"})
+            continue
         fresh = [w for w in group if not w["stale"]]
         for w in group:
             if w["stale"]:
-                held.append({"warehouse": w["warehouse"], "reason":
+                held.append({"warehouse": w["warehouse"], "stale": True, "reason":
                              "count is %s days old" % w["count_age_days"]
                              if w["count_age_days"] is not None else "no count on file"})
-        if not rcpt:
-            for w in fresh:
-                held.append({"warehouse": w["warehouse"], "reason": "no rep we may email"})
-            continue
         due = [w for w in fresh
                if force or (state["sent"].get(w["warehouse"]) or {}).get("week") != week]
         for w in fresh:
@@ -338,17 +339,21 @@ def run(now: "datetime | None" = None, *, send: bool = True, force: bool = False
             rec["sent"], rec["detail"] = ok, detail
             if ok:
                 for w in due:
-                    state["sent"][w["warehouse"]] = {
+                    new_marks[w["warehouse"]] = {
                         "week": week, "at": now.isoformat(timespec="seconds"),
                         "skus": [l["variety"] for l in w["lines"]],
                         "to": rcpt}
         elif send and not enabled():
             rec["detail"] = "LOW_STOCK_REP_EMAILS is off"
         emails.append(rec)
-    if do_send and any(e["sent"] for e in emails):
+    if do_send and new_marks:
         try:
+            # Re-read under the lock and merge only this run's markers, so an
+            # overlapping run's markers are not written over.
             with it.data_lock():
-                it._write_json(_state_path(), state)
+                fresh_state = _load_state()
+                fresh_state["sent"].update(new_marks)
+                it._write_json(_state_path(), fresh_state)
         except Exception as exc:  # noqa: BLE001
             print("[low-stock-alert] state write failed: %s" % exc, file=sys.stderr)
     failed = [e for e in emails if do_send and not e["sent"]]
@@ -356,12 +361,16 @@ def run(now: "datetime | None" = None, *, send: bool = True, force: bool = False
                "thresholds": {"low_weeks": LOW_WEEKS, "short_weeks": SHORT_WEEKS},
                "emails": emails, "held": held,
                "warehouses_flagged": [w["warehouse"] for w in whs]}
+    summary["filtered"] = bool(warehouses)
     if do_send:
-        _record(summary)
+        _record(summary, partial=bool(warehouses))
     return summary
 
 
-def _record(summary: dict) -> None:
+def _record(summary: dict, partial: bool = False) -> None:
+    """Feed + issues. A run limited to some warehouses (partial) only ever
+    RAISES issues: it never clears one or records the feed ok, since it did
+    not look at the other warehouses."""
     try:
         from core import feed_health
         sent = [e for e in summary["emails"] if e["sent"]]
@@ -371,19 +380,20 @@ def _record(summary: dict) -> None:
         if failed:
             detail += "; FAILED: " + "; ".join(
                 "%s: %s" % ("/".join(e["warehouses"]), e["detail"]) for e in failed)
-        feed_health.record(FEED, not failed, detail[:500])
-        stale = [h for h in summary["held"] if "days old" in h["reason"] or "no count" in h["reason"]]
+        if not partial or failed:
+            feed_health.record(FEED, not failed, detail[:500])
+        stale = [h for h in summary["held"] if h.get("stale")]
         if stale:
             feed_health.raise_issue(
                 ISSUE_PREFIX + "-stale",
                 "Low-stock rep email held for " + "; ".join(
                     "%s (%s)" % (h["warehouse"], h["reason"]) for h in stale)
                 + " -- the warning waits for a fresh count.", "warn")
-        else:
+        elif not partial:
             feed_health.clear_issue(ISSUE_PREFIX + "-stale")
         if failed:
             feed_health.raise_issue(ISSUE_PREFIX + "-send", detail[:500], "error")
-        else:
+        elif not partial:
             feed_health.clear_issue(ISSUE_PREFIX + "-send")
     except Exception as exc:  # noqa: BLE001
         print("[low-stock-alert] feed record failed: %s" % exc, file=sys.stderr)
