@@ -1117,7 +1117,7 @@ def no_words(m: dict) -> bool:
     lines = [ln.strip() for ln in words.splitlines() if ln.strip()]
     for name in ("belinda morris", "rojean wilt", "dylan arnold"):
         lines = [ln for ln in lines if ln.lower() != name]
-    return len(re.sub(r"[^A-Za-z0-9]", "", " ".join(lines))) < 4
+    return not re.sub(r"[^A-Za-z0-9]", "", " ".join(lines))
 
 
 def quiet_pos(messages: list, po_numbers: list, now: datetime) -> dict:

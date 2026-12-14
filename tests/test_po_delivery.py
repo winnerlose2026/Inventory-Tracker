@@ -746,6 +746,7 @@ def test_a_lineage_reply_with_no_words_holds_what_was_asked():
     assert set(q) == {"2897175G"} and q["2897175G"].startswith(UNREAD_REPLY_PREFIX)
     # a short reply that names a PO has words: the old rules apply
     assert not no_words(dict(pic, text="1266050 ok\nBelinda Morris"))
+    assert not no_words(dict(pic, text="No\nBelinda Morris"))     # a typed answer
     # past two business days the hold ends
     assert "2897175G" not in quiet_pos([ask, pic], ["2897175G"],
                                        datetime(2026, 12, 16, 19, 0, tzinfo=timezone.utc))
