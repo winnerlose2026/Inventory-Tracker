@@ -47,8 +47,10 @@ COL_WEEKLY = 11
 COL_WEEKS = 12
 COL_STATUS = 14
 
+from core.stock_status import LOW_WEEKS, SHORT_WEEKS, classify, LOW, SHORT, OUT
+
 # Any SKU with fewer than this many weeks of supply is flagged.
-WEEKS_THRESHOLD = 4
+WEEKS_THRESHOLD = SHORT_WEEKS
 
 
 def _weeks_remaining(item: dict):
@@ -59,11 +61,13 @@ def _weeks_remaining(item: dict):
 
 
 def _status(item: dict) -> str:
-    if item["quantity"] <= item["low_stock_threshold"]:
-        return "LOW"
-    weeks = _weeks_remaining(item)
-    if weeks is not None and weeks < WEEKS_THRESHOLD:
-        return "SHORT (<4wk)"
+    st = classify(item.get("quantity"), item.get("weekly_usage"))
+    if st == OUT:
+        return "OUT"
+    if st == LOW:
+        return "LOW (<%gwk)" % LOW_WEEKS
+    if st == SHORT:
+        return "SHORT (<%gwk)" % SHORT_WEEKS
     return "OK"
 
 
@@ -107,7 +111,7 @@ def _write_row(ws, row: int, item: dict):
     if weeks is not None and weeks < WEEKS_THRESHOLD:
         ws.cell(row=row, column=COL_WEEKS).font = Font(bold=True, color="B91C1C")
     status = _status(item)
-    if status == "LOW":
+    if status.startswith(("LOW", "OUT")):
         ws.cell(row=row, column=COL_STATUS).font = Font(bold=True, color="B91C1C")
     elif status.startswith("SHORT"):
         ws.cell(row=row, column=COL_STATUS).font = Font(bold=True, color="B45309")

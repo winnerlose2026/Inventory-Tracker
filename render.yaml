@@ -30,6 +30,8 @@
 #   toast-nightly     08:15 daily   POST /api/toast/nightly-pull
 #   backup            hourly :20    POST /api/admin/backup/run
 #   watchdog          hourly :40    POST /api/watchdog/run (alert email)
+#   low-stock-alert   Tue 19:05     POST /api/planning/low-stock-alert/run
+#                                   (weekly rep warning, SKUs under 6 wk)
 #   heartbeat         every 5 min   feed "scheduler"
 #   catch-up          90 s after every start: re-runs an overdue job
 # Toggle the lot with INPROCESS_SCHEDULER (default on). The former cron

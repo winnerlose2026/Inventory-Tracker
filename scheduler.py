@@ -16,6 +16,7 @@ same from outside). All times UTC.
   toast-nightly           08:15 daily               POST /api/toast/nightly-pull
   backup                  hourly at :20             POST /api/admin/backup/run
   watchdog                hourly at :40             POST /api/watchdog/run
+  low-stock-alert         Tuesdays 19:05            POST /api/planning/low-stock-alert/run
   scheduler (heartbeat)   every 5 minutes           (writes feed health directly)
   catch-up                once, ~90 s after start   re-runs a job whose last
                                                     success predates its most
@@ -348,6 +349,16 @@ def _run_watchdog() -> None:
                 f"HTTP {status}" if status else "watchdog endpoint not reached")
 
 
+def _run_low_stock_alert() -> None:
+    """Weekly low-stock warning to the US Foods / Cheney reps
+    (integrations/low_stock_alert.py). The module records its own feed; this
+    only notes a run that never got there."""
+    status, _res = _post("/api/planning/low-stock-alert/run", timeout=300)
+    if not (200 <= status < 300):
+        _record("low-stock-alert", False,
+                f"HTTP {status}" if status else "low-stock-alert endpoint not reached")
+
+
 def _heartbeat() -> None:
     """Every 5 minutes: prove the scheduler thread is alive (/readyz and the
     watchdog read feed "scheduler")."""
@@ -535,6 +546,17 @@ def start_scheduler() -> BackgroundScheduler | None:
         max_instances=1,
         coalesce=True,
         misfire_grace_time=900,
+    )
+    # Low-stock rep warning -- Tuesdays 19:05 UTC (2:05pm ET in winter), after
+    # Monday's inventory reports and the Mon/Tue chasers. Weekly while a SKU
+    # stays under 6 weeks of supply; once per warehouse per ISO week.
+    sched.add_job(
+        _run_low_stock_alert,
+        CronTrigger(day_of_week="tue", hour=19, minute=5, timezone=UTC),
+        id="low-stock-alert-weekly",
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3 * 3600,
     )
     # Heartbeat every 5 minutes.
     sched.add_job(
