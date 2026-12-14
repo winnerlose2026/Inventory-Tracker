@@ -1096,6 +1096,30 @@ def weekday_elapsed(since: datetime, now: datetime) -> timedelta:
     return total
 
 
+UNREAD_REPLY_PREFIX = "needs a person: "
+
+# Signature / footer lines Lineage's mail client appends: not "words".
+_SIG_NOISE = re.compile(
+    r"(logistics specialist(, senior)?|supervisor, logistics|46500 humboldt( dr\.?)?|novi|united states|"
+    r"onelineage\.com|nasdaq: line|the information contained in this message.*|"
+    r"#exclaimer#|\bm: ?\+?[\d\s().-]+|\bt: ?\+?[\d\s().-]+|\bmi\b|48377)",
+    re.IGNORECASE | re.DOTALL)
+
+
+def no_words(m: dict) -> bool:
+    """A reply with no words of its own once the signature is gone -- in
+    practice a pasted screenshot (the text view drops pictures, inline or
+    attached). 12/11 Belinda answered JD's "appointment at Zebulon for
+    2897175G?" with only a screenshot of it (12/14 8-9 AM); the server read
+    that as silence and lined up the same question again (JD's rule 12/11:
+    never re-ask what they answered in the last 2 business days)."""
+    words = _SIG_NOISE.sub(" ", own_text(m.get("text") or ""))
+    lines = [ln.strip() for ln in words.splitlines() if ln.strip()]
+    for name in ("belinda morris", "rojean wilt", "dylan arnold"):
+        lines = [ln for ln in lines if ln.lower() != name]
+    return not re.sub(r"[^A-Za-z0-9]", "", " ".join(lines))
+
+
 def quiet_pos(messages: list, po_numbers: list, now: datetime) -> dict:
     """POs on a thread someone wrote about recently -> {po_key: reason}.
 
@@ -1116,6 +1140,20 @@ def quiet_pos(messages: list, po_numbers: list, now: datetime) -> dict:
             continue
         reporter = sender_may_report(m.get("from") or "")
         recent = now - sent < THREAD_QUIET_FOR
+        if reporter and no_words(m):
+            # A reply with no words (a pasted screenshot): the answer is in
+            # something the server can't read. Hold what the H&H message it
+            # answers asked about (every PO only when that can't be told) for
+            # 2 business days -- JD's 12/11 rule, which postdates the 24 h
+            # priority hold -- and say "read it", so the caller raises it.
+            if weekday_elapsed(sent, now) < ANSWERED_HOLD_FOR:
+                targets = asked_in_answered(m, messages, po_numbers) or list(po_numbers)
+                why = (f"{UNREAD_REPLY_PREFIX}{m.get('from')} replied with no words "
+                       f"(a picture?) on {sent.astimezone(_ET).strftime('%a %m/%d %I:%M %p')} "
+                       "ET -- read it before asking again")
+                for p in targets:
+                    quiet[p] = why
+            continue
         if not recent and not (reporter and weekday_elapsed(sent, now) < REPORTER_QUIET_FOR):
             continue
         up = text.upper() if not reporter else own_text(text).upper()
