@@ -410,6 +410,17 @@ def api_delivery_sync_threads():
             cache_threads = {}
             threads, registered, not_in_tracker = [], [], []
             untracked, requested_arrived = {}, {}
+            # POs a person marked Arrived on the Pending POs tab: that IS the
+            # confirmation the "never confirmed delivered" warning asks for
+            # (JD 12/14), so they are not re-flagged.
+            try:
+                from inventory_tracker import load_status_overrides
+                _ov = load_status_overrides() or {}
+            except Exception:  # noqa: BLE001
+                _ov = {}
+            hand_arrived = {k for k, v in _ov.items()
+                            if str((v.get("status") if isinstance(v, dict) else v) or "")
+                            .lower() == "arrived"}
             for conv, ms in convs.items():
                 ms.sort(key=lambda m: m["sent"])
                 for m in ms:
@@ -464,7 +475,7 @@ def api_delivery_sync_threads():
                         # already says arrived: it rolled in on a date, or a
                         # count absorbed it, with no delivery on record.
                         if ((trk is None or trk.get("status") in ("requested", "scheduled"))
-                                and lr is not None
+                                and lr is not None and key not in hand_arrived
                                 and (lr.get("status") or "") == "arrived"):
                             requested_arrived[key] = {
                                 **_seen, "arrival_date": lr.get("arrival_date") or "",
@@ -1064,6 +1075,99 @@ def _apply_events(events: list, limited: bool = False, dry_run: bool = False,
         out["arrivals_rederived"] = {k: rederived.get(k)
                                      for k in ("pos_changed", "changes")}
     return out
+
+
+def apply_invoice_deliveries(invoices: "list | None" = None, dry_run: bool = False) -> dict:
+    """A Lineage freight invoice means the PO was delivered (JD 12/14). For
+    every invoiced PO the tracker still holds as not delivered: confirm it --
+    dated to its passed delivery appointment when there is one (on or before
+    the invoice date), else to the invoice date, flagged estimated (the
+    latest it can have arrived; JD 11/12 "marked as arrived" matters more
+    than the exact day, which a later message can correct). Idempotent."""
+    from inventory_tracker import (data_lock, load_freight_invoices,
+                                   load_po_delivery, load_po_delivery_threads,
+                                   save_po_delivery)
+    from integrations.po_delivery import (LINEAGE_INVOICE_SENDER, apply_event,
+                                          awaiting_final, norm_po, parse_dt)
+    results, touched = [], []
+    with data_lock():
+        if invoices is None:
+            invoices = load_freight_invoices() or []
+        tracking = load_po_delivery()
+        ledger = _ledger_by_po()
+        cache = load_po_delivery_threads() or {}
+        now = _now()
+        for invc in invoices:
+            if not isinstance(invc, dict):
+                continue
+            ino = str(invc.get("invoice_number") or "").strip()
+            idate = str(invc.get("invoice_date") or "").strip()[:10]
+            idt = parse_dt(idate) if idate else None
+            pos = list(invc.get("po_numbers") or []) or (
+                [invc["po_number"]] if invc.get("po_number") else [])
+            for po in pos:
+                key = norm_po(po)
+                rec, lr = tracking.get(key), ledger.get(key)
+                if not key or (rec is None and lr is None):
+                    continue
+                # A final delivery stands; a carrier's provisional one is
+                # finalized by the invoice. A ledger-arrived PO is confirmed
+                # too (no stock moves -- it has no rows left on order), which
+                # ends its "never confirmed delivered" warning.
+                if (rec or {}).get("status") == "delivered" and not awaiting_final(rec):
+                    continue
+                if str((lr or {}).get("status") or "") in ("cancelled", "canceled"):
+                    continue
+                # One truck's invoice must not release a split PO whole.
+                if _split_unconfirmed(key, cache):
+                    results.append({"po_number": po, "invoice": ino, "applied": False,
+                                    "reason": "split delivery: other truck(s) unconfirmed"})
+                    continue
+                appt = parse_dt((rec or {}).get("delivery_appt") or "")
+                if appt is not None and appt > now:
+                    # The tracker expects the truck later: an early invoice
+                    # never moves stock in ahead of the appointment.
+                    results.append({"po_number": po, "invoice": ino, "applied": False,
+                                    "reason": "delivery appointment still ahead"})
+                    continue
+                ledger_arr = str((lr or {}).get("arrival_date") or "")[:10]
+                if (rec or {}).get("status") == "delivered" and awaiting_final(rec):
+                    # A carrier already gave the date: the invoice finalizes
+                    # it without moving it (an estimated event keeps the date).
+                    at, est = str(rec.get("delivered_at") or idate)[:10], True
+                elif str((lr or {}).get("status") or "") == "arrived" and ledger_arr:
+                    # Already arrived on the books: confirm on that day, so
+                    # the Pending / Arrived date the operator sees stays put.
+                    at, est = ledger_arr, True
+                elif appt is not None and (idt is None or appt.date() <= idt.date()):
+                    at, est = str(rec["delivery_appt"])[:10], False
+                elif idt is not None and idt <= now:
+                    at, est = idate, True
+                else:
+                    continue
+                ev = {"po_number": po, "event": "delivered", "delivered_at": at,
+                      "date_estimated": est, "time_known": False, "source": "lineage-invoice",
+                      "evidence": {"message_id": str(invc.get("source_message_id") or f"invoice:{ino}"),
+                                   "sender": LINEAGE_INVOICE_SENDER, "sent": idate,
+                                   "quote": "Lineage billed the freight invoice for this shipment"}}
+                new, change, err = apply_event(rec, ev, now)
+                if err or change is None:
+                    results.append({"po_number": po, "invoice": ino, "applied": False,
+                                    "reason": err or "no change"})
+                    continue
+                tracking[key] = new
+                touched.append(key)
+                results.append({"po_number": po, "invoice": ino, "applied": True,
+                                "delivered_at": at, "date_estimated": est})
+        if touched and not dry_run:
+            save_po_delivery(tracking)
+            for key in dict.fromkeys(touched):
+                try:
+                    _apply_to_inventory(key, tracking[key])
+                except Exception as exc:  # noqa: BLE001
+                    _log_exc(exc, "invoice delivery -> inventory")
+    return {"dry_run": dry_run, "confirmed": [r for r in results if r["applied"]],
+            "skipped": [r for r in results if not r["applied"]]}
 
 
 def _server_confirmations(tracking: dict, ledger: dict, cache: dict, now) -> list:

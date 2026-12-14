@@ -256,14 +256,30 @@ def is_third_party_carrier(addr: str) -> bool:
     return bool(d) and any(d == x or d.endswith("." + x) for x in _third_party_domains())
 
 
+# Lineage's freight-billing system. JD 12/14: "if Lineage sends an invoice,
+# it means that the PO has been delivered" -- a final confirmation.
+LINEAGE_INVOICE_DOMAINS = ("blujaysolutions.net",)
+LINEAGE_INVOICE_SENDER = "noreply@tms.blujaysolutions.net"
+
+
+def is_lineage_invoice(addr: str) -> bool:
+    """Only Lineage's own billing sender: BluJay is a multi-tenant TMS, so
+    other shippers' and carriers' mail comes from the same domain."""
+    return (addr or "").strip().lower() == LINEAGE_INVOICE_SENDER
+
+
 def may_confirm_delivery(addr: str) -> bool:
-    """Who can mark a PO delivered: Lineage, the receiving DC, or a known
-    third-party carrier (provisional -- see awaiting_final)."""
-    return sender_may_report(addr) or is_third_party_carrier(addr)
+    """Who can mark a PO delivered: Lineage, the receiving DC, Lineage's
+    freight invoice, or a known third-party carrier (provisional -- see
+    awaiting_final)."""
+    return (sender_may_report(addr) or is_lineage_invoice(addr)
+            or is_third_party_carrier(addr))
 
 
 def reporter_name(addr: str) -> str:
     d = _domain(addr)
+    if is_lineage_invoice(addr):
+        return "Lineage (freight invoice)"
     if any(d == x or d.endswith("." + x) for x in CARRIER_DOMAINS):
         return CARRIER
     for dom, name in CARRIER_NAMES.items():
@@ -539,7 +555,7 @@ def apply_event(rec: Optional[dict], ev: dict, now: datetime) -> tuple:
                 and not ev.get("force")):
             return rec, None, ("an operator reopened this PO after that confirmation "
                                "-- only a newer message can confirm it again")
-        final = sender_may_report(evid["sender"])
+        final = sender_may_report(evid["sender"]) or is_lineage_invoice(evid["sender"])
         was_delivered = bool(rec_in) and rec_in.get("status") == "delivered"
         provisional = was_delivered and awaiting_final(rec_in)
         if was_delivered and not provisional and not final:

@@ -750,3 +750,69 @@ def test_a_lineage_reply_with_no_words_holds_what_was_asked():
     # past two business days the hold ends
     assert "2897175G" not in quiet_pos([ask, pic], ["2897175G"],
                                        datetime(2026, 12, 16, 19, 0, tzinfo=timezone.utc))
+
+
+def test_a_lineage_invoice_confirms_the_po_delivered(monkeypatch):
+    """JD 12/14: a Lineage freight invoice means the PO was delivered."""
+    import blueprints.delivery as B
+    rec_sched, _, _ = D.apply_event(None, _requested(), NOW)
+    rec_sched, _, err = D.apply_event(rec_sched, SCHEDULED_1015, NOW)
+    assert not err
+    store = {"tracking": {"393072B2": rec_sched}}
+    monkeypatch.setattr(it, "load_po_delivery", lambda: store["tracking"])
+    monkeypatch.setattr(it, "save_po_delivery", lambda d: store.update(tracking=d))
+    monkeypatch.setattr(B, "_ledger_by_po", lambda: {"393072B2": {"status": "in_transit"}})
+    monkeypatch.setattr(B, "_now", lambda: NOW + timedelta(days=10))
+    monkeypatch.setattr(B, "_apply_to_inventory", lambda k, r: {})
+    invs = [{"invoice_number": "7012345678", "invoice_date": "2026-10-23",
+             "po_numbers": ["393072B2"]}]
+    out = B.apply_invoice_deliveries(invs)
+    assert [c["po_number"] for c in out["confirmed"]] == ["393072B2"]
+    rec = store["tracking"]["393072B2"]
+    assert rec["status"] == "delivered" and rec["delivered_at"].startswith("2026-10-19")
+    assert rec["delivery_final"] and "invoice" in rec["delivery_confirmed_by"]
+    # idempotent
+    assert B.apply_invoice_deliveries(invs)["confirmed"] == []
+
+
+def test_an_invoice_never_releases_ahead_of_the_appointment(monkeypatch):
+    import blueprints.delivery as B
+    rec, _, _ = D.apply_event(None, _requested(), NOW)
+    rec, _, err = D.apply_event(rec, SCHEDULED_1015, NOW)
+    assert not err
+    store = {"tracking": {"393072B2": rec}}
+    monkeypatch.setattr(it, "load_po_delivery", lambda: store["tracking"])
+    monkeypatch.setattr(it, "save_po_delivery", lambda d: store.update(tracking=d))
+    monkeypatch.setattr(it, "load_po_delivery_threads", lambda: {})
+    monkeypatch.setattr(B, "_ledger_by_po", lambda: {"393072B2": {"status": "arrived"}})
+    monkeypatch.setattr(B, "_apply_to_inventory", lambda k, r: {})
+    invs = [{"invoice_number": "7", "invoice_date": NOW.date().isoformat(),
+             "po_numbers": ["393072B2"]}]
+    monkeypatch.setattr(B, "_now", lambda: NOW)          # appointment 10/19 still ahead
+    out = B.apply_invoice_deliveries(invs)
+    assert out["confirmed"] == [] and "ahead" in out["skipped"][0]["reason"]
+    monkeypatch.setattr(B, "_now", lambda: NOW + timedelta(days=10))
+    out = B.apply_invoice_deliveries(invs)              # ledger already arrived: still confirmed
+    assert [c["po_number"] for c in out["confirmed"]] == ["393072B2"]
+
+
+def test_only_lineages_billing_sender_counts_as_an_invoice():
+    assert D.is_lineage_invoice("noreply@tms.blujaysolutions.net")
+    assert not D.is_lineage_invoice("alerts@othercarrier.blujaysolutions.net")
+
+
+def test_an_invoice_keeps_the_arrival_date_of_an_arrived_po(monkeypatch):
+    import blueprints.delivery as B
+    rec, _, _ = D.apply_event(None, _requested(), NOW)
+    store = {"tracking": {"393072B2": rec}}
+    monkeypatch.setattr(it, "load_po_delivery", lambda: store["tracking"])
+    monkeypatch.setattr(it, "save_po_delivery", lambda d: store.update(tracking=d))
+    monkeypatch.setattr(it, "load_po_delivery_threads", lambda: {})
+    monkeypatch.setattr(B, "_ledger_by_po", lambda: {"393072B2": {
+        "status": "arrived", "arrival_date": "2026-10-20T00:00:00"}})
+    monkeypatch.setattr(B, "_apply_to_inventory", lambda k, r: {})
+    monkeypatch.setattr(B, "_now", lambda: NOW + timedelta(days=10))
+    out = B.apply_invoice_deliveries([{"invoice_number": "7", "invoice_date": "2026-10-30",
+                                        "po_numbers": ["393072B2"]}])
+    assert [c["delivered_at"] for c in out["confirmed"]] == ["2026-10-20"]
+    assert store["tracking"]["393072B2"]["delivered_at"].startswith("2026-10-20")
