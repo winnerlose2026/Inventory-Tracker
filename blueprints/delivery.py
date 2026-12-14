@@ -1130,7 +1130,16 @@ def apply_invoice_deliveries(invoices: "list | None" = None, dry_run: bool = Fal
                     results.append({"po_number": po, "invoice": ino, "applied": False,
                                     "reason": "delivery appointment still ahead"})
                     continue
-                if appt is not None and (idt is None or appt.date() <= idt.date()):
+                ledger_arr = str((lr or {}).get("arrival_date") or "")[:10]
+                if (rec or {}).get("status") == "delivered" and awaiting_final(rec):
+                    # A carrier already gave the date: the invoice finalizes
+                    # it without moving it (an estimated event keeps the date).
+                    at, est = str(rec.get("delivered_at") or idate)[:10], True
+                elif str((lr or {}).get("status") or "") == "arrived" and ledger_arr:
+                    # Already arrived on the books: confirm on that day, so
+                    # the Pending / Arrived date the operator sees stays put.
+                    at, est = ledger_arr, True
+                elif appt is not None and (idt is None or appt.date() <= idt.date()):
                     at, est = str(rec["delivery_appt"])[:10], False
                 elif idt is not None and idt <= now:
                     at, est = idate, True

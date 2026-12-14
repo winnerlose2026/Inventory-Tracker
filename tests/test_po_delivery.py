@@ -799,3 +799,20 @@ def test_an_invoice_never_releases_ahead_of_the_appointment(monkeypatch):
 def test_only_lineages_billing_sender_counts_as_an_invoice():
     assert D.is_lineage_invoice("noreply@tms.blujaysolutions.net")
     assert not D.is_lineage_invoice("alerts@othercarrier.blujaysolutions.net")
+
+
+def test_an_invoice_keeps_the_arrival_date_of_an_arrived_po(monkeypatch):
+    import blueprints.delivery as B
+    rec, _, _ = D.apply_event(None, _requested(), NOW)
+    store = {"tracking": {"393072B2": rec}}
+    monkeypatch.setattr(it, "load_po_delivery", lambda: store["tracking"])
+    monkeypatch.setattr(it, "save_po_delivery", lambda d: store.update(tracking=d))
+    monkeypatch.setattr(it, "load_po_delivery_threads", lambda: {})
+    monkeypatch.setattr(B, "_ledger_by_po", lambda: {"393072B2": {
+        "status": "arrived", "arrival_date": "2026-10-20T00:00:00"}})
+    monkeypatch.setattr(B, "_apply_to_inventory", lambda k, r: {})
+    monkeypatch.setattr(B, "_now", lambda: NOW + timedelta(days=10))
+    out = B.apply_invoice_deliveries([{"invoice_number": "7", "invoice_date": "2026-10-30",
+                                        "po_numbers": ["393072B2"]}])
+    assert [c["delivered_at"] for c in out["confirmed"]] == ["2026-10-20"]
+    assert store["tracking"]["393072B2"]["delivered_at"].startswith("2026-10-20")
