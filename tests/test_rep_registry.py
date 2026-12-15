@@ -52,7 +52,7 @@ OLD_WAREHOUSE_REPS = {
     ],
     "Chicago, IL": [{"name": "Michael Via", "email": "michael.via@usfoods.com"}],
     "Alcoa, TN": [
-        {"name": "Kim Cobb", "email": "kimberly.cobb@usfoods.com", "no_chase": True},
+        {"name": "Kim Cobb", "email": "kimberly.cobb@usfoods.com"},
         {"name": "Christy Dunn", "email": "christy.dunn@usfoods.com", "no_chase": True},
     ],
     "Houston, TX": [
@@ -118,12 +118,12 @@ def test_watch_only_never_email_and_chase_variants():
     for wh, rec in RR.WAREHOUSES.items():
         assert rec["watch_only"] == all(r["no_chase"] for r in rec["reps"]), wh
         assert rec["chase_variant"] in (RR.CHASE_STANDARD, RR.CHASE_HOUSTON_SCREENSHOT)
-    assert [w for w, r in RR.WAREHOUSES.items() if r["watch_only"]] == ["Alcoa, TN"]
+    # No warehouse is watch-only since 2026-12-15 (JD: Kim gets chased too).
+    assert [w for w, r in RR.WAREHOUSES.items() if r["watch_only"]] == []
     assert RR.WAREHOUSES["Houston, TX"]["chase_variant"] == "houston-screenshot"
     assert RR.never_email() == ["5o-dl-streetsalescoordination@usfoods.com",
                                 "charles.youngblood@usfoods.com",
                                 "christy.dunn@usfoods.com",
-                                "kimberly.cobb@usfoods.com",
                                 "maria.hernandez@usfoods.com",
                                 "ozzy.corut@usfoods.com",
                                 "usfcustomercontact@usfoods.com"]
@@ -132,7 +132,7 @@ def test_watch_only_never_email_and_chase_variants():
     assert RR.chase_recipients("Manassas, VA") == [
         "thomas.paxson@usfoods.com", "jasmin.gomez@usfoods.com"]
     assert RR.chase_recipients("La Mirada, CA") == ["sam.travlos@usfoods.com"]
-    assert RR.chase_recipients("Alcoa, TN") == []
+    assert RR.chase_recipients("Alcoa, TN") == ["kimberly.cobb@usfoods.com"]
     assert RR.chase_recipients("Houston, TX") == ["tom.foley@usfoods.com"]
     # Zebulon: Kathleen only since 2026-12-07 (USF took Maria, a buyer, off
     # the report); Maria is still read, never chased.
@@ -159,7 +159,8 @@ def test_api_reps_is_token_gated_and_returns_the_registry(tmp_path, monkeypatch)
     assert d["ok"] is True
     by = {w["warehouse"]: w for w in d["warehouses"]}
     assert list(by) == list(RR.WAREHOUSES)
-    assert by["Alcoa, TN"]["watch_only"] is True and by["Alcoa, TN"]["chase_to"] == []
+    assert by["Alcoa, TN"]["watch_only"] is False
+    assert by["Alcoa, TN"]["chase_to"] == ["kimberly.cobb@usfoods.com"]
     assert by["Houston, TX"]["chase_variant"] == "houston-screenshot"
     assert by["Houston, TX"]["chase_to"] == ["tom.foley@usfoods.com"]
     assert by["Zebulon, NC"]["reps"][0] == {
