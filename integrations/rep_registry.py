@@ -134,18 +134,19 @@ WAREHOUSES: "dict[str, dict]" = {
             _rep("Michael Via", "michael.via@usfoods.com", "worksheet"),
         ],
     },
-    # Alcoa is watch-only. Knoxville market (DC 6H, 2270) -- delivered as the
-    # USF "Assortment Management Tool" .xlsx export. Kim asked on 2026-08-03
-    # to stop receiving the automated chasers -- she has her own Monday
-    # reminder to send the report -- so we keep reading her mail but never
-    # nudge her. Christy Dunn (Volunteer State area buyer) was never a
-    # covering rep (Kim owns Alcoa, per her 2026-07-07 note); she stays listed
-    # only so a report forwarded by her still clears the warehouse.
+    # Alcoa: Knoxville market (DC 6H, 2270) -- delivered as the USF
+    # "Assortment Management Tool" .xlsx export. Kim was watch-only from
+    # 2026-08-03 (she asked to stop getting chasers); JD 2026-12-15: "she
+    # doesn't get special treatment" -- she is chased like every other rep,
+    # and only when her report hasn't already landed. Christy Dunn (Volunteer
+    # State area buyer) was never a covering rep (Kim owns Alcoa, per her
+    # 2026-07-07 note); she stays listed only so a report forwarded by her
+    # still clears the warehouse.
     "Alcoa, TN": {
         "distributor": US_FOODS, "chase_variant": CHASE_STANDARD,
-        "watch_only": True,
+        "watch_only": False,
         "reps": [
-            _rep("Kim Cobb", "kimberly.cobb@usfoods.com", no_chase=True),
+            _rep("Kim Cobb", "kimberly.cobb@usfoods.com"),
             _rep("Christy Dunn", "christy.dunn@usfoods.com", no_chase=True),
         ],
     },

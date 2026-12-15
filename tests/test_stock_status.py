@@ -104,13 +104,14 @@ def test_cheney_facilities_share_one_email_to_ross(monkeypatch, tmp_path):
     assert "Ocala, FL:" in sent[0][2] and "Punta Gorda, FL:" in sent[0][2]
 
 
-def test_watch_only_alcoa_is_never_emailed(monkeypatch, tmp_path):
+def test_alcoa_low_stock_goes_to_kim(monkeypatch, tmp_path):
+    # Alcoa was watch-only until 2026-12-15; Kim is now emailed like any rep.
     monkeypatch.setattr(lsa.it, "DATA_DIR", tmp_path)
     sent = []
-    monkeypatch.setattr(lsa, "_send", lambda *a: (sent.append(a) or (True, "sent")))
+    monkeypatch.setattr(lsa, "_send", lambda to, cc, s, b, k: (sent.append((to, s, b)) or (True, "sent")))
     monkeypatch.setattr(lsa, "_record", lambda summary, **k: None)
-    res = lsa.run(NOW, inv=_inv(_item("Plain", "Alcoa, TN", 5.0, 10.0)))
-    assert not sent and res["held"][0]["reason"] == "no rep we may email"
+    lsa.run(NOW, inv=_inv(_item("Plain", "Alcoa, TN", 5.0, 10.0)))
+    assert len(sent) == 1 and sent[0][0] == ["kimberly.cobb@usfoods.com"]
 
 
 def test_filtered_run_never_clears_issues(monkeypatch, tmp_path):
