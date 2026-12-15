@@ -77,13 +77,15 @@ def test_alert_counts_on_order_and_skips_ok_lto_and_other_distributors():
 def test_stale_count_is_held_and_weekly_marker(monkeypatch, tmp_path):
     monkeypatch.setattr(lsa.it, "DATA_DIR", tmp_path)
     sent = []
-    monkeypatch.setattr(lsa, "_send", lambda to, cc, s, b, k: (sent.append((to, s, b)) or (True, "sent")))
+    monkeypatch.setattr(lsa, "_send", lambda to, cc, s, b, k: (sent.append((to, s, b, cc)) or (True, "sent")))
     monkeypatch.setattr(lsa, "_record", lambda summary, **k: None)
     inv = _inv(_item("Plain", "La Mirada, CA", 20.0, 10.0),
                _item("Plain", "Zebulon, NC", 20.0, 10.0, count=NOW - timedelta(days=20)))
     res = lsa.run(NOW, inv=inv)
-    assert len(sent) == 1 and sent[0][0] == ["sam.travlos@usfoods.com"]
-    assert "Hi Sam," in sent[0][2] and "3-5 weeks" in sent[0][2]
+    # TO the buyer who cuts the PO, cc the rep (JD 12/15).
+    assert len(sent) == 1 and sent[0][0] == ["robin.bell@usfoods.com"]
+    assert sent[0][3][0] == "sam.travlos@usfoods.com"
+    assert "Hi Robin," in sent[0][2] and "3-5 weeks" in sent[0][2]
     assert any(h["warehouse"] == "Zebulon, NC" and "days old" in h["reason"] for h in res["held"])
     # same week: not again; next week: again (weekly while still short)
     lsa.run(NOW + timedelta(hours=2), inv=inv)
@@ -95,23 +97,44 @@ def test_stale_count_is_held_and_weekly_marker(monkeypatch, tmp_path):
 def test_cheney_facilities_share_one_email_to_ross(monkeypatch, tmp_path):
     monkeypatch.setattr(lsa.it, "DATA_DIR", tmp_path)
     sent = []
-    monkeypatch.setattr(lsa, "_send", lambda to, cc, s, b, k: (sent.append((to, s, b)) or (True, "sent")))
+    monkeypatch.setattr(lsa, "_send", lambda to, cc, s, b, k: (sent.append((to, s, b, cc)) or (True, "sent")))
     monkeypatch.setattr(lsa, "_record", lambda summary, **k: None)
     inv = _inv(_item("Plain", "Ocala, FL", 40.0, 10.0, dist="Cheney Brothers"),
                _item("Plain", "Punta Gorda, FL", 25.0, 10.0, dist="Cheney Brothers"))
     lsa.run(NOW, inv=inv)
-    assert len(sent) == 1 and sent[0][0] == ["mross@cheneybrothers.com"]
+    assert len(sent) == 1 and sent[0][0] == ["marbelf@cheneybrothers.com"]
+    assert sent[0][3] == ["mross@cheneybrothers.com", "jd@hhbagels.com", "isaiah@hhbagels.com"]
+    assert "Hi Marbel," in sent[0][2]
     assert "Ocala, FL:" in sent[0][2] and "Punta Gorda, FL:" in sent[0][2]
 
 
-def test_alcoa_low_stock_goes_to_kim(monkeypatch, tmp_path):
-    # Alcoa was watch-only until 2026-12-15; Kim is now emailed like any rep.
+def test_alcoa_low_stock_goes_to_christy_cc_kim(monkeypatch, tmp_path):
+    # Alcoa was watch-only until 2026-12-15; now the buyer gets it, Kim cc'd.
     monkeypatch.setattr(lsa.it, "DATA_DIR", tmp_path)
     sent = []
-    monkeypatch.setattr(lsa, "_send", lambda to, cc, s, b, k: (sent.append((to, s, b)) or (True, "sent")))
+    monkeypatch.setattr(lsa, "_send", lambda to, cc, s, b, k: (sent.append((to, s, b, cc)) or (True, "sent")))
     monkeypatch.setattr(lsa, "_record", lambda summary, **k: None)
     lsa.run(NOW, inv=_inv(_item("Plain", "Alcoa, TN", 5.0, 10.0)))
-    assert len(sent) == 1 and sent[0][0] == ["kimberly.cobb@usfoods.com"]
+    assert len(sent) == 1 and sent[0][0] == ["christy.dunn@usfoods.com"]
+    assert "kimberly.cobb@usfoods.com" in sent[0][3]
+
+
+def test_po_note_goes_to_each_dcs_buyer():
+    from integrations import rep_registry as RR
+    assert {wh: RR.po_recipients(wh) for wh in RR.WAREHOUSES} == {
+        "Manassas, VA": ["lisa.athey@usfoods.com"],
+        "Zebulon, NC": ["maria.hernandez@usfoods.com"],
+        "La Mirada, CA": ["robin.bell@usfoods.com"],
+        "Chicago, IL": ["gabriel.garcia@usfoods.com"],
+        "Alcoa, TN": ["christy.dunn@usfoods.com"],
+        "Houston, TX": ["tom.foley@usfoods.com", "morgan.cooper@usfoods.com"],
+        "Riviera Beach, FL": ["marbelf@cheneybrothers.com"],
+        "Ocala, FL": ["marbelf@cheneybrothers.com"],
+        "Punta Gorda, FL": ["marbelf@cheneybrothers.com"],
+    }
+    groups = lsa.group_by_recipients([{"warehouse": "Manassas, VA"}])
+    assert groups[0][0] == ["lisa.athey@usfoods.com"]
+    assert groups[0][1] == ["thomas.paxson@usfoods.com", "jasmin.gomez@usfoods.com"]
 
 
 def test_filtered_run_never_clears_issues(monkeypatch, tmp_path):
