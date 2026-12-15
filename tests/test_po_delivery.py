@@ -341,7 +341,7 @@ def _routes(monkeypatch, inv, tracking, ledger_status="in_transit", synced=None,
 
     drafts = {}
 
-    def create(sender, reply_to, internet_message_id=""):
+    def create(sender, reply_to, internet_message_id="", conversation_id=""):
         draft_id = f"draft-{len(drafts) + 1}"
         drafts[draft_id] = {"from": sender, "reply_to": reply_to}
         return draft_id
@@ -816,3 +816,41 @@ def test_an_invoice_keeps_the_arrival_date_of_an_arrived_po(monkeypatch):
                                         "po_numbers": ["393072B2"]}])
     assert [c["delivered_at"] for c in out["confirmed"]] == ["2026-10-20"]
     assert store["tracking"]["393072B2"]["delivered_at"].startswith("2026-10-20")
+
+
+def test_create_reply_falls_back_to_another_message_in_the_thread(monkeypatch):
+    """12/14: ErrorInvalidReferenceItem on the thread's newest message (not
+    one Outlook can reply to); the next real message in the thread is used."""
+    import io
+    import json as _j
+    import urllib.error
+    import blueprints.delivery as B
+    tried = []
+
+    def call(method, url, data=None):
+        if method == "GET" and "internetMessageId" in url:
+            return '{"value": []}'
+        if method == "GET":
+            return _j.dumps({"value": [
+                {"id": "bad", "receivedDateTime": "2026-12-11T18:38:00Z"},
+                {"id": "receipt", "subject": "Read: Quote", "receivedDateTime": "2026-12-12T00:00:00Z"},
+                {"id": "good", "receivedDateTime": "2026-12-11T18:18:00Z"}]})
+        tried.append(url)
+        if "/bad/" in url:
+            raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(
+                b'{"error":{"code":"ErrorInvalidReferenceItem","message":"no"}}'))
+        return _j.dumps({"id": "draft-9"})
+    monkeypatch.setattr(B, "_graph_call", lambda sender: (call, "https://g/users/jd/messages"))
+    assert B._create_reply("jd@hhbagels.com", "bad", "<m@x>", "conv1") == "draft-9"
+    assert any("/good/createReply" in u for u in tried)
+    assert not any("/receipt/" in u for u in tried)
+
+
+def test_a_signature_with_zero_width_spaces_still_reads_as_no_words():
+    from integrations.po_delivery import no_words
+    sig = ("Belinda Morris  ​​​​\nLogistics Specialist, Senior\n"
+           "46500 Humboldt Dr.\n,\nNovi\n,\nMI\n48377   ,       United States\n"
+           "m: +1 (248) 6574856\nonelineage.com   | Nasdaq: LINE\n"
+           "The information contained in this message is confidential.")
+    assert no_words({"text": sig})
+    assert not no_words({"text": "No\nBelinda Morris​"})

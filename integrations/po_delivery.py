@@ -1113,6 +1113,10 @@ def weekday_elapsed(since: datetime, now: datetime) -> timedelta:
 
 
 UNREAD_REPLY_PREFIX = "needs a person: "
+_ZERO_WIDTH = re.compile("[\u200b-\u200f\u2060\ufeff\u00ad]")
+# Lineage people whose names sit alone in their signature block.
+_SIG_NAMES = re.compile(r"\b(belinda morris|rojean wilt|dylan arnold|ltranssolutionseast)\b",
+                        re.IGNORECASE)
 
 # Signature / footer lines Lineage's mail client appends: not "words".
 _SIG_NOISE = re.compile(
@@ -1129,11 +1133,13 @@ def no_words(m: dict) -> bool:
     2897175G?" with only a screenshot of it (12/14 8-9 AM); the server read
     that as silence and lined up the same question again (JD's rule 12/11:
     never re-ask what they answered in the last 2 business days)."""
-    words = _SIG_NOISE.sub(" ", own_text(m.get("text") or ""))
-    lines = [ln.strip() for ln in words.splitlines() if ln.strip()]
-    for name in ("belinda morris", "rojean wilt", "dylan arnold"):
-        lines = [ln for ln in lines if ln.lower() != name]
-    return not re.sub(r"[^A-Za-z0-9]", "", " ".join(lines))
+    # Outlook signatures carry zero-width spaces ("Belinda Morris\u200b\u200b");
+    # left in, the name line never matched and her 12/11 screenshot reply
+    # read as words -- the server re-asked her about 2897175G on 12/14.
+    text = _ZERO_WIDTH.sub("", own_text(m.get("text") or ""))
+    words = _SIG_NOISE.sub(" ", text)
+    words = _SIG_NAMES.sub(" ", words)
+    return not re.sub(r"[^A-Za-z0-9]", "", words)
 
 
 def quiet_pos(messages: list, po_numbers: list, now: datetime) -> dict:

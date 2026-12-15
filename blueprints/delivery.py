@@ -24,6 +24,7 @@ Rules live in integrations/po_delivery.py; the rollover hold in
 inventory_tracker._delivery_gate.
 """
 import json
+import re
 import os
 import urllib.parse
 from datetime import datetime, timedelta, timezone
@@ -1652,7 +1653,29 @@ def _resolve_graph_id(sender: str, internet_message_id: str) -> str:
     return ""
 
 
-def _create_reply(sender: str, reply_to_graph_id: str, internet_message_id: str = "") -> str:
+_NOT_REPLYABLE = re.compile(r"^\s*(read:|automatic reply|undeliverable|recall:|accepted:|declined:|tentative:)",
+                            re.IGNORECASE)
+
+
+def _conversation_candidates(sender: str, conversation_id: str, skip: set) -> list:
+    """Graph ids of the other messages in ``sender``'s copy of the thread
+    that can take a reply, newest first (drafts, read receipts, auto-replies,
+    recalls and meeting responses left out)."""
+    if not conversation_id:
+        return []
+    call, box = _graph_call(sender)
+    flt = urllib.parse.quote("conversationId eq '%s'" % conversation_id.replace("'", "''"))
+    res = json.loads(call("GET", f"{box}?$filter={flt}&$select=id,isDraft,subject,"
+                                 "receivedDateTime&$top=50") or "{}")
+    rows = [m for m in res.get("value") or []
+            if m.get("id") and m["id"] not in skip and not m.get("isDraft")
+            and not _NOT_REPLYABLE.match(m.get("subject") or "")]
+    rows.sort(key=lambda m: m.get("receivedDateTime") or "", reverse=True)
+    return [m["id"] for m in rows]
+
+
+def _create_reply(sender: str, reply_to_graph_id: str, internet_message_id: str = "",
+                  conversation_id: str = "") -> str:
     """createReply on the thread's latest message; returns the draft id.
 
     12/14: three Lineage follow-ups failed 4 days running with a bare
@@ -1668,11 +1691,30 @@ def _create_reply(sender: str, reply_to_graph_id: str, internet_message_id: str 
         why = _graph_error_text(exc)
         if exc.code not in (400, 404):
             raise RuntimeError(f"HTTP {exc.code} {why}".strip()) from exc
+        tried = {reply_to_graph_id}
+        candidates = []
         fresh = _resolve_graph_id(sender, internet_message_id)
-        if not fresh or fresh == reply_to_graph_id:
-            raise RuntimeError(f"HTTP {exc.code} {why} (message not found again "
-                               "by internetMessageId)".strip()) from exc
-        raw = call("POST", f"{box}/{uq(fresh)}/createReply")
+        if fresh and fresh not in tried:
+            candidates.append(fresh)
+        # 12/14: "ErrorInvalidReferenceItem -- the reference item does not
+        # support the requested operation": the newest message in the thread
+        # was not one Outlook can reply to. Fall back to the thread's newest
+        # message that is.
+        try:
+            candidates += [c for c in _conversation_candidates(
+                sender, conversation_id, tried | set(candidates))]
+        except Exception as exc2:  # noqa: BLE001
+            _log_exc(exc2, "createReply: list thread")
+        raw, last = None, why
+        for cand in candidates[:3]:
+            try:
+                raw = call("POST", f"{box}/{uq(cand)}/createReply")
+                break
+            except urllib.error.HTTPError as exc3:
+                last = _graph_error_text(exc3) or f"HTTP {exc3.code}"
+        if raw is None:
+            raise RuntimeError(f"HTTP {exc.code} {why} (no other message in the thread "
+                               f"could take a reply; last: {last})".strip()) from exc
     draft = json.loads(raw or "{}")
     draft_id = draft.get("id")
     if not draft_id:
@@ -1933,7 +1975,8 @@ def api_delivery_send_followups():
             # 2) createReply. Nothing exists yet if it fails: drop the claim.
             try:
                 draft_id = _create_reply(FOLLOWUP_FROM, th["reply_to_graph_id"],
-                                         th.get("reply_to_message_id") or "")
+                                         th.get("reply_to_message_id") or "",
+                                         th.get("conversation_id") or conv)
             except Exception as exc:  # noqa: BLE001
                 _set_chase_state(keys, claim, drop=True)
                 out["error"] = _safe_err(exc, "graph createReply")
