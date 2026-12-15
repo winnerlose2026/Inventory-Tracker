@@ -9,11 +9,12 @@ the PO.
 
 Rules (chosen by JD 12/14/2026):
   * Distributors: US Foods and Cheney Brothers only (not Chefs Warehouse).
-  * Who: the warehouse's chase recipients from the rep registry
-    (integrations/rep_registry.chase_recipients) -- no_chase / watch-only reps
-    are never emailed. Warehouses that share the same rep(s) (Michael Ross
-    covers all three Cheney FL facilities) get ONE email. cc: JD + Isaiah
-    (LOW_STOCK_ALERT_CC overrides).
+  * Who (JD 12/15/2026): TO the DC's PO buyer(s) -- the people who actually
+    cut the PO (rep_registry po_buyers: Lisa Athey, Marbel Fox, ...) -- cc the
+    warehouse's covering reps (rep_registry.chase_recipients) plus JD + Isaiah
+    (LOW_STOCK_ALERT_CC overrides). A DC with no buyer on file goes to its
+    reps as before. Warehouses with the same buyers and reps (Marbel / Ross for
+    all three Cheney FL facilities) get ONE email.
   * What triggers: a SKU whose on-hand is OUT / Low / Short AND whose on-hand
     plus open POs is still under 6 weeks. A PO already on its way that covers
     the gap means nobody is asked for one they already cut.
@@ -152,8 +153,8 @@ def evaluate(inv: dict, now: "datetime | None" = None, *,
 
 def _first_names(recipients: list) -> str:
     try:
-        from integrations.rep_registry import WAREHOUSES
-        names = {r["email"]: r["name"] for rec in WAREHOUSES.values() for r in rec["reps"]}
+        from integrations.rep_registry import person_names
+        names = person_names()
     except Exception:  # noqa: BLE001
         names = {}
     firsts = []
@@ -222,16 +223,21 @@ def compose(recipients: list, whs: list) -> "tuple[str, str]":
 
 
 def group_by_recipients(whs: list) -> list:
-    """[(recipients, [warehouse recs])] -- warehouses with the same chase
-    recipients share one email. Warehouses nobody may be emailed about are
-    returned with an empty recipient list (reported, never sent)."""
-    from integrations.rep_registry import WAREHOUSES, chase_recipients
+    """[(to, rep_cc, [warehouse recs])] -- TO the PO buyer(s), cc the covering
+    reps; warehouses with the same to + cc share one email. Warehouses nobody
+    may be emailed about are returned with an empty ``to`` (reported, never
+    sent)."""
+    from integrations.rep_registry import WAREHOUSES, chase_recipients, po_recipients
     groups: dict = {}
     for w in whs:
-        reg = WAREHOUSES.get(w["warehouse"]) or {}
-        rcpt = [] if reg.get("watch_only") else chase_recipients(w["warehouse"])
-        groups.setdefault(tuple(sorted(rcpt)), []).append(w)
-    return [(list(k), v) for k, v in sorted(groups.items(), key=lambda kv: kv[1][0]["warehouse"])]
+        wh = w["warehouse"]
+        reg = WAREHOUSES.get(wh) or {}
+        reps = [] if reg.get("watch_only") else chase_recipients(wh)
+        to = po_recipients(wh) if (reps or reg.get("po_buyers")) else []
+        cc = [a for a in reps if a not in to]
+        groups.setdefault((tuple(to), tuple(cc)), []).append(w)
+    return [(list(t), list(c), v)
+            for (t, c), v in sorted(groups.items(), key=lambda kv: kv[1][0]["warehouse"])]
 
 
 # ---------------------------------------------------------------------------
@@ -307,7 +313,8 @@ def run(now: "datetime | None" = None, *, send: bool = True, force: bool = False
     new_marks: dict = {}          # this run's sent markers, merged in at the end
     do_send = send and enabled()
     emails, held = [], []
-    for rcpt, group in group_by_recipients(whs):
+    for rcpt, rep_cc, group in group_by_recipients(whs):
+        cc = list(dict.fromkeys(rep_cc + [a for a in _cc() if a.lower() not in rcpt]))
         if not rcpt:
             for w in group:
                 held.append({"warehouse": w["warehouse"], "reason": "no rep we may email"})
@@ -326,7 +333,7 @@ def run(now: "datetime | None" = None, *, send: bool = True, force: bool = False
         if not due:
             continue
         subject, body = compose(rcpt, due)
-        rec = {"to": rcpt, "cc": _cc(), "subject": subject, "body": body,
+        rec = {"to": rcpt, "cc": cc, "subject": subject, "body": body,
                "warehouses": [w["warehouse"] for w in due],
                "lines": {w["warehouse"]: w["lines"] for w in due},
                "sent": False, "detail": "preview"}
@@ -335,7 +342,7 @@ def run(now: "datetime | None" = None, *, send: bool = True, force: bool = False
                 re.sub(r"[^a-z0-9]+", "", w["warehouse"].lower()) for w in due)))
             if force:
                 key += "-" + now.strftime("%Y%m%d%H%M")
-            ok, detail = _send(rcpt, _cc(), subject, body, key)
+            ok, detail = _send(rcpt, cc, subject, body, key)
             rec["sent"], rec["detail"] = ok, detail
             if ok:
                 for w in due:
