@@ -238,6 +238,16 @@ def _actor_digest(raw: str, key: bytes) -> str:
     ).hex()[:12]
 
 
+_STATIC_ACTORS = frozenset({"user", "API token", "cron / script",
+                            "Lineage task (delivery key)"})
+
+
+def _configured_usernames() -> list:
+    raw = (os.environ.get("INVENTORY_USERNAMES")
+           or os.environ.get("INVENTORY_USERNAME", ""))
+    return [u.strip() for u in raw.split(",") if u.strip()]
+
+
 def _safe_actor(actor: str) -> str:
     """Return a log-safe actor label.
 
@@ -247,7 +257,19 @@ def _safe_actor(actor: str) -> str:
     s = str(actor or "")
     if s.startswith("token:"):
         return "token#" + _actor_digest(s[len("token:"):], _actor_key())
-    return s
+    if not s:
+        return ""
+    # Keep only known labels in clear text; hash everything else so untrusted
+    # or credential-derived actor values are never persisted raw (CodeQL
+    # py/clear-text-storage-sensitive-data, alert 106).
+    if s in _STATIC_ACTORS:
+        return s
+    # Signed-in users stay readable: return the spelling from the configured
+    # INVENTORY_USERNAMES list, never the incoming value itself.
+    for name in _configured_usernames():
+        if name == s:
+            return name
+    return "actor#" + _actor_digest(s, _actor_key())
 
 
 def record_request(*, endpoint: str, method: str, path: str, status: int,
