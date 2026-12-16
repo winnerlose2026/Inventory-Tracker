@@ -702,7 +702,13 @@ def apply_freight_ship_dates(dry_run: bool = False) -> dict:
     idx = _freight_ship_date_index()
     stamped: list[dict] = []
     if not idx:
-        return {"stamped": 0, "rows": stamped}
+        out = {"stamped": 0, "rows": stamped}
+        try:
+            from blueprints.delivery import apply_invoice_deliveries
+            out["invoice_deliveries"] = apply_invoice_deliveries(dry_run=dry_run)
+        except Exception as exc:  # noqa: BLE001
+            _log_exc(exc, "invoice deliveries")
+        return out
     try:
         model = current_lead_time_model()["model"]
     except Exception as exc:  # noqa: BLE001 -- fall back to the defaults
@@ -744,6 +750,12 @@ def apply_freight_ship_dates(dry_run: bool = False) -> dict:
         if changed and not dry_run:
             save_inventory(inv)
     out = {"stamped": len(stamped), "rows": stamped}
+    # An invoice also means the truck delivered (JD 12/14): confirm those POs.
+    try:
+        from blueprints.delivery import apply_invoice_deliveries
+        out["invoice_deliveries"] = apply_invoice_deliveries(dry_run=dry_run)
+    except Exception as exc:  # noqa: BLE001 -- never fail the stamp over this
+        _log_exc(exc, "invoice deliveries")
     try:
         out["rederived"] = rederive_estimated_arrivals(dry_run=dry_run, model=model)
     except Exception as exc:  # noqa: BLE001 -- never fail the stamp over this

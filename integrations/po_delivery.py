@@ -256,14 +256,30 @@ def is_third_party_carrier(addr: str) -> bool:
     return bool(d) and any(d == x or d.endswith("." + x) for x in _third_party_domains())
 
 
+# Lineage's freight-billing system. JD 12/14: "if Lineage sends an invoice,
+# it means that the PO has been delivered" -- a final confirmation.
+LINEAGE_INVOICE_DOMAINS = ("blujaysolutions.net",)
+LINEAGE_INVOICE_SENDER = "noreply@tms.blujaysolutions.net"
+
+
+def is_lineage_invoice(addr: str) -> bool:
+    """Only Lineage's own billing sender: BluJay is a multi-tenant TMS, so
+    other shippers' and carriers' mail comes from the same domain."""
+    return (addr or "").strip().lower() == LINEAGE_INVOICE_SENDER
+
+
 def may_confirm_delivery(addr: str) -> bool:
-    """Who can mark a PO delivered: Lineage, the receiving DC, or a known
-    third-party carrier (provisional -- see awaiting_final)."""
-    return sender_may_report(addr) or is_third_party_carrier(addr)
+    """Who can mark a PO delivered: Lineage, the receiving DC, Lineage's
+    freight invoice, or a known third-party carrier (provisional -- see
+    awaiting_final)."""
+    return (sender_may_report(addr) or is_lineage_invoice(addr)
+            or is_third_party_carrier(addr))
 
 
 def reporter_name(addr: str) -> str:
     d = _domain(addr)
+    if is_lineage_invoice(addr):
+        return "Lineage (freight invoice)"
     if any(d == x or d.endswith("." + x) for x in CARRIER_DOMAINS):
         return CARRIER
     for dom, name in CARRIER_NAMES.items():
@@ -539,7 +555,7 @@ def apply_event(rec: Optional[dict], ev: dict, now: datetime) -> tuple:
                 and not ev.get("force")):
             return rec, None, ("an operator reopened this PO after that confirmation "
                                "-- only a newer message can confirm it again")
-        final = sender_may_report(evid["sender"])
+        final = sender_may_report(evid["sender"]) or is_lineage_invoice(evid["sender"])
         was_delivered = bool(rec_in) and rec_in.get("status") == "delivered"
         provisional = was_delivered and awaiting_final(rec_in)
         if was_delivered and not provisional and not final:
@@ -1096,6 +1112,36 @@ def weekday_elapsed(since: datetime, now: datetime) -> timedelta:
     return total
 
 
+UNREAD_REPLY_PREFIX = "needs a person: "
+_ZERO_WIDTH = re.compile("[\u200b-\u200f\u2060\ufeff\u00ad]")
+# Lineage people whose names sit alone in their signature block.
+_SIG_NAMES = re.compile(r"\b(belinda morris|rojean wilt|dylan arnold|ltranssolutionseast)\b",
+                        re.IGNORECASE)
+
+# Signature / footer lines Lineage's mail client appends: not "words".
+_SIG_NOISE = re.compile(
+    r"(logistics specialist(, senior)?|supervisor, logistics|46500 humboldt( dr\.?)?|novi|united states|"
+    r"onelineage\.com|nasdaq: line|the information contained in this message.*|"
+    r"#exclaimer#|\bm: ?\+?[\d\s().-]+|\bt: ?\+?[\d\s().-]+|\bmi\b|48377)",
+    re.IGNORECASE | re.DOTALL)
+
+
+def no_words(m: dict) -> bool:
+    """A reply with no words of its own once the signature is gone -- in
+    practice a pasted screenshot (the text view drops pictures, inline or
+    attached). 12/11 Belinda answered JD's "appointment at Zebulon for
+    2897175G?" with only a screenshot of it (12/14 8-9 AM); the server read
+    that as silence and lined up the same question again (JD's rule 12/11:
+    never re-ask what they answered in the last 2 business days)."""
+    # Outlook signatures carry zero-width spaces ("Belinda Morris\u200b\u200b");
+    # left in, the name line never matched and her 12/11 screenshot reply
+    # read as words -- the server re-asked her about 2897175G on 12/14.
+    text = _ZERO_WIDTH.sub("", own_text(m.get("text") or ""))
+    words = _SIG_NOISE.sub(" ", text)
+    words = _SIG_NAMES.sub(" ", words)
+    return not re.sub(r"[^A-Za-z0-9]", "", words)
+
+
 def quiet_pos(messages: list, po_numbers: list, now: datetime) -> dict:
     """POs on a thread someone wrote about recently -> {po_key: reason}.
 
@@ -1116,6 +1162,20 @@ def quiet_pos(messages: list, po_numbers: list, now: datetime) -> dict:
             continue
         reporter = sender_may_report(m.get("from") or "")
         recent = now - sent < THREAD_QUIET_FOR
+        if reporter and no_words(m):
+            # A reply with no words (a pasted screenshot): the answer is in
+            # something the server can't read. Hold what the H&H message it
+            # answers asked about (every PO only when that can't be told) for
+            # 2 business days -- JD's 12/11 rule, which postdates the 24 h
+            # priority hold -- and say "read it", so the caller raises it.
+            if weekday_elapsed(sent, now) < ANSWERED_HOLD_FOR:
+                targets = asked_in_answered(m, messages, po_numbers) or list(po_numbers)
+                why = (f"{UNREAD_REPLY_PREFIX}{m.get('from')} replied with no words "
+                       f"(a picture?) on {sent.astimezone(_ET).strftime('%a %m/%d %I:%M %p')} "
+                       "ET -- read it before asking again")
+                for p in targets:
+                    quiet[p] = why
+            continue
         if not recent and not (reporter and weekday_elapsed(sent, now) < REPORTER_QUIET_FOR):
             continue
         up = text.upper() if not reporter else own_text(text).upper()

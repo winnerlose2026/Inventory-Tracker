@@ -353,12 +353,27 @@ def _usage_rank(n: str) -> int:
     return 3
 
 
+_MONTH_PREFIX = re.compile(
+    r"^(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*(forecast|usage|cases)")
+
+
+def _month_labelled(n: str) -> bool:
+    """'SEPT FORECAST' / 'Oct Usage': a dated snapshot column kept beside the
+    live one (La Mirada's report, since 12/2). Not a second candidate."""
+    return bool(_MONTH_PREFIX.match(n))
+
+
 def _pick_column(cands: list, rank, header: list, what: str, warnings: list):
     """One column out of several that look like ``what``: the best-ranked,
     leftmost on a tie. More than one candidate is reported -- values from
-    different columns must never be averaged or silently swapped."""
+    different columns must never be averaged or silently swapped. A
+    month-labelled snapshot column ('SEPT FORECAST') is dropped quietly when
+    an unlabelled one exists."""
     if not cands:
         return None
+    live = [c for c in cands if not _month_labelled(_norm(header[c]))]
+    if live and len(live) < len(cands):
+        cands = live
     best = min(cands, key=lambda c: (rank(_norm(header[c])), c))
     if len(cands) > 1:
         warnings.append(

@@ -74,6 +74,11 @@ DEFAULTS = {
         "safety_days_other": 10,
         "line_multiple_cs": 8,
         "usage_basis": "reps",
+        # Warehouses whose weekly_usage comes from our own count-to-count
+        # history instead of the rep (integrations/count_usage.py). JD
+        # 2026-12-11: Houston only -- Tom's typed usage ran ~35-65% over
+        # what his own counts show.
+        "count_usage_warehouses": ["Houston, TX"],
         "horizon_days": 56,
         "exclude_categories": ["bagels-lto"],
         # Seasonal uplift on daily demand (and so on safety stock) for the

@@ -48,6 +48,13 @@ chase_variant   wording the chaser uses: "standard", or "houston-screenshot"
                 (ask for the buyer-screen screenshot + typed weekly usage)
 watch_only      True = the warehouse is watched but never chased (every rep
                 is no_chase). A consistency check, not a second switch.
+po_buyers       who actually cuts the distributor's POs for this DC (name,
+                email). The weekly low-stock "next PO" note goes TO them, with
+                the covering reps cc'd (JD 12/15/2026: the reps were forwarding
+                it -- Thomas Paxson to Lisa Athey, Michael Ross to Marbel Fox).
+                Taken from US Foods' PO confirmations / Cheney's PO threads.
+                Not the same list as the reps: a buyer can be no_chase for the
+                weekly report (Maria, Christy) and still be the PO buyer.
 """
 from __future__ import annotations
 
@@ -70,6 +77,10 @@ CHASE_STANDARD = "standard"
 CHASE_HOUSTON_SCREENSHOT = "houston-screenshot"
 
 
+def _buyer(name: str, email: str) -> dict:
+    return {"name": name, "email": email.lower()}
+
+
 def _rep(name: str, email: str, parser: str = "usf-report", *,
          no_chase: bool = False, aliases: "tuple[str, ...]" = ()) -> dict:
     return {"name": name, "email": email.lower(), "parser": parser,
@@ -78,6 +89,7 @@ def _rep(name: str, email: str, parser: str = "usf-report", *,
 
 
 _ROSS = ("Michael Ross", "mross@cheneybrothers.com", "cheney-workbook")
+_MARBEL = ("Marbel Fox", "marbelf@cheneybrothers.com")
 
 # Warehouse labels match seed_bagels.py exactly. Multiple reps can cover one
 # warehouse; any one of them sending a genuine report clears it.
@@ -102,6 +114,8 @@ WAREHOUSES: "dict[str, dict]" = {
             _rep("USF Customer Contact (Sales Coordination)",
                  "usfcustomercontact@usfoods.com", no_chase=True),
         ],
+        # Area buyer for Manassas (DC 5O, 2125); Thomas forwards PO asks to her.
+        "po_buyers": [_buyer("Lisa Athey", "lisa.athey@usfoods.com")],
     },
     "Zebulon, NC": {
         "distributor": US_FOODS, "chase_variant": CHASE_STANDARD,
@@ -117,6 +131,9 @@ WAREHOUSES: "dict[str, dict]" = {
             _rep("Maria Hernandez", "maria.hernandez@usfoods.com",
                  no_chase=True),
         ],
+        # Maria is off the weekly report but is still the Eastern NC buyer
+        # (DC 5G, 2240) -- she answers the Zebulon PO confirmations.
+        "po_buyers": [_buyer("Maria Hernandez", "maria.hernandez@usfoods.com")],
     },
     "La Mirada, CA": {
         "distributor": US_FOODS, "chase_variant": CHASE_STANDARD,
@@ -126,6 +143,8 @@ WAREHOUSES: "dict[str, dict]" = {
             # Alternate sender only; the chasers write to Sam (2026-11-13).
             _rep("Ozzy Corut", "ozzy.corut@usfoods.com", no_chase=True),
         ],
+        # Area buyer, La Mirada (DC 4C, 4120).
+        "po_buyers": [_buyer("Robin Bell", "robin.bell@usfoods.com")],
     },
     "Chicago, IL": {
         "distributor": US_FOODS, "chase_variant": CHASE_STANDARD,
@@ -133,21 +152,27 @@ WAREHOUSES: "dict[str, dict]" = {
         "reps": [
             _rep("Michael Via", "michael.via@usfoods.com", "worksheet"),
         ],
+        # Places the Chicago POs (DC 3Y, 2099); Louis Fiorentino, the
+        # replenishment lead, tells him to.
+        "po_buyers": [_buyer("Gabriel Garcia", "gabriel.garcia@usfoods.com")],
     },
-    # Alcoa is watch-only. Knoxville market (DC 6H, 2270) -- delivered as the
-    # USF "Assortment Management Tool" .xlsx export. Kim asked on 2026-08-03
-    # to stop receiving the automated chasers -- she has her own Monday
-    # reminder to send the report -- so we keep reading her mail but never
-    # nudge her. Christy Dunn (Volunteer State area buyer) was never a
-    # covering rep (Kim owns Alcoa, per her 2026-07-07 note); she stays listed
-    # only so a report forwarded by her still clears the warehouse.
+    # Alcoa: Knoxville market (DC 6H, 2270) -- delivered as the USF
+    # "Assortment Management Tool" .xlsx export. Kim was watch-only from
+    # 2026-08-03 (she asked to stop getting chasers); JD 2026-12-15: "she
+    # doesn't get special treatment" -- she is chased like every other rep,
+    # and only when her report hasn't already landed. Christy Dunn (Volunteer
+    # State area buyer) was never a covering rep (Kim owns Alcoa, per her
+    # 2026-07-07 note); she stays listed only so a report forwarded by her
+    # still clears the warehouse.
     "Alcoa, TN": {
         "distributor": US_FOODS, "chase_variant": CHASE_STANDARD,
-        "watch_only": True,
+        "watch_only": False,
         "reps": [
-            _rep("Kim Cobb", "kimberly.cobb@usfoods.com", no_chase=True),
+            _rep("Kim Cobb", "kimberly.cobb@usfoods.com"),
             _rep("Christy Dunn", "christy.dunn@usfoods.com", no_chase=True),
         ],
+        # Volunteer State area buyer (Knoxville DC 6H, 2270).
+        "po_buyers": [_buyer("Christy Dunn", "christy.dunn@usfoods.com")],
     },
     # NW Houston, DC B2 (13400 Hollister Rd). Foley is the area buyer who cuts
     # the POs and holds the DC on-hand -- he is the ONLY Houston rep we chase,
@@ -164,20 +189,29 @@ WAREHOUSES: "dict[str, dict]" = {
             _rep("Charles Youngblood", "charles.youngblood@usfoods.com",
                  no_chase=True),
         ],
+        # Tom cuts the Houston POs; Toby Muncaster (12/11) asked that Morgan,
+        # the major account exec, be on every buyer email.
+        "po_buyers": [_buyer("Tom Foley", "tom.foley@usfoods.com"),
+                      _buyer("Morgan Carnes", "morgan.cooper@usfoods.com")],
     },
     # Cheney: Michael Ross sends ONE report (per-facility workbooks) covering
     # all three FL facilities, so his address is listed against each.
+    # Marbel Fox's team cuts the Cheney POs for all three (Ross: "I will ...
+    # send to Marbel and her team", 12/15/2026).
     "Riviera Beach, FL": {
         "distributor": CHENEY, "chase_variant": CHASE_STANDARD,
         "watch_only": False, "reps": [_rep(*_ROSS)],
+        "po_buyers": [_buyer(*_MARBEL)],
     },
     "Ocala, FL": {
         "distributor": CHENEY, "chase_variant": CHASE_STANDARD,
         "watch_only": False, "reps": [_rep(*_ROSS)],
+        "po_buyers": [_buyer(*_MARBEL)],
     },
     "Punta Gorda, FL": {
         "distributor": CHENEY, "chase_variant": CHASE_STANDARD,
         "watch_only": False, "reps": [_rep(*_ROSS)],
+        "po_buyers": [_buyer(*_MARBEL)],
     },
 }
 
@@ -253,6 +287,23 @@ def chase_recipients(warehouse: str) -> "list[str]":
             if not r["no_chase"] and r["email"] not in blocked]
 
 
+def po_recipients(warehouse: str) -> "list[str]":
+    """Who the low-stock "next PO" note goes TO: the DC's PO buyer(s), else
+    (no buyer on file) the chase recipients."""
+    rec = WAREHOUSES.get(warehouse) or {}
+    buyers = [b["email"] for b in rec.get("po_buyers") or []]
+    return buyers or chase_recipients(warehouse)
+
+
+def person_names() -> "dict[str, str]":
+    """email -> display name for every rep and PO buyer."""
+    out: "dict[str, str]" = {}
+    for rec in WAREHOUSES.values():
+        for p in [*rec["reps"], *(rec.get("po_buyers") or [])]:
+            out.setdefault(p["email"], p["name"])
+    return out
+
+
 def known_sender_addresses() -> "set[str]":
     """Every rep address (and alias) in the registry, lowercased."""
     out: "set[str]" = set()
@@ -299,6 +350,8 @@ def as_dict() -> dict:
             "chase_variant": rec["chase_variant"],
             "reps": [dict(r, aliases=list(r["aliases"])) for r in rec["reps"]],
             "chase_to": chase_recipients(wh),
+            "po_buyers": [dict(b) for b in rec.get("po_buyers") or []],
+            "po_to": po_recipients(wh),
         })
     return {
         "warehouses": warehouses,
@@ -312,6 +365,6 @@ __all__ = [
     "WAREHOUSES", "DOMAIN_TO_DISTRIBUTOR", "NEVER_EMAIL_EXTRA",
     "CHASE_STANDARD", "CHASE_HOUSTON_SCREENSHOT",
     "sender_map", "warehouse_reps", "distributor_of", "never_email",
-    "chase_recipients", "known_sender_addresses", "distributor_for_domain",
+    "chase_recipients", "po_recipients", "person_names", "known_sender_addresses", "distributor_for_domain",
     "is_known_sender", "as_dict",
 ]

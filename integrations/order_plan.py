@@ -6,8 +6,10 @@ COMING, not just the ones already in hand. This module projects them:
 1. ORDER PLAN (per US Foods / Cheney DC). Day by day over the horizon, each
    SKU's theoretical on-hand is drawn down at its usage rate and topped up by
    the open POs on their arrival dates. When any SKU's inventory position
-   (on-hand + on order) falls below its reorder point -- usage x (lead +
-   safety days) -- the DC places a PO: every SKU below its order-up-to level
+   (on-hand + on order) falls below its reorder point -- usage x 6 weeks,
+   the Inventory tab's "Short" line (core/stock_status.py; a PO takes 3-5
+   weeks to land), or usage x (lead + safety days) if that is ever longer --
+   the DC places a PO: every SKU below its order-up-to level
    (usage x (lead + review + safety)) is brought back to it in 8-cs layers,
    then the PO is padded to the DC's minimum (2 pallets; 6 at Riviera Beach,
    La Mirada, Ocala, US Foods Chicago, Zebulon) and to whole 56-cs pallets,
@@ -32,6 +34,7 @@ from __future__ import annotations
 import math
 from datetime import datetime, timedelta
 
+from core.stock_status import SHORT_WEEKS, classify
 from core.util import business_dt, business_now, naive_local_dt
 
 ORDER_DEFAULTS = {
@@ -41,6 +44,10 @@ ORDER_DEFAULTS = {
     "distributors": ["US Foods", "Cheney Brothers"],
     "counts_min_windows": 3, "counts_min_days": 14,
     "seasonal": [],
+    # Reorder point in weeks of supply: a projected PO is cut when a SKU's
+    # position drops under the Inventory tab's Short line, the same moment the
+    # weekly rep warning email asks the DC to get the next PO ready.
+    "reorder_weeks": SHORT_WEEKS,
 }
 
 # Suggested Orders says "check data first" past these ages (days); override
@@ -74,6 +81,10 @@ def usage_rate(item: dict, key: str, basis: str, count_items: "dict | None",
                oc: dict) -> "tuple[float, str]":
     """(weekly usage, basis actually used) for one SKU."""
     reps = _f(item.get("weekly_usage"))
+    if (item.get("usage_source") or "") == "counts":
+        # Count-usage warehouse (integrations/count_usage.py): weekly_usage
+        # is already what the counts show.
+        return reps, "counts"
     if basis == "counts":
         c = (count_items or {}).get(key) or {}
         if (c.get("usage_4w") is not None
@@ -227,7 +238,9 @@ def plan_orders(inv: dict, cfg: dict, basis: str = "reps",
         safety = int(oc["safety_days_top4"] if variety in top4 else oc["safety_days_other"])
         by_wh.setdefault(it.get("warehouse") or "", []).append({
             "key": key, "variety": variety, "top4": variety in top4,
-            "weekly": wk, "basis": used_basis, "reps_weekly": _f(it.get("weekly_usage")),
+            "weekly": wk, "basis": used_basis, "reps_weekly": _f(it.get("rep_weekly_usage")
+                                                  if (it.get("usage_source") or "") == "counts"
+                                                  else it.get("weekly_usage")),
             "d": wk / 7.0, "q": max(0.0, _f(it.get("quantity"))),
             "arrivals": sorted(arrivals), "safety": safety,
             "distributor": it.get("distributor") or "",
@@ -239,7 +252,8 @@ def plan_orders(inv: dict, cfg: dict, basis: str = "reps",
         min_pallets = int(wcfg.get("min_po_pallets") or default_min)
         transit = int(wcfg.get("transit_days") or default_transit)
         dc = _plan_dc(wh, skus, today, lead, review, mult, pallet, horizon,
-                      min_pallets, transit, windows)
+                      min_pallets, transit, windows,
+                      reorder_days=int(round(float(oc.get("reorder_weeks") or 0) * 7)))
         # How old are the numbers this suggestion stands on? The count and the
         # usage report are judged separately: a fresh count used to mask a
         # months-old usage figure.
@@ -280,7 +294,7 @@ def plan_orders(inv: dict, cfg: dict, basis: str = "reps",
 
 
 def _plan_dc(wh, skus, today, lead, review, mult, pallet, horizon, min_pallets, transit,
-             windows=None):
+             windows=None, reorder_days=0):
     windows = windows or []
     # Without any new order: when does each SKU run out? ("short" = before an
     # order placed today could land)
@@ -318,16 +332,19 @@ def _plan_dc(wh, skus, today, lead, review, mult, pallet, horizon, min_pallets, 
         pos = {s["key"]: state[s["key"]]["q"] + sum(a[1] for a in state[s["key"]]["arr"])
                for s in skus}
         # Demand over the days this order must cover, seasonal uplift included
-        # (lead + safety for the trigger; + the review period for the size).
+        # (the reorder point -- 6 weeks, or lead + safety if longer -- for the
+        # trigger; lead + review + safety for the size).
         trig = [s for s in skus if s["d"] > 0
-                and pos[s["key"]] < s["d"] * _factor_sum(windows, date, lead + s["safety"])]
+                and pos[s["key"]] < s["d"] * _factor_sum(
+                    windows, date, max(reorder_days, lead + s["safety"]))]
         if not trig:
             continue
         qty = {}
         for s in skus:
             if s["d"] <= 0:
                 continue
-            need = s["d"] * _factor_sum(windows, date, lead + review + s["safety"]) \
+            need = s["d"] * _factor_sum(
+                windows, date, max(lead + review + s["safety"], reorder_days + review)) \
                 - pos[s["key"]]
             if need > 0:
                 qty[s["key"]] = int(math.ceil(need / mult) * mult)
@@ -384,6 +401,10 @@ def _plan_dc(wh, skus, today, lead, review, mult, pallet, horizon, min_pallets, 
             "next_arrival": s["next_arrival"].date().isoformat() if s["next_arrival"] else "",
             "weeks_cover": round((s["q"] + s["on_order"]) / s["d"] / 7.0, 1) if s["d"] > 0 else None,
             "stockout_date": s["stockout"].date().isoformat() if s["stockout"] else "",
+            # The Inventory tab's badge (on-hand weeks) and the weeks counting
+            # open POs, which is what the rep warning email goes by.
+            "stock_status": classify(s["q"], s["weekly"]),
+            "weeks_on_hand": round(s["q"] / s["d"] / 7.0, 1) if s["d"] > 0 else None,
             "short": s["short"], "suggest_cs": sug,
         })
     rows.sort(key=lambda r: (0 if r["short"] else 1, -(r["suggest_cs"] or 0),
@@ -400,6 +421,7 @@ def _plan_dc(wh, skus, today, lead, review, mult, pallet, horizon, min_pallets, 
         else now_order["order_date"],
         "projected_orders": orders,
         "short_count": sum(1 for s in skus if s["short"]),
+        "reorder_days": max(reorder_days, 0),
         "lines": rows,
     }
 

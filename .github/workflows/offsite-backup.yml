@@ -1,0 +1,84 @@
+name: Off-site backup (encrypted)
+
+# The daily off-box copy the watchdog's "backup-offsite" feed expects
+# (docs/OPERATIONS.md). Runs in GitHub, so it needs neither JD's PC nor the
+# Render disk: it downloads the newest snapshot, ENCRYPTS it (AES-256, gpg
+# symmetric), keeps only the encrypted file as a 30-day workflow artifact,
+# then tells the tracker (offsite-ack).
+#
+# THIS REPO IS PUBLIC: anyone can download its artifacts, so the plain
+# snapshot must never be uploaded or printed. Only *.gpg leaves the runner.
+#
+# Secrets:
+#   BACKUP_API_TOKEN   a backup-scope token: the web service's
+#                      INVENTORY_API_TOKENS holds "offsite:<token>:backup"
+#   BACKUP_PASSPHRASE  the encryption passphrase. A copy lives in the
+#                      project folder (backup_offsite.env) -- without it the
+#                      copies cannot be restored.
+# Restore: download the artifact, then
+#   gpg --batch --pinentry-mode loopback --passphrase "$BACKUP_PASSPHRASE" \
+#       -d <name>.tar.gz.gpg > snapshot.tar.gz
+# and upload snapshot.tar.gz through the app's restore (docs/OPERATIONS.md).
+
+on:
+  schedule:
+    - cron: "37 9 * * *"     # 09:37 UTC daily (4:37am ET)
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  offsite:
+    runs-on: ubuntu-latest
+    env:
+      TOKEN: ${{ secrets.BACKUP_API_TOKEN }}
+      PASSPHRASE: ${{ secrets.BACKUP_PASSPHRASE }}
+      APP_URL: https://bagel-inventory.onrender.com
+    steps:
+      - name: Download, check and encrypt the newest snapshot
+        id: dl
+        run: |
+          set -euo pipefail
+          if [ -z "$TOKEN" ] || [ -z "$PASSPHRASE" ]; then
+            echo "BACKUP_API_TOKEN / BACKUP_PASSPHRASE not set -- skipping"
+            echo "skip=1" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+          umask 077
+          work="$RUNNER_TEMP/snap"; mkdir -p "$work" out
+          code=0
+          for i in 1 2 3; do
+            code=$(curl -sS -m 300 -D "$work/hdr" -o "$work/plain.tar.gz" -w '%{http_code}' \
+                   -H "X-Inventory-Token: $TOKEN" "$APP_URL/api/admin/backups/latest") || code=0
+            [ "$code" = "200" ] && break
+            echo "attempt $i: HTTP $code"; sleep 30
+          done
+          [ "$code" = "200" ] || { echo "download failed (HTTP $code)"; exit 1; }
+          name=$(sed -n 's/.*filename="\{0,1\}\([^";]*\)"\{0,1\}.*/\1/ip' "$work/hdr" | tr -d '\r' | head -1)
+          case "$name" in *[!A-Za-z0-9._-]*|"") echo "unexpected snapshot name"; exit 1;; esac
+          tar -tzf "$work/plain.tar.gz" > /dev/null
+          printf '%s' "$PASSPHRASE" | gpg --batch --yes --quiet --pinentry-mode loopback \
+              --passphrase-fd 0 --symmetric --cipher-algo AES256 \
+              -o "out/$name.gpg" "$work/plain.tar.gz"
+          rm -f "$work/plain.tar.gz"
+          # prove it decrypts before trusting it
+          printf '%s' "$PASSPHRASE" | gpg --batch --quiet --pinentry-mode loopback \
+              --passphrase-fd 0 -d "out/$name.gpg" | tar -tz > /dev/null
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          ls -l out
+      - name: Keep the encrypted copy (30 days)
+        if: steps.dl.outputs.skip != '1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.dl.outputs.name }}.gpg
+          path: out/*.gpg
+          retention-days: 30
+          if-no-files-found: error
+      - name: Tell the tracker
+        if: steps.dl.outputs.skip != '1'
+        env:
+          N: ${{ steps.dl.outputs.name }}
+        run: |
+          python3 -c 'import json,os;print(json.dumps({"name":os.environ["N"]}))' > ack.json
+          curl -sSf -m 60 -X POST -H "X-Inventory-Token: $TOKEN" -H "Content-Type: application/json" \
+               --data-binary @ack.json "$APP_URL/api/admin/backup/offsite-ack" > /dev/null

@@ -1,6 +1,7 @@
 """Inventory blueprint — SKU CRUD (list / add / update / remove), use &
 restock, the usage log + reversal, and the warehouses / distributors
 reference views. Extracted from app.py (refactor — see docs/REFACTOR_PLAN.md)."""
+from core.stock_status import classify, needs_attention, weeks_of_supply
 from flask import Blueprint, jsonify, request
 from core.util import with_data_lock
 
@@ -457,7 +458,15 @@ def api_distributors():
         total_qty = sum(i["quantity"] for i in items)
         total_value = sum(i["quantity"] * i["price"] for i in items)
         total_on_order = sum(i.get("on_order_qty", 0) for i in items)
+        for i in items:
+            _wks = weeks_of_supply(i.get("quantity"), i.get("weekly_usage"))
+            i["weeks_remaining"] = round(_wks, 1) if _wks is not None else None
+            i["stock_status"] = classify(i.get("quantity"), i.get("weekly_usage"))
         low = [i for i in items if i["quantity"] <= i["low_stock_threshold"]]
+        # OUT / Low / Short by weeks of supply (core/stock_status.py), the same
+        # lines as the Inventory tab's Status badge. low_stock_count keeps its
+        # old threshold meaning for the Shopify widget.
+        attention = [i for i in items if needs_attention(i["stock_status"])]
 
         # Sub-group by warehouse
         wh_groups: dict[str, list] = {}
@@ -475,6 +484,7 @@ def api_distributors():
                 "total_value": round(sum(x["quantity"] * x["price"] for x in wh_items), 2),
                 "total_on_order": round(sum(x.get("on_order_qty", 0) for x in wh_items), 2),
                 "low_stock_count": sum(1 for x in wh_items if x["quantity"] <= x["low_stock_threshold"]),
+                "attention_count": sum(1 for x in wh_items if needs_attention(x["stock_status"])),
                 "items": sorted(wh_items, key=_variety_display_key),
             })
 
@@ -485,6 +495,7 @@ def api_distributors():
             "total_value": round(total_value, 2),
             "total_on_order": round(total_on_order, 2),
             "low_stock_count": len(low),
+            "attention_count": len(attention),
             "warehouses": warehouses,
         })
     return jsonify(summary)

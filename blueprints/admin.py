@@ -493,6 +493,49 @@ def api_admin_uncancel_po():
     })
 
 
+@admin_bp.route("/api/admin/count-usage", methods=["POST"])
+@admin_required
+@with_data_lock
+def api_admin_count_usage():
+    """Recompute weekly_usage from the counts for the count-usage warehouses
+    (integrations/count_usage.py; Houston by default). Body: {dry_run: bool,
+    warehouse: optional single warehouse}. Returns per-SKU rep / counts /
+    old / new figures."""
+    body = request.get_json(silent=True) or {}
+    dry_run = bool(body.get("dry_run"))
+    try:
+        from integrations.count_usage import (
+            apply_count_usage, audit_rows, count_usage_warehouses)
+        from inventory_tracker import load_inventory_audit, load_usage
+        whs = count_usage_warehouses()
+        wh = (body.get("warehouse") or "").strip()
+        if wh:
+            if wh not in whs:
+                return jsonify({"ok": False, "error":
+                                f"{wh} is not a count-usage warehouse"}), 400
+            whs = {wh}
+        inv = load_inventory()
+        now = datetime.now().isoformat()
+        rows = apply_count_usage(inv, load_usage(), load_inventory_audit(0), now,
+                                 warehouses=whs, dry_run=dry_run)
+        changed = [r for r in rows if r.get("changed")]
+        if not dry_run and rows:
+            save_inventory(inv)
+            if changed:
+                append_audit_safely(audit_rows(rows, now), "admin-count-usage")
+        if not dry_run:
+            try:
+                from core import feed_health
+                feed_health.clear_issue("count-usage:refresh")
+            except Exception:  # noqa: BLE001
+                pass
+        return jsonify({"ok": True, "dry_run": dry_run, "warehouses": sorted(whs),
+                        "updated": len(changed), "skus": rows})
+    except Exception as exc:  # noqa: BLE001
+        _log_exc(exc, "admin count-usage")
+        return jsonify({"ok": False, "error": _safe_err(exc)}), 500
+
+
 @admin_bp.route("/api/sync", methods=["POST"])
 @admin_required
 def api_sync():

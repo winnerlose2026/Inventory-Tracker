@@ -415,13 +415,19 @@ setInterval(refreshHealthBanner, 5 * 60 * 1000);
 // -------------------------------------------------------------------------
 // Dashboard
 // -------------------------------------------------------------------------
+// Weeks-of-supply lines. Keep in step with core/stock_status.py (the order
+// plan and the weekly rep warning email use the same numbers);
+// tests/test_stock_status.py checks they match. A PO takes 3-5 weeks to land.
+const STOCK_LOW_WEEKS = 3;
+const STOCK_SHORT_WEEKS = 6;
+
 function invStatusInfo(item) {
   // Single source of truth for threshold classification, shared by the
   // inventory table and the Low Stock Alerts card.
   //   qty <= 0                    -> OUT   (flashing red)
-  //   weeks < 2                   -> Low   (red)
-  //   2 <= weeks < 4              -> Short (yellow)
-  //   weeks >= 4 / no usage rate  -> OK    (green / standard)
+  //   weeks < 3                   -> Low   (red)
+  //   3 <= weeks < 6              -> Short (yellow)
+  //   weeks >= 6 / no usage rate  -> OK    (green / standard)
   const qty = +(item.quantity || 0);
   const weekly = +(item.weekly_usage || 0);
   const weeks = weekly > 0 ? (qty / weekly) : null;
@@ -429,19 +435,19 @@ function invStatusInfo(item) {
   if (qty <= 0) {
     key = 'OUT';
     badge = '<span class="badge badge-out" title="Out of stock">OUT</span>';
-  } else if (weeks !== null && weeks < 2) {
+  } else if (weeks !== null && weeks < STOCK_LOW_WEEKS) {
     key = 'Low';
-    badge = '<span class="badge badge-red" title="Under 2 weeks of supply">Low</span>';
-  } else if (weeks !== null && weeks < 4) {
+    badge = `<span class="badge badge-red" title="Under ${STOCK_LOW_WEEKS} weeks of supply">Low</span>`;
+  } else if (weeks !== null && weeks < STOCK_SHORT_WEEKS) {
     key = 'Short';
-    badge = '<span class="badge badge-yellow" title="Between 2 and 4 weeks of supply">Short</span>';
+    badge = `<span class="badge badge-yellow" title="Between ${STOCK_LOW_WEEKS} and ${STOCK_SHORT_WEEKS} weeks of supply">Short</span>`;
   } else {
     key = 'OK';
     badge = '<span class="badge badge-green">OK</span>';
   }
   const weeksColor = weeks === null ? 'color:var(--muted)'
-    : weeks < 2 ? 'color:var(--red);font-weight:600'
-    : weeks < 4 ? 'color:var(--yellow);font-weight:600'
+    : weeks < STOCK_LOW_WEEKS ? 'color:var(--red);font-weight:600'
+    : weeks < STOCK_SHORT_WEEKS ? 'color:var(--yellow);font-weight:600'
     : '';
   return { key, badge, weeks, weeksColor, qty, weekly };
 }
@@ -757,8 +763,9 @@ async function _loadInventory(soft) {
     const caseSize = caseSizes.size === 1 ? [...caseSizes][0] : null;
     const weeklyTotal = g.warehouses.reduce(
       (s, w) => s + w.items.reduce((a, i) => a + (i.weekly_usage || 0), 0), 0);
-    const shortCount = g.warehouses.reduce(
-      (s, w) => s + w.items.filter(i => (i.weekly_usage || 0) > 0 && (i.quantity / i.weekly_usage) < 4).length, 0);
+    const _cnt = (items, keys) => items.filter(i => keys.includes(invStatusInfo(i).key)).length;
+    const lowCount = g.warehouses.reduce((s, w) => s + _cnt(w.items, ['OUT', 'Low']), 0);
+    const shortCount = g.warehouses.reduce((s, w) => s + _cnt(w.items, ['Short']), 0);
 
     return `
     <div class="card">
@@ -769,14 +776,15 @@ async function _loadInventory(soft) {
           ${caseCost !== null ? ` &middot; case $${caseCost.toFixed(2)}${caseSize ? '/' + caseSize : ''}` : ''}
           &middot; ${weeklyTotal.toFixed(0)}/wk
           ${(g.total_on_order || 0) > 0 ? ` &middot; <span style="color:var(--accent)">${g.total_on_order.toFixed(0)} on order</span>` : ''}
-          ${shortCount > 0 ? ` &middot; <span style="color:var(--red)">${shortCount} under 4 wk</span>` : ''}
-          ${g.low_stock_count > 0 ? ` &middot; <span style="color:var(--yellow)">${g.low_stock_count} low</span>` : ''}
+          ${lowCount > 0 ? ` &middot; <span style="color:var(--red)">${lowCount} low/out (&lt;${STOCK_LOW_WEEKS} wk)</span>` : ''}
+          ${shortCount > 0 ? ` &middot; <span style="color:var(--yellow)">${shortCount} short (&lt;${STOCK_SHORT_WEEKS} wk)</span>` : ''}
         </span>
       </div>
       <div style="padding:0 4px 8px">
         ${g.warehouses.map(w => {
           const whWeekly = w.items.reduce((a, i) => a + (i.weekly_usage || 0), 0);
-          const whShort = w.items.filter(i => (i.weekly_usage || 0) > 0 && (i.quantity / i.weekly_usage) < 4).length;
+          const whLow = _cnt(w.items, ['OUT', 'Low']);
+          const whShort = _cnt(w.items, ['Short']);
           const whFresh = renderWarehouseFreshness(w.last_count_at) + renderWarehouseCountGaps(w.items)
                         + renderWarehouseInsightChips(w.warehouse);
           return `
@@ -789,8 +797,8 @@ async function _loadInventory(soft) {
               <div style="color:var(--muted);font-size:12px">
                 ${w.item_count} SKU(s) &middot; ${w.total_quantity.toFixed(0)} units &middot; $${w.total_value.toFixed(2)}
                 &middot; ${whWeekly.toFixed(0)}/wk
-                ${whShort > 0 ? ` &middot; <span style="color:var(--red)">${whShort} under 4 wk</span>` : ''}
-                ${w.low_stock_count > 0 ? ` &middot; <span style="color:var(--yellow)">${w.low_stock_count} low</span>` : ''}
+                ${whLow > 0 ? ` &middot; <span style="color:var(--red)">${whLow} low/out</span>` : ''}
+                ${whShort > 0 ? ` &middot; <span style="color:var(--yellow)">${whShort} short</span>` : ''}
               </div>
             </div>
             <table class="inv-table inv-main">

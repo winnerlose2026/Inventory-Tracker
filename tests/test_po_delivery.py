@@ -341,7 +341,7 @@ def _routes(monkeypatch, inv, tracking, ledger_status="in_transit", synced=None,
 
     drafts = {}
 
-    def create(sender, reply_to):
+    def create(sender, reply_to, internet_message_id="", conversation_id=""):
         draft_id = f"draft-{len(drafts) + 1}"
         drafts[draft_id] = {"from": sender, "reply_to": reply_to}
         return draft_id
@@ -689,3 +689,168 @@ def test_no_second_ask_after_lineage_answered_the_first(monkeypatch):
     for h in (21, 49):
         out, _ = run("Both shows delivered today", h=h)
         assert out["sent"] == 1, h
+
+
+def test_create_reply_retries_with_a_fresh_id_after_a_400(monkeypatch):
+    """12/14: createReply 400'd on a stored Graph id for 4 days. The message
+    is found again by internetMessageId and the reply retried."""
+    import io
+    import json as _j
+    import urllib.error
+    import blueprints.delivery as B
+    calls = []
+
+    def call(method, url, data=None):
+        calls.append((method, url))
+        if method == "POST" and "/old-id/createReply" in url:
+            raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(
+                b'{"error":{"code":"ErrorInvalidIdMalformed","message":"Id is malformed."}}'))
+        if method == "GET":
+            return _j.dumps({"value": [{"id": "new-id", "isDraft": False}]})
+        return _j.dumps({"id": "draft-1"})
+    monkeypatch.setattr(B, "_graph_call", lambda sender: (call, "https://g/users/jd/messages"))
+    assert B._create_reply("jd@hhbagels.com", "old-id", "<m@x>") == "draft-1"
+    assert any("/new-id/createReply" in u for _, u in calls)
+
+
+def test_create_reply_400_without_a_match_says_why(monkeypatch):
+    import io
+    import urllib.error
+    import pytest
+    import blueprints.delivery as B
+
+    def call(method, url, data=None):
+        if method == "GET":
+            return '{"value": []}'
+        raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(
+            b'{"error":{"code":"ErrorInvalidIdMalformed","message":"Id is malformed."}}'))
+    monkeypatch.setattr(B, "_graph_call", lambda sender: (call, "https://g/users/jd/messages"))
+    with pytest.raises(RuntimeError, match="ErrorInvalidIdMalformed"):
+        B._create_reply("jd@hhbagels.com", "old-id", "<m@x>")
+
+
+def test_a_lineage_reply_with_no_words_holds_what_was_asked():
+    """12/11 Belinda answered JD's 2897175G appointment question with only a
+    screenshot; on 12/14 the server was about to ask again."""
+    from datetime import datetime, timezone
+    from integrations.po_delivery import quiet_pos, no_words, UNREAD_REPLY_PREFIX
+    ask = {"from": "jd@hhbagels.com", "sent": "2026-12-11T16:41:00+00:00",
+           "text": "Checking in on PO 2897175G. Can you send the appointment?"}
+    sent = datetime(2026, 12, 11, 16, 51, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 14, 21, 0, tzinfo=timezone.utc)
+    pic = {"from": "bmorris@onelineage.com", "sent": sent.isoformat(),
+           "text": "Belinda Morris\nLogistics Specialist, Senior\n46500 Humboldt Dr.\n,\nNovi\n"
+                   "m: +1 (248) 6574856\nonelineage.com | Nasdaq: LINE"}
+    assert no_words(pic)
+    q = quiet_pos([ask, pic], ["2897175G", "2842504C"], now)
+    assert set(q) == {"2897175G"} and q["2897175G"].startswith(UNREAD_REPLY_PREFIX)
+    # a short reply that names a PO has words: the old rules apply
+    assert not no_words(dict(pic, text="1266050 ok\nBelinda Morris"))
+    assert not no_words(dict(pic, text="No\nBelinda Morris"))     # a typed answer
+    # past two business days the hold ends
+    assert "2897175G" not in quiet_pos([ask, pic], ["2897175G"],
+                                       datetime(2026, 12, 16, 19, 0, tzinfo=timezone.utc))
+
+
+def test_a_lineage_invoice_confirms_the_po_delivered(monkeypatch):
+    """JD 12/14: a Lineage freight invoice means the PO was delivered."""
+    import blueprints.delivery as B
+    rec_sched, _, _ = D.apply_event(None, _requested(), NOW)
+    rec_sched, _, err = D.apply_event(rec_sched, SCHEDULED_1015, NOW)
+    assert not err
+    store = {"tracking": {"393072B2": rec_sched}}
+    monkeypatch.setattr(it, "load_po_delivery", lambda: store["tracking"])
+    monkeypatch.setattr(it, "save_po_delivery", lambda d: store.update(tracking=d))
+    monkeypatch.setattr(B, "_ledger_by_po", lambda: {"393072B2": {"status": "in_transit"}})
+    monkeypatch.setattr(B, "_now", lambda: NOW + timedelta(days=10))
+    monkeypatch.setattr(B, "_apply_to_inventory", lambda k, r: {})
+    invs = [{"invoice_number": "7012345678", "invoice_date": "2026-10-23",
+             "po_numbers": ["393072B2"]}]
+    out = B.apply_invoice_deliveries(invs)
+    assert [c["po_number"] for c in out["confirmed"]] == ["393072B2"]
+    rec = store["tracking"]["393072B2"]
+    assert rec["status"] == "delivered" and rec["delivered_at"].startswith("2026-10-19")
+    assert rec["delivery_final"] and "invoice" in rec["delivery_confirmed_by"]
+    # idempotent
+    assert B.apply_invoice_deliveries(invs)["confirmed"] == []
+
+
+def test_an_invoice_never_releases_ahead_of_the_appointment(monkeypatch):
+    import blueprints.delivery as B
+    rec, _, _ = D.apply_event(None, _requested(), NOW)
+    rec, _, err = D.apply_event(rec, SCHEDULED_1015, NOW)
+    assert not err
+    store = {"tracking": {"393072B2": rec}}
+    monkeypatch.setattr(it, "load_po_delivery", lambda: store["tracking"])
+    monkeypatch.setattr(it, "save_po_delivery", lambda d: store.update(tracking=d))
+    monkeypatch.setattr(it, "load_po_delivery_threads", lambda: {})
+    monkeypatch.setattr(B, "_ledger_by_po", lambda: {"393072B2": {"status": "arrived"}})
+    monkeypatch.setattr(B, "_apply_to_inventory", lambda k, r: {})
+    invs = [{"invoice_number": "7", "invoice_date": NOW.date().isoformat(),
+             "po_numbers": ["393072B2"]}]
+    monkeypatch.setattr(B, "_now", lambda: NOW)          # appointment 10/19 still ahead
+    out = B.apply_invoice_deliveries(invs)
+    assert out["confirmed"] == [] and "ahead" in out["skipped"][0]["reason"]
+    monkeypatch.setattr(B, "_now", lambda: NOW + timedelta(days=10))
+    out = B.apply_invoice_deliveries(invs)              # ledger already arrived: still confirmed
+    assert [c["po_number"] for c in out["confirmed"]] == ["393072B2"]
+
+
+def test_only_lineages_billing_sender_counts_as_an_invoice():
+    assert D.is_lineage_invoice("noreply@tms.blujaysolutions.net")
+    assert not D.is_lineage_invoice("alerts@othercarrier.blujaysolutions.net")
+
+
+def test_an_invoice_keeps_the_arrival_date_of_an_arrived_po(monkeypatch):
+    import blueprints.delivery as B
+    rec, _, _ = D.apply_event(None, _requested(), NOW)
+    store = {"tracking": {"393072B2": rec}}
+    monkeypatch.setattr(it, "load_po_delivery", lambda: store["tracking"])
+    monkeypatch.setattr(it, "save_po_delivery", lambda d: store.update(tracking=d))
+    monkeypatch.setattr(it, "load_po_delivery_threads", lambda: {})
+    monkeypatch.setattr(B, "_ledger_by_po", lambda: {"393072B2": {
+        "status": "arrived", "arrival_date": "2026-10-20T00:00:00"}})
+    monkeypatch.setattr(B, "_apply_to_inventory", lambda k, r: {})
+    monkeypatch.setattr(B, "_now", lambda: NOW + timedelta(days=10))
+    out = B.apply_invoice_deliveries([{"invoice_number": "7", "invoice_date": "2026-10-30",
+                                        "po_numbers": ["393072B2"]}])
+    assert [c["delivered_at"] for c in out["confirmed"]] == ["2026-10-20"]
+    assert store["tracking"]["393072B2"]["delivered_at"].startswith("2026-10-20")
+
+
+def test_create_reply_falls_back_to_another_message_in_the_thread(monkeypatch):
+    """12/14: ErrorInvalidReferenceItem on the thread's newest message (not
+    one Outlook can reply to); the next real message in the thread is used."""
+    import io
+    import json as _j
+    import urllib.error
+    import blueprints.delivery as B
+    tried = []
+
+    def call(method, url, data=None):
+        if method == "GET" and "internetMessageId" in url:
+            return '{"value": []}'
+        if method == "GET":
+            return _j.dumps({"value": [
+                {"id": "bad", "receivedDateTime": "2026-12-11T18:38:00Z"},
+                {"id": "receipt", "subject": "Read: Quote", "receivedDateTime": "2026-12-12T00:00:00Z"},
+                {"id": "good", "receivedDateTime": "2026-12-11T18:18:00Z"}]})
+        tried.append(url)
+        if "/bad/" in url:
+            raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(
+                b'{"error":{"code":"ErrorInvalidReferenceItem","message":"no"}}'))
+        return _j.dumps({"id": "draft-9"})
+    monkeypatch.setattr(B, "_graph_call", lambda sender: (call, "https://g/users/jd/messages"))
+    assert B._create_reply("jd@hhbagels.com", "bad", "<m@x>", "conv1") == "draft-9"
+    assert any("/good/createReply" in u for u in tried)
+    assert not any("/receipt/" in u for u in tried)
+
+
+def test_a_signature_with_zero_width_spaces_still_reads_as_no_words():
+    from integrations.po_delivery import no_words
+    sig = ("Belinda Morris  ​​​​\nLogistics Specialist, Senior\n"
+           "46500 Humboldt Dr.\n,\nNovi\n,\nMI\n48377   ,       United States\n"
+           "m: +1 (248) 6574856\nonelineage.com   | Nasdaq: LINE\n"
+           "The information contained in this message is confidential.")
+    assert no_words({"text": sig})
+    assert not no_words({"text": "No\nBelinda Morris​"})

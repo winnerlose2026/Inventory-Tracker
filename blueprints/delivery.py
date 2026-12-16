@@ -24,6 +24,7 @@ Rules live in integrations/po_delivery.py; the rollover hold in
 inventory_tracker._delivery_gate.
 """
 import json
+import re
 import os
 import urllib.parse
 from datetime import datetime, timedelta, timezone
@@ -410,6 +411,17 @@ def api_delivery_sync_threads():
             cache_threads = {}
             threads, registered, not_in_tracker = [], [], []
             untracked, requested_arrived = {}, {}
+            # POs a person marked Arrived on the Pending POs tab: that IS the
+            # confirmation the "never confirmed delivered" warning asks for
+            # (JD 12/14), so they are not re-flagged.
+            try:
+                from inventory_tracker import load_status_overrides
+                _ov = load_status_overrides() or {}
+            except Exception:  # noqa: BLE001
+                _ov = {}
+            hand_arrived = {k for k, v in _ov.items()
+                            if str((v.get("status") if isinstance(v, dict) else v) or "")
+                            .lower() == "arrived"}
             for conv, ms in convs.items():
                 ms.sort(key=lambda m: m["sent"])
                 for m in ms:
@@ -441,6 +453,7 @@ def api_delivery_sync_threads():
                 cache_threads[conv] = {
                     "conversation_id": conv, "subject": ms[0]["subject"],
                     "reply_to_graph_id": (jd_copy or {}).get("graph_id", ""),
+                    "reply_to_message_id": (jd_copy or {}).get("message_id", ""),
                     "reply_subject": (jd_copy or ms[-1])["subject"],
                     "last_sent": ms[-1]["sent"], "last_from": ms[-1]["from"],
                     "po_numbers": req_pos + _named_tracked_pos(ms, tracking, req_pos, ledger),
@@ -463,7 +476,7 @@ def api_delivery_sync_threads():
                         # already says arrived: it rolled in on a date, or a
                         # count absorbed it, with no delivery on record.
                         if ((trk is None or trk.get("status") in ("requested", "scheduled"))
-                                and lr is not None
+                                and lr is not None and key not in hand_arrived
                                 and (lr.get("status") or "") == "arrived"):
                             requested_arrived[key] = {
                                 **_seen, "arrival_date": lr.get("arrival_date") or "",
@@ -501,6 +514,8 @@ def api_delivery_sync_threads():
                 threads.append({
                     "conversation_id": conv, "subject": ms[0]["subject"],
                     "reply_to_graph_id": reply_to["graph_id"],
+                    "reply_to_message_id": reply_to.get("message_id", ""),
+                    "reply_to_mailbox": reply_to.get("mailbox", ""),
                     "reply_subject": reply_to["subject"],
                     "open_pos": open_pos,
                     "messages": [{**{k: m[k] for k in ("message_id", "sent", "from",
@@ -1063,6 +1078,99 @@ def _apply_events(events: list, limited: bool = False, dry_run: bool = False,
     return out
 
 
+def apply_invoice_deliveries(invoices: "list | None" = None, dry_run: bool = False) -> dict:
+    """A Lineage freight invoice means the PO was delivered (JD 12/14). For
+    every invoiced PO the tracker still holds as not delivered: confirm it --
+    dated to its passed delivery appointment when there is one (on or before
+    the invoice date), else to the invoice date, flagged estimated (the
+    latest it can have arrived; JD 11/12 "marked as arrived" matters more
+    than the exact day, which a later message can correct). Idempotent."""
+    from inventory_tracker import (data_lock, load_freight_invoices,
+                                   load_po_delivery, load_po_delivery_threads,
+                                   save_po_delivery)
+    from integrations.po_delivery import (LINEAGE_INVOICE_SENDER, apply_event,
+                                          awaiting_final, norm_po, parse_dt)
+    results, touched = [], []
+    with data_lock():
+        if invoices is None:
+            invoices = load_freight_invoices() or []
+        tracking = load_po_delivery()
+        ledger = _ledger_by_po()
+        cache = load_po_delivery_threads() or {}
+        now = _now()
+        for invc in invoices:
+            if not isinstance(invc, dict):
+                continue
+            ino = str(invc.get("invoice_number") or "").strip()
+            idate = str(invc.get("invoice_date") or "").strip()[:10]
+            idt = parse_dt(idate) if idate else None
+            pos = list(invc.get("po_numbers") or []) or (
+                [invc["po_number"]] if invc.get("po_number") else [])
+            for po in pos:
+                key = norm_po(po)
+                rec, lr = tracking.get(key), ledger.get(key)
+                if not key or (rec is None and lr is None):
+                    continue
+                # A final delivery stands; a carrier's provisional one is
+                # finalized by the invoice. A ledger-arrived PO is confirmed
+                # too (no stock moves -- it has no rows left on order), which
+                # ends its "never confirmed delivered" warning.
+                if (rec or {}).get("status") == "delivered" and not awaiting_final(rec):
+                    continue
+                if str((lr or {}).get("status") or "") in ("cancelled", "canceled"):
+                    continue
+                # One truck's invoice must not release a split PO whole.
+                if _split_unconfirmed(key, cache):
+                    results.append({"po_number": po, "invoice": ino, "applied": False,
+                                    "reason": "split delivery: other truck(s) unconfirmed"})
+                    continue
+                appt = parse_dt((rec or {}).get("delivery_appt") or "")
+                if appt is not None and appt > now:
+                    # The tracker expects the truck later: an early invoice
+                    # never moves stock in ahead of the appointment.
+                    results.append({"po_number": po, "invoice": ino, "applied": False,
+                                    "reason": "delivery appointment still ahead"})
+                    continue
+                ledger_arr = str((lr or {}).get("arrival_date") or "")[:10]
+                if (rec or {}).get("status") == "delivered" and awaiting_final(rec):
+                    # A carrier already gave the date: the invoice finalizes
+                    # it without moving it (an estimated event keeps the date).
+                    at, est = str(rec.get("delivered_at") or idate)[:10], True
+                elif str((lr or {}).get("status") or "") == "arrived" and ledger_arr:
+                    # Already arrived on the books: confirm on that day, so
+                    # the Pending / Arrived date the operator sees stays put.
+                    at, est = ledger_arr, True
+                elif appt is not None and (idt is None or appt.date() <= idt.date()):
+                    at, est = str(rec["delivery_appt"])[:10], False
+                elif idt is not None and idt <= now:
+                    at, est = idate, True
+                else:
+                    continue
+                ev = {"po_number": po, "event": "delivered", "delivered_at": at,
+                      "date_estimated": est, "time_known": False, "source": "lineage-invoice",
+                      "evidence": {"message_id": str(invc.get("source_message_id") or f"invoice:{ino}"),
+                                   "sender": LINEAGE_INVOICE_SENDER, "sent": idate,
+                                   "quote": "Lineage billed the freight invoice for this shipment"}}
+                new, change, err = apply_event(rec, ev, now)
+                if err or change is None:
+                    results.append({"po_number": po, "invoice": ino, "applied": False,
+                                    "reason": err or "no change"})
+                    continue
+                tracking[key] = new
+                touched.append(key)
+                results.append({"po_number": po, "invoice": ino, "applied": True,
+                                "delivered_at": at, "date_estimated": est})
+        if touched and not dry_run:
+            save_po_delivery(tracking)
+            for key in dict.fromkeys(touched):
+                try:
+                    _apply_to_inventory(key, tracking[key])
+                except Exception as exc:  # noqa: BLE001
+                    _log_exc(exc, "invoice delivery -> inventory")
+    return {"dry_run": dry_run, "confirmed": [r for r in results if r["applied"]],
+            "skipped": [r for r in results if not r["applied"]]}
+
+
 def _server_confirmations(tracking: dict, ledger: dict, cache: dict, now) -> list:
     """Delivery events the server can read off the synced threads by itself:
     one per held PO, from the oldest plain confirmation (Lineage or the DC,
@@ -1520,11 +1628,94 @@ def _graph_call(sender: str):
     return call, f"{GRAPH_BASE}/users/{urllib.parse.quote(sender)}/messages"
 
 
-def _create_reply(sender: str, reply_to_graph_id: str) -> str:
-    """createReply on the thread's latest message; returns the draft id."""
+def _graph_error_text(exc) -> str:
+    """Graph's own error code + message from an HTTPError body ('' if none)."""
+    try:
+        body = exc.read().decode("utf-8", "replace")  # type: ignore[attr-defined]
+        err = (json.loads(body) or {}).get("error") or {}
+        return ("%s: %s" % (err.get("code") or "", err.get("message") or "")).strip(": ")[:300]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _resolve_graph_id(sender: str, internet_message_id: str) -> str:
+    """The CURRENT Graph id of a message in ``sender``'s mailbox, found by its
+    permanent internetMessageId. Graph ids change when a message is moved
+    between folders (Inbox rules, archiving), so a stored id can go stale."""
+    if not internet_message_id:
+        return ""
+    call, box = _graph_call(sender)
+    flt = urllib.parse.quote("internetMessageId eq '%s'" % internet_message_id.replace("'", "''"))
+    res = json.loads(call("GET", f"{box}?$filter={flt}&$select=id,isDraft,parentFolderId&$top=5") or "{}")
+    for m in res.get("value") or []:
+        if not m.get("isDraft") and m.get("id"):
+            return m["id"]
+    return ""
+
+
+_NOT_REPLYABLE = re.compile(r"^\s*(read:|automatic reply|undeliverable|recall:|accepted:|declined:|tentative:)",
+                            re.IGNORECASE)
+
+
+def _conversation_candidates(sender: str, conversation_id: str, skip: set) -> list:
+    """Graph ids of the other messages in ``sender``'s copy of the thread
+    that can take a reply, newest first (drafts, read receipts, auto-replies,
+    recalls and meeting responses left out)."""
+    if not conversation_id:
+        return []
+    call, box = _graph_call(sender)
+    flt = urllib.parse.quote("conversationId eq '%s'" % conversation_id.replace("'", "''"))
+    res = json.loads(call("GET", f"{box}?$filter={flt}&$select=id,isDraft,subject,"
+                                 "receivedDateTime&$top=50") or "{}")
+    rows = [m for m in res.get("value") or []
+            if m.get("id") and m["id"] not in skip and not m.get("isDraft")
+            and not _NOT_REPLYABLE.match(m.get("subject") or "")]
+    rows.sort(key=lambda m: m.get("receivedDateTime") or "", reverse=True)
+    return [m["id"] for m in rows]
+
+
+def _create_reply(sender: str, reply_to_graph_id: str, internet_message_id: str = "",
+                  conversation_id: str = "") -> str:
+    """createReply on the thread's latest message; returns the draft id.
+
+    12/14: three Lineage follow-ups failed 4 days running with a bare
+    "HTTP 400" on createReply. On a 400/404 the message is looked up again by
+    its internetMessageId and the reply retried once; Graph's own error text
+    goes into the raised error so the next failure says why."""
+    import urllib.error
     call, box = _graph_call(sender)
     uq = urllib.parse.quote
-    draft = json.loads(call("POST", f"{box}/{uq(reply_to_graph_id)}/createReply") or "{}")
+    try:
+        raw = call("POST", f"{box}/{uq(reply_to_graph_id)}/createReply")
+    except urllib.error.HTTPError as exc:
+        why = _graph_error_text(exc)
+        if exc.code not in (400, 404):
+            raise RuntimeError(f"HTTP {exc.code} {why}".strip()) from exc
+        tried = {reply_to_graph_id}
+        candidates = []
+        fresh = _resolve_graph_id(sender, internet_message_id)
+        if fresh and fresh not in tried:
+            candidates.append(fresh)
+        # 12/14: "ErrorInvalidReferenceItem -- the reference item does not
+        # support the requested operation": the newest message in the thread
+        # was not one Outlook can reply to. Fall back to the thread's newest
+        # message that is.
+        try:
+            candidates += [c for c in _conversation_candidates(
+                sender, conversation_id, tried | set(candidates))]
+        except Exception as exc2:  # noqa: BLE001
+            _log_exc(exc2, "createReply: list thread")
+        raw, last = None, why
+        for cand in candidates[:3]:
+            try:
+                raw = call("POST", f"{box}/{uq(cand)}/createReply")
+                break
+            except urllib.error.HTTPError as exc3:
+                last = _graph_error_text(exc3) or f"HTTP {exc3.code}"
+        if raw is None:
+            raise RuntimeError(f"HTTP {exc.code} {why} (no other message in the thread "
+                               f"could take a reply; last: {last})".strip()) from exc
+    draft = json.loads(raw or "{}")
     draft_id = draft.get("id")
     if not draft_id:
         raise RuntimeError("createReply returned no draft id")
@@ -1636,6 +1827,24 @@ def api_delivery_send_followups():
             by_conv.setdefault(m.get("conversation_id") or "", []).append(m)
         quiet_by_conv = {c: quiet_pos(by_conv.get(c, []), t.get("po_numbers") or [], now)
                          for c, t in threads.items()}
+        # A Lineage reply with no words (a screenshot) holds its POs; a person
+        # has to read it, so say so where JD looks (12/14, 2897175G).
+        if not dry_run:
+            try:
+                from core import feed_health
+                from integrations.po_delivery import UNREAD_REPLY_PREFIX
+                unread = sorted({f"{p}: {why[len(UNREAD_REPLY_PREFIX):]}"
+                                 for q in quiet_by_conv.values() for p, why in q.items()
+                                 if why.startswith(UNREAD_REPLY_PREFIX)})
+                if unread:
+                    feed_health.raise_issue(
+                        "lineage-unread-reply",
+                        "Lineage answered with a picture the tracker can't read -- "
+                        "open it and record the date: " + "; ".join(unread)[:600], "warn")
+                else:
+                    feed_health.clear_issue("lineage-unread-reply")
+            except Exception as exc:  # noqa: BLE001
+                _log_exc(exc, "lineage unread-reply issue")
 
         groups, no_thread, held_by_conv = {}, [], {}
         for key, rec in tracking.items():
@@ -1765,7 +1974,9 @@ def api_delivery_send_followups():
             keys = [i["key"] for i in items]
             # 2) createReply. Nothing exists yet if it fails: drop the claim.
             try:
-                draft_id = _create_reply(FOLLOWUP_FROM, th["reply_to_graph_id"])
+                draft_id = _create_reply(FOLLOWUP_FROM, th["reply_to_graph_id"],
+                                         th.get("reply_to_message_id") or "",
+                                         th.get("conversation_id") or conv)
             except Exception as exc:  # noqa: BLE001
                 _set_chase_state(keys, claim, drop=True)
                 out["error"] = _safe_err(exc, "graph createReply")
