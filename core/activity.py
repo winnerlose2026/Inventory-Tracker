@@ -262,8 +262,11 @@ def _safe_actor(actor: str) -> str:
     # Keep only known labels in clear text; hash everything else so untrusted
     # or credential-derived actor values are never persisted raw (CodeQL
     # py/clear-text-storage-sensitive-data, alert 106).
-    if s in _STATIC_ACTORS:
-        return s
+    # Return the constant label, never `s` itself: a membership test does not
+    # clear `s` for CodeQL, and the incoming value can carry a token name.
+    for label in _STATIC_ACTORS:
+        if label == s:
+            return label
     # Signed-in users stay readable: return the spelling from the configured
     # INVENTORY_USERNAMES list, never the incoming value itself.
     for name in _configured_usernames():
