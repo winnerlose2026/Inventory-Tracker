@@ -158,14 +158,20 @@ def test_activity_log_names_the_token(client, monkeypatch):
     assert "nightly-scan" not in actor
 
 
-def test_safe_actor_hashes_tokens_and_keeps_users():
+def test_safe_actor_hashes_tokens_and_keeps_users(monkeypatch):
+    monkeypatch.setenv("INVENTORY_USERNAMES", "alice,JD")
     from core import activity
     a = activity._safe_actor("token:abc")
     assert a == activity._safe_actor("token:abc")
     assert a != activity._safe_actor("token:abd")
     assert "abc" not in a
     assert activity._safe_actor("alice") == "alice"
+    assert activity._safe_actor("JD") == "JD"
+    assert activity._safe_actor("API token") == "API token"
     assert activity._safe_actor("") == ""
+    # anything that is neither a known label nor a configured user is hashed
+    other = activity._safe_actor("mallory")
+    assert other.startswith("actor#") and "mallory" not in other
 
 
 # --- admin gate -----------------------------------------------------------
