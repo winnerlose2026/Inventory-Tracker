@@ -4,6 +4,22 @@ All notable changes to the H&H Bagels Inventory Tracker. Versions follow
 [semantic versioning](https://semver.org/); the current version is in `VERSION`
 and is reported live at `/healthz`.
 
+## [1.5.0] — 2026-12-23
+
+### Added
+- **Weekly Usage tab**: our own usage per SKU and DC from counts and
+  deliveries (weekly and a 4-week average) next to the reps' figures, with
+  flags for gaps, spikes and old rep figures, and a holiday-spike table.
+  Comparison only: no plan, burn or order changes.
+- **Lots & quality** in the Production Log: every lot with where it went,
+  quality checks (the old spreadsheet's fields), issues, holds, and an import
+  of the spreadsheet.
+- **Permanent count history** (`count_history.json`): counts used to drop off
+  with the 5,000-row audit trail after about 15 weeks.
+
+### Changed
+- The Daily Production tab is now **Production Log**.
+
 ## [1.4.0] — 2026-12-01
 
 ### Added

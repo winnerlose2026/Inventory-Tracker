@@ -795,6 +795,7 @@ def save_usage(usage: list, *, allow_shrink: bool = False):
 # Daily production sheets — separate from inventory because they are a
 # log of what was BAKED for a given PO, not a state of on-hand stock.
 PRODUCTION_FILE = DATA_DIR / "production.json"
+QC_LOG_FILE = DATA_DIR / "qc_log.json"          # integrations/quality_log.py
 
 
 def load_production() -> list:
@@ -1024,7 +1025,79 @@ def append_inventory_audit(entries: list, *, cap: int = 5000):
     merged = entries + existing
     if len(merged) > cap:
         merged = merged[:cap]
+    # Copy the counts out before the cap can drop them (see COUNT_HISTORY_FILE).
+    try:
+        with data_lock():
+            hist = load_count_history()
+            add_count_history(entries if hist["rows"] else entries + existing)
+    except Exception as exc:  # noqa: BLE001 -- the audit row must still be saved
+        from core.util import note_audit_failure
+        note_audit_failure("count-history", exc)
     _write_json(INVENTORY_AUDIT_FILE, merged)
+
+
+# The audit trail above is a rolling 5,000 rows (about 15 weeks), so the
+# week-over-week counts our own usage is built from used to fall off the end.
+# Every on-hand count is also kept here, for good:
+#   {"rows": {sku name (lower): [[ts, counted, on-hand before], ...]},
+#    "count_usage_since": {warehouse: first ts its weekly_usage came from
+#                          our counts instead of the rep}}
+COUNT_HISTORY_FILE = DATA_DIR / "count_history.json"
+
+
+def load_count_history() -> dict:
+    h = _read_json(COUNT_HISTORY_FILE, {})
+    h = h if isinstance(h, dict) else {}
+    return {"rows": h.get("rows") or {},
+            "count_usage_since": h.get("count_usage_since") or {}}
+
+
+def merge_count_rows(hist: dict, entries: list) -> int:
+    """Fold audit-trail rows into ``hist`` in place; returns how many counts
+    were new. The same row twice (same SKU and timestamp) is kept once."""
+    added, touched = 0, {}
+    for e in entries or []:
+        if not isinstance(e, dict):
+            continue
+        ts, kind = str(e.get("ts") or ""), e.get("event_type")
+        if not ts:
+            continue
+        if kind == "weekly_usage" and e.get("source") == "count-usage":
+            wh, since = e.get("warehouse") or "", hist["count_usage_since"]
+            if wh and (wh not in since or ts < since[wh]):
+                since[wh] = ts
+            continue
+        name = str(e.get("name") or "").strip().lower()
+        if kind != "on_hand" or not name:
+            continue
+        try:
+            new = round(float(e.get("new_quantity")), 2)
+        except (TypeError, ValueError):
+            continue
+        try:
+            before = round(float(e.get("old_quantity")), 2)
+        except (TypeError, ValueError):
+            before = None
+        rows = hist["rows"].setdefault(name, [])
+        seen = touched.setdefault(name, {r[0] for r in rows})
+        if ts in seen:
+            continue
+        seen.add(ts)
+        rows.append([ts, new, before])
+        added += 1
+    for name in touched:
+        hist["rows"][name].sort(key=lambda r: r[0])
+    return added
+
+
+def add_count_history(entries: list) -> int:
+    """Append counts to the permanent history (call inside data_lock)."""
+    hist = load_count_history()
+    before = dict(hist["count_usage_since"])
+    added = merge_count_rows(hist, entries)
+    if added or before != hist["count_usage_since"]:
+        _write_json(COUNT_HISTORY_FILE, hist)
+    return added
 
 
 def reconcile_po_list(expected: list, present_set: set) -> tuple:
