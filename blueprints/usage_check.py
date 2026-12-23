@@ -1,4 +1,4 @@
-"""Weekly Usage tab: our count-derived usage next to the reps' figures
+"""Our count-derived usage beside the reps' on the Inventory tab
 (integrations/own_usage.py). Read-only, bar the one import of older counts."""
 from __future__ import annotations
 
@@ -14,30 +14,26 @@ from core.util import business_now, with_data_lock
 usage_check_bp = Blueprint("usage_check", __name__)
 
 
-@usage_check_bp.route("/api/usage/own-weekly")
-def api_usage_own_weekly():
-    """?weeks=4..26 (default 12)."""
+@usage_check_bp.route("/api/usage/own")
+def api_usage_own():
+    """{"items": {item_key: comparison}} for the Inventory tab."""
     try:
         from inventory_tracker import (load_count_history, load_inventory,
                                        load_inventory_audit, load_usage, merge_count_rows)
-        from integrations.own_usage import build_report
-        try:
-            weeks = max(4, min(26, int(request.args.get("weeks", 12))))
-        except (TypeError, ValueError):
-            weeks = 12
+        from integrations.own_usage import compare
         now = business_now()
-        sig = (now.date().isoformat(), weeks) + _data_sig(
+        sig = (now.date().isoformat(),) + _data_sig(
             "inventory.json", "usage.json", "inventory_audit.json", "count_history.json")
-        hit = _AGG_CACHE.get("own-weekly-usage")
+        hit = _AGG_CACHE.get("own-usage")
         if hit and hit[0] == sig:
             return jsonify(hit[1])
         hist = copy.deepcopy(load_count_history())
         merge_count_rows(hist, load_inventory_audit(0))
-        out = {"ok": True, **build_report(load_inventory(), load_usage(), hist, now, weeks)}
-        _AGG_CACHE["own-weekly-usage"] = (sig, out)
+        out = {"ok": True, "items": compare(load_inventory(), load_usage(), hist, now)}
+        _AGG_CACHE["own-usage"] = (sig, out)
         return jsonify(out)
     except Exception as exc:  # noqa: BLE001
-        _log_exc(exc, "own weekly usage")
+        _log_exc(exc, "own usage")
         return jsonify({"ok": False, "error": "internal error"}), 500
 
 

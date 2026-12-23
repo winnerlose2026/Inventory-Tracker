@@ -4,6 +4,14 @@ All notable changes to the H&H Bagels Inventory Tracker. Versions follow
 [semantic versioning](https://semver.org/); the current version is in `VERSION`
 and is reported live at `/healthz`.
 
+## [1.5.1] — 2026-12-23
+
+### Changed
+- Our own usage moved from the Weekly Usage tab to an **Our Usage** column
+  beside **Rep Usage** on the Inventory tab, red only when the rep is off by
+  half or more. The Weekly Usage tab and `/api/usage/own-weekly` are gone;
+  the column reads `/api/usage/own`.
+
 ## [1.5.0] — 2026-12-23
 
 ### Added

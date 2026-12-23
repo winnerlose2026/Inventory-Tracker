@@ -112,7 +112,7 @@
 /api/traceability/search GET
 /api/usage GET
 /api/usage/cheney-crosscheck GET
-/api/usage/own-weekly GET
+/api/usage/own GET
 /api/usage/reverse POST
 /api/use POST
 /api/warehouses GET

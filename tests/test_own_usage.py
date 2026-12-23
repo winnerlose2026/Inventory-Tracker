@@ -3,7 +3,7 @@ and the permanent count history it reads (inventory_tracker.COUNT_HISTORY_FILE).
 from datetime import date, datetime, timedelta
 
 import inventory_tracker as it
-from integrations.own_usage import (build_report, count_points, daily_rates, holidays,
+from integrations.own_usage import (compare, count_points, daily_rates, holidays,
                                     usage_windows)
 
 KEY = "plain bagel 4oz [usf - manassas]"
@@ -58,52 +58,34 @@ def test_rereads_of_one_report_are_one_count():
     assert [p[2] for p in count_points(rows)] == [80, 70]
 
 
-def test_report_compares_the_four_week_average_with_the_rep():
-    # 10 cs a week by the counts, the rep says 14.
-    qtys = [200 - 10 * i for i in range(8)]
-    rows = _counts("2026-11-02T10:00:00", qtys)
-    inv = {KEY: _item(last_count_at=rows[-1][0], last_count_qty=qtys[-1],
-                      last_usage_report_at="2026-11-07")}
-    r = build_report(inv, [], {"rows": {KEY: rows}}, NOW, 8)
-    w = r["warehouses"][0]
-    assert w["own_4w"] == 10.0 and w["rep"] == 14.0 and w["gap_pct"] == 40
-    assert w["skus"][0]["flag"] == "rep_high" and w["rep_stale"] is True
-    assert w["flag"] == ""                     # 4 cs is noise for a whole DC
+def _one(rows, **kw):
+    inv = {KEY: _item(last_count_at=rows[-1][0], last_count_qty=rows[-1][1], **kw)}
+    return compare(inv, [], {"rows": {KEY: rows}}, NOW).get(KEY)
 
 
-def test_too_little_history_gives_no_average():
-    rows = _counts("2026-12-14T10:00:00", [50, 40])
-    inv = {KEY: _item(last_count_at=rows[-1][0], last_count_qty=40)}
-    s = build_report(inv, [], {"rows": {KEY: rows}}, NOW)["warehouses"][0]["skus"][0]
-    assert s["own_4w"] is None and s["gap_pct"] is None
+def test_rep_is_marked_only_when_wildly_off():
+    rows = _counts("2026-11-02T10:00:00", [200 - 10 * i for i in range(8)])   # 10 a week
+    assert _one(rows, weekly_usage=10.0)["own"] == 10.0
+    assert _one(rows, weekly_usage=14.0)["off"] == ""            # 40% over: quiet
+    assert _one(rows, weekly_usage=15.0)["off"] == "high"
+    assert _one(rows, weekly_usage=0.0)["off"] == "low"
+    slow = _counts("2026-11-02T10:00:00", [50 - 2 * i for i in range(8)])
+    assert _one(slow, weekly_usage=5.0)["off"] == ""             # 3 cs is noise
 
 
-def test_houston_compares_with_the_reps_figure_not_our_own():
+def test_too_little_history_gives_no_figure():
+    assert _one(_counts("2026-12-14T10:00:00", [50, 40])) is None
+
+
+def test_houston_shows_the_planning_figure_against_what_the_rep_says():
     rows = _counts("2026-11-02T10:00:00", [100 - 5 * i for i in range(8)])
-    inv = {KEY: _item(last_count_at=rows[-1][0], last_count_qty=65, usage_source="counts",
-                      weekly_usage=5.0, rep_weekly_usage=12.0)}
-    burn = [{"item_key": KEY, "source": "forecast-daily", "amount": 1.0,
-             "timestamp": f"2026-12-{d:02d}T05:05:00"} for d in range(1, 22)]
-    hist = {"rows": {KEY: rows}, "count_usage_since": {"Manassas, VA": "2026-12-11T20:59:00"}}
-    w = build_report(inv, burn, hist, NOW, 4)["warehouses"][0]
-    assert w["plan_basis"] == "counts" and w["rep"] == 12.0
-    weeks = {x["week_of"]: x["rep"] for x in w["skus"][0]["weeks"]}
-    assert weeks["2026-11-30"] == 7.0          # his figure, before the switch
-    assert weeks["2026-12-14"] == 12.0         # the burn was ours by then
+    o = _one(rows, usage_source="counts", weekly_usage=5.4, rep_weekly_usage=12.0)
+    assert (o["own"], o["rep"], o["plan"], o["off"]) == (5.4, 12.0, "counts", "high")
 
 
-def test_holiday_run_up_is_measured_against_ordinary_weeks():
-    # 10 a week, except 20 a week over the Thanksgiving run-up.
-    q, rows, d = 500.0, [], datetime(2026, 10, 5, 10)
-    while d <= datetime(2026, 12, 21, 10):
-        rows.append([d.isoformat(), q, None])
-        q -= 20 if datetime(2026, 11, 14) < d < datetime(2026, 11, 26) else 10
-        d += timedelta(days=7)
-    inv = {KEY: _item(last_count_at=rows[-1][0], last_count_qty=rows[-1][1])}
-    r = build_report(inv, [], {"rows": {KEY: rows}}, NOW)
-    by = {h["key"]: h for h in r["holidays"]}
-    assert by["thanksgiving"]["warehouses"]["change_pct"] > 60
-    assert by["christmas"]["warehouses"] is None and by["christmas"]["days_away"] == 1
+def test_average_says_when_it_covers_a_holiday_run_up():
+    o = _one(_counts("2026-11-02T10:00:00", [200 - 10 * i for i in range(8)]))
+    assert o["holidays"] == ["Thanksgiving", "Christmas / New Year"]
 
 
 def test_holiday_dates():
@@ -140,4 +122,4 @@ def test_import_adds_older_counts_once(monkeypatch):
     assert c.post(url, json=body, headers=hd).get_json()["added"] == 0
     assert c.post(url, json={}, headers=hd).status_code == 400
     assert c.post(url, json=body).status_code in (401, 403)
-    assert c.get("/api/usage/own-weekly", headers=hd).get_json()["ok"] is True
+    assert c.get("/api/usage/own", headers=hd).get_json()["ok"] is True
