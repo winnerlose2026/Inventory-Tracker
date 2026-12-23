@@ -728,8 +728,11 @@ let _ownUsage = {};
 function usageCells(item, weekly) {
   const none = '<span style="color:var(--muted)">&mdash;</span>';
   const o = _ownUsage[(item.name || '').trim().toLowerCase()];
-  const rep = (o && o.plan === 'counts') ? (o.rep || 0) : weekly;
-  const repTip = o && o.plan === 'counts' ? 'What the rep says. This warehouse plans on our figure.' : '';
+  // Read off the item, not `o`: a count-usage SKU's weekly_usage is OUR
+  // figure, and must never pass for the rep's when `o` is missing.
+  const onCounts = item.usage_source === 'counts';
+  const rep = onCounts ? +(item.rep_weekly_usage || 0) : weekly;
+  const repTip = onCounts ? 'What the rep says. This warehouse plans on our figure.' : '';
   const repCell = `<td data-label="Rep Usage"${repTip ? ` title="${repTip}"` : ''}>${rep > 0 ? rep.toFixed(1) + '/wk' : none}</td>`;
   if (!o) return repCell + `<td data-label="Our Usage" title="Not enough counts yet">${none}</td>`;
   const tip = [o.plan === 'counts' ? 'From our counts and deliveries.' : `From our counts and deliveries, ${o.days} of the last 28 days.`];
