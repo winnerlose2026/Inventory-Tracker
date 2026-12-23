@@ -1,0 +1,123 @@
+"""US Foods Plainfield (DC B5, 2077) rolls up to the "Chicago, IL" warehouse.
+
+It replaces Bensenville. Its first PO, 442439B5 (12/17/2026), parsed fine but
+all 8 lines were skipped on every scan because PLAINFIELD was not mapped --
+the same failure as Houston, Aurora and Bensenville before it.
+
+The mail for that PO, in order (all sent by USF's confirmation mailbox):
+    21:25:32Z  rev 0000001  208 cs
+    21:25:34Z  rev 0000002  208 cs
+    22:05:53Z  rev 0000001  448 cs   <- the correction, REUSING number 1
+"""
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from integrations.lineage_freight_parser import _normalise_destination
+from integrations.parsers._common import canonical_warehouse
+from integrations.production_pdf_parser import classify_warehouse_with_subject
+from integrations.usfoods_po_parser import parse_po_text
+from tests.test_po_downward_revision import _seed, _setup_temp_inventory
+
+PO = "442439B5"
+_ITEMS = [  # code, description, first cut, corrected
+    ("1184", "BAGEL, EGG 4.06 Z UNSL HEAT &", 16, 56),
+    ("1171", "BAGEL, BLBRY WHEAT 4.06 Z UNSL", 8, 56),
+    ("1159", "BAGEL, ASIGO CHS WHEAT 4.06 Z", 16, 56),
+    ("1189", "BAGEL, JLP CHEDR CHS WHEAT Z &", 16, 56),
+    ("1155", "BAGEL, CIN RAI 4.75 Z UNSL", 16, 56),
+    ("1153", "BAGEL, SESME 4.25 Z UNSL PARBK", 24, 56),
+    ("1150", "BAGEL, PLN 4.25 Z UNSL PARBK", 56, 56),
+    ("1158", "BAGEL, EVTHG 4 Z UNSL PARBK", 56, 56),
+]
+
+
+def _text(rev, col):
+    rows = "".join(
+        f"              10859313006226  6/10/4.06OZ -H&HBAGELS  1055010\n"
+        f"   {it[col]:>2} CASES   {it[0]}            {it[1]:<36} 27.00"
+        f"                          27.00\n" for it in _ITEMS)
+    return f"""\
+ PURCHASE ORDER NO.    {PO} {rev}    *        US  F O O D S                *           12/17/2026 16:05:39
+                               ORDER DATE: 12/17/26  CANCEL DATE: 00/00/00     PREPAID  X   COLLECT
+                               SCHEDULE SHIPMENT TO ARRIVE ON: 01/16/27
+  VENDOR 150345                                                                OUR DOCK     VENDORS DOCK
+ --------- V E N D O R --------        -------- B I L L   T O -------          S H I P P I N G   P O I N T
+ H&H BAGELS                            US FOODS-PLAINFIELD
+ QUEENS          NY 11377              P.O. BOX 29283
+ 000-000-0000                          PHOENIX         AZ 85038
+ -------- M A I L   T O -------        -------- S H I P   T O -------
+ H&H BAGELS                            2077 PLAINFIELD/B5
+ 54-18 37TH AVE                        25815 W. 143RD ST.
+ QUEENS          NY 11377              PLAINFIELD      IL 60544         ---------- R E M A R K S ----------
+ BUYER: 619 L X FIORENTINO
+ORDER ORDER   SCC/GTIN CODE      PACK SIZE - LABEL     ITEM
+{rows} **** TOTALS ****  {sum(it[col] for it in _ITEMS)}   UNITS   7761 WEIGHT   574 CUBE
+"""
+
+
+def test_plainfield_po_resolves_to_chicago():
+    po = parse_po_text(_text("0000001", 3))
+    assert (po.po_number, po.ship_to_city, po.warehouse) == (PO, "PLAINFIELD", "Chicago, IL")
+    assert not po.integrity_error and not po.unmapped_items
+    assert sum(ln.quantity for ln in po.lines) == 448
+
+
+@pytest.mark.parametrize("order", [(0, 1, 2), (2, 1, 0), (1, 2, 0)])
+def test_corrected_448_wins_and_books_once_on_chicago(tmp_path, monkeypatch, order):
+    """Whatever order the scan reads the three emails in, and on a re-scan."""
+    import inventory_tracker
+    import sync_inventory
+    from integrations import email_scanner as ES
+
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    for mod, names in ((inventory_tracker, ("DATA_DIR", "INVENTORY_FILE", "USAGE_FILE")),
+                       (sync_inventory, ("INVENTORY_FILE",))):
+        for n in names:
+            monkeypatch.setattr(mod, n, getattr(mod, n))   # restore afterwards
+    it, si = _setup_temp_inventory(tmp_path)
+    _seed(it)
+
+    day = (datetime.now(timezone.utc) - timedelta(days=1)).date()
+    docs = [("0000001", 2, "21:25:32"), ("0000002", 2, "21:25:34"), ("0000001", 3, "22:05:53")]
+    monkeypatch.setattr(ES, "_usfoods_parse_po_pdf", lambda b: parse_po_text(b.decode()))
+    events = []
+    for i in order:
+        rev, col, at = docs[i]
+        text = _text(rev, col).replace("12/17/26", day.strftime("%m/%d/%y"))
+        evs, errs = ES._usfoods_po_to_events(
+            text.encode(), "US Foods", f"m{i}", f"USF PO 442439 B5/2077 ({i})",
+            received_at=f"{day}T{at}Z", sender="CENTRALCONFIRMATIONS.SHARED@USFOODS.COM")
+        assert not errs
+        events += evs
+    for _ in range(2):
+        si._apply_events(list(events), dry_run=False)
+        rows = [(i["warehouse"], i["distributor"], p["qty"])
+                for i in it.load_inventory().values()
+                for p in (i.get("on_order") or []) if p.get("po_number") == PO]
+        assert len(rows) == 8
+        assert {r[:2] for r in rows} == {("Chicago, IL", "US Foods")}
+        assert sum(r[2] for r in rows) == 448
+
+
+@pytest.mark.parametrize("name,lines", [
+    ("US FOODS - PLAINFIELD", []),
+    ("USF PLAINFIELD", []),
+    ("US FOODS", ["25815 W 143RD ST", "PLAINFIELD, IL 60544"]),
+    ("US FOODS", ["2810 DUKE PKWY", "AURORA, IL 60502"]),
+])
+def test_freight_to_plainfield_is_chicago(name, lines):
+    assert _normalise_destination(name, lines) == ("Chicago, IL", "US Foods")
+
+
+@pytest.mark.parametrize("label,subject", [
+    ("US FOODS PLAINFIELD", ""), ("PLAINFIELD", ""), ("US FOODS BENSENVILLE", ""),
+    ("", "Daily production US FOODS PLAINFIELD PO.442439B5"),
+])
+def test_production_for_plainfield_is_us_foods_chicago(label, subject):
+    assert classify_warehouse_with_subject(label, subject) == ("Chicago, IL", "US Foods")
+
+
+@pytest.mark.parametrize("raw,code", [("Plainfield, IL", ""), ("", "B5"), ("", "3Y")])
+def test_csv_feed_plainfield_is_chicago(raw, code):
+    assert canonical_warehouse("US Foods", raw, code) == "Chicago, IL"
