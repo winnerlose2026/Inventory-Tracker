@@ -40,63 +40,11 @@ def _build_name(distributor: str, variety: str, warehouse: str) -> str:
     return f"{variety} Bagel 4oz [{tag} - {_short(warehouse)}]"
 
 
-def _combine_dcs(events: list, sites: list, short: dict) -> tuple[list, list]:
-    """Add up the DCs that share one warehouse label.
-
-    US Foods' Aurora, Bensenville and Plainfield are all "Chicago, IL". An
-    on_hand event REPLACES the stock, so one event per DC would leave only the
-    last DC's count. ``sites`` is the raw DC of each event; ``short`` maps
-    (variety, warehouse, day) to the DCs whose row could not be read. A repeated
-    row for the SAME DC is left alone (the last one wins, as before). DCs are
-    matched on the count's DAY: each may stamp its own time of day. The total
-    carries the latest of those times.
-    """
-    groups: dict = {}
-    for evt, site in zip(events, sites):
-        it = evt["item"]
-        key = (it["variety"], it["warehouse"], evt["count_date"][:10])
-        by_site = groups.setdefault(key, {})
-        # The DC's newest count that day; on a tie the last row.
-        if site not in by_site or evt["count_date"] >= by_site[site]["count_date"]:
-            by_site[site] = evt
-    out, errors, done = [], [], set()
-    for evt in events:
-        it = evt["item"]
-        key = (it["variety"], it["warehouse"], evt["count_date"][:10])
-        by_site = groups[key]
-        missing = short.get(key, set()) - set(by_site)
-        if len(by_site) == 1 and not missing:
-            out.append(evt)
-            continue
-        if key in done:
-            continue
-        done.add(key)
-        rows = list(by_site.values())
-        if missing or len({e["item"]["unit"] for e in rows}) > 1:
-            why = (f"no readable count for {', '.join(sorted(missing))}"
-                   if missing else "mixed units")
-            errors.append(f"{key[0]} for {key[1]}: {why} -- not applied, a "
-                          "partial total would understate the stock")
-            continue
-        total = dict(rows[0], item=dict(rows[0]["item"]))
-        total["item"]["quantity"] = round(
-            sum(float(e["item"]["quantity"]) for e in rows), 4)
-        total["count_date"] = max(e["count_date"] for e in rows)
-        usage = [e["item"].get("weekly_usage") for e in rows]
-        total["item"].pop("weekly_usage", None)
-        if None not in usage:      # half the usage is worse than none
-            total["item"]["weekly_usage"] = round(sum(usage), 4)
-        out.append(total)
-    return out, errors
-
-
 def parse_inventory_csv(distributor: str, filename: str,
                         content: bytes,
                         received_at: str = "") -> tuple[list[dict], list[str]]:
     events: list[dict] = []
     errors: list[str] = []
-    sites: list[str] = []       # raw DC of each event, for _combine_dcs
-    short: dict = {}            # (variety, warehouse, day) -> DCs with a bad row
     # The count's "as of" moment: a per-row as_of / snapshot column, else --
     # when the caller knows it -- the time the file was RECEIVED
     # (``received_at``, the SFTP drop's MDTM time, ISO UTC: the row goes out
@@ -116,11 +64,6 @@ def parse_inventory_csv(distributor: str, filename: str,
         variety = canonical_variety(variety_raw)
         warehouse = canonical_warehouse(distributor, wh_raw, wh_code)
         qty = opt_float(qty_raw)
-        site = str(wh_code or wh_raw or "").strip().lower()
-        # A received instant beats the filename's bare day (00:00Z), which
-        # would make this snapshot look older than an earlier same-day count.
-        count_date = (parse_date_iso(_resolve(row, "as_of"))
-                      or ("" if received_at else file_date))
 
         if not variety or not warehouse or qty is None:
             errors.append(
@@ -128,11 +71,12 @@ def parse_inventory_csv(distributor: str, filename: str,
                 f"(variety={variety_raw!r}, warehouse={wh_raw!r}|{wh_code!r}, "
                 f"quantity={qty_raw!r}) — skipped"
             )
-            if variety and warehouse:
-                short.setdefault(
-                    (variety, warehouse, (count_date or "")[:10]), set()).add(site)
             continue
 
+        # A received instant beats the filename's bare day (00:00Z), which
+        # would make this snapshot look older than an earlier same-day count.
+        count_date = (parse_date_iso(_resolve(row, "as_of"))
+                      or ("" if received_at else file_date))
         if not count_date and not received_at:
             undated += 1
             continue
@@ -147,8 +91,6 @@ def parse_inventory_csv(distributor: str, filename: str,
             errors.append(
                 f"row {idx}: {variety} {qty:g} {unit_raw!r} for {warehouse} "
                 f"is not a case or each quantity -- skipped")
-            short.setdefault(
-                    (variety, warehouse, (count_date or "")[:10]), set()).add(site)
             continue
 
         item: dict = {
@@ -177,7 +119,6 @@ def parse_inventory_csv(distributor: str, filename: str,
         if wu is not None:
             item["weekly_usage"] = wu
 
-        sites.append(site)
         events.append({
             "event_type": "on_hand",
             "item": item,
@@ -196,5 +137,4 @@ def parse_inventory_csv(distributor: str, filename: str,
             f"{filename}: {undated} row(s) carry no as-of date (no as_of / "
             f"snapshot column and no date in the file name) -- skipped; an "
             f"undated count cannot be applied")
-    events, held = _combine_dcs(events, sites, short)
-    return events, errors + held
+    return events, errors

@@ -168,12 +168,6 @@ USF_DC_ALIASES = {
     "zebulon": "Zebulon, NC",
     "la mirada": "La Mirada, CA",
     "chicago": "Chicago, IL",
-    "aurora": "Chicago, IL",
-    "bensenville": "Chicago, IL",
-    "plainfield": "Chicago, IL",   # replaces Bensenville (2026-12)
-    "3t": "Chicago, IL",
-    "3y": "Chicago, IL",
-    "b5": "Chicago, IL",
     "alcoa": "Alcoa, TN",
     "houston": "Houston, TX",
     "b2": "Houston, TX",       # NW Houston DC code (PO numbers end in B2)

@@ -8,7 +8,7 @@ and is reported live at `/healthz`.
 
 ### Fixed
 - US Foods **Plainfield** (DC B5), which replaces Bensenville, now rolls up to
-  Chicago, IL: POs, Lineage freight, production sheets and CSV feeds. Its first
+  Chicago, IL: POs, Lineage freight and production sheets. Its first
   PO (442439B5, 448 cs) had been skipped on every scan since 12/17.
 
 ## [1.5.0] — 2026-12-23

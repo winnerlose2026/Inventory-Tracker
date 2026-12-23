@@ -14,8 +14,6 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from integrations.lineage_freight_parser import _normalise_destination
-from integrations.parsers._common import canonical_warehouse
-from integrations.parsers.inventory_csv import parse_inventory_csv
 from integrations.production_pdf_parser import classify_warehouse_with_subject
 from integrations.usfoods_po_parser import parse_po_text
 from tests.test_po_downward_revision import _seed, _setup_temp_inventory
@@ -117,58 +115,3 @@ def test_freight_to_plainfield_is_chicago(name, lines):
 ])
 def test_production_for_plainfield_is_us_foods_chicago(label, subject):
     assert classify_warehouse_with_subject(label, subject) == ("Chicago, IL", "US Foods")
-
-
-@pytest.mark.parametrize("raw,code", [("Plainfield, IL", ""), ("", "B5"), ("", "3Y")])
-def test_csv_feed_plainfield_is_chicago(raw, code):
-    assert canonical_warehouse("US Foods", raw, code) == "Chicago, IL"
-
-
-def _csv(*rows):
-    head = "variety,warehouse,quantity,unit,weekly_usage,as_of\n"
-    body = "".join(f'Plain,"{wh}",{q},{u},{use},{d}\n' for wh, q, u, use, d in rows)
-    evs, errs = parse_inventory_csv("US Foods", "inv.csv", (head + body).encode())
-    return [(e["item"]["warehouse"], e["item"]["quantity"],
-             e["item"].get("weekly_usage")) for e in evs], errs
-
-
-D = "2027-01-18"
-
-
-def test_inventory_csv_adds_the_chicago_dcs_together():
-    """On-hand replaces stock, so one event per DC kept only the last DC."""
-    got, errs = _csv(("Bensenville, IL", 30, "cs", 5, D), ("Plainfield, IL", 56, "cs", 6, D),
-                     ("Manassas, VA", 9, "cs", 1, D))
-    assert got == [("Chicago, IL", 86.0, 11.0), ("Manassas, VA", 9.0, 1.0)] and not errs
-
-
-def test_inventory_csv_drops_usage_only_some_dcs_report():
-    got, _ = _csv(("Aurora, IL", 30, "cs", "", D), ("Plainfield, IL", 56, "cs", 6, D))
-    assert got == [("Chicago, IL", 86.0, None)]
-
-
-@pytest.mark.parametrize("bad", [("Plainfield, IL", "", "cs", 6, D),
-                                 ("Plainfield, IL", 40, "lb", 6, D)])
-def test_inventory_csv_never_applies_a_partial_chicago_total(bad):
-    got, errs = _csv(("Bensenville, IL", 30, "cs", 5, D), bad)
-    assert got == [] and any("not applied" in e for e in errs)
-
-
-def test_inventory_csv_repeat_rows_of_one_dc_and_other_dates_are_not_added():
-    got, errs = _csv(("Plainfield, IL", 30, "cs", 5, D), ("Plainfield, IL", 28, "cs", 5, D),
-                     ("Bensenville, IL", 10, "cs", 5, "2027-01-11"))
-    assert [g[1] for g in got] == [30.0, 28.0, 10.0] and not errs
-
-
-def test_inventory_csv_adds_dcs_counted_at_different_times_that_day():
-    """Each DC stamps its own time; the total takes the latest, in any order."""
-    rows = [("Aurora, IL", 30, "cs", 5, f"{D}T05:12:00Z"),
-            ("Plainfield, IL", 56, "cs", 6, f"{D}T05:40:00Z"),
-            ("Aurora, IL", 99, "cs", 5, f"{D}T04:00:00Z")]     # superseded
-    head = "variety,warehouse,quantity,unit,weekly_usage,as_of\n"
-    for order in (rows, rows[::-1]):
-        body = "".join(f'Plain,"{w}",{q},{u},{use},{d}\n' for w, q, u, use, d in order)
-        evs, errs = parse_inventory_csv("US Foods", "inv.csv", (head + body).encode())
-        assert not errs and len(evs) == 1
-        assert evs[0]["item"]["quantity"] == 86.0
-        assert evs[0]["count_date"].startswith(f"{D}T05:40")
