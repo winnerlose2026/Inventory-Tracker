@@ -63,6 +63,12 @@ _DC_PATTERNS: list[tuple[str, str, str]] = [
     ("USF - CHICAGO",                "Chicago, IL",       "US Foods"),
     ("US FOODS - CHICAGO",           "Chicago, IL",       "US Foods"),
     ("USF CHICAGO",                  "Chicago, IL",       "US Foods"),
+    # Plainfield (DC B5) replaces Bensenville; same "Chicago, IL" warehouse.
+    ("US FOODS - PLAINFIELD",        "Chicago, IL",       "US Foods"),
+    ("US FOODS PLAINFIELD",          "Chicago, IL",       "US Foods"),
+    ("US FOODSERVICE - PLAINFIELD",  "Chicago, IL",       "US Foods"),
+    ("USF - PLAINFIELD",             "Chicago, IL",       "US Foods"),
+    ("USF PLAINFIELD",               "Chicago, IL",       "US Foods"),
     ("US FOODS - RALEIGH",           "Zebulon, NC",       "US Foods"),
     ("US FOODSERVICE - RALEIGH",     "Zebulon, NC",       "US Foods"),
     ("US FOODS RALEIGH",             "Zebulon, NC",       "US Foods"),
@@ -143,6 +149,8 @@ _ZIP_TO_DC: dict[str, tuple[str, str]] = {
     "90638": ("La Mirada, CA",     "US Foods"),
     "60106": ("Chicago, IL",       "US Foods"),
     "60515": ("Chicago, IL",       "US Foods"),
+    "60502": ("Chicago, IL",       "US Foods"),   # Aurora (3T)
+    "60544": ("Chicago, IL",       "US Foods"),   # Plainfield (B5)
     "37701": ("Alcoa, TN",         "US Foods"),
     "77086": ("Houston, TX",       "US Foods"),
     "33404": ("Riviera Beach, FL", "Cheney Brothers"),

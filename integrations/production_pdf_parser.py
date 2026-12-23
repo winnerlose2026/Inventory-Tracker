@@ -452,6 +452,9 @@ _WAREHOUSE_TO_CANONICAL: dict[str, tuple[str, str]] = {
     # production sheets headed "US FOODS AURORA" (5177033T, 2026-09-14) fell
     # through to a raw label and never reached the Chicago lots.
     "AURORA":                ("Chicago, IL",            "US Foods"),
+    # Plainfield (DC B5) replaces Bensenville from PO 442439B5, 2026-12-17.
+    "PLAINFIELD":            ("Chicago, IL",            "US Foods"),
+    "BENSENVILLE":           ("Chicago, IL",            "US Foods"),
     # USF's Alcoa DC is the Knoxville metro ("US.FOODS.KNOXVILLE.PO.1...").
     "KNOXVILLE":             ("Alcoa, TN",              "US Foods"),
     # "LA MIRANDA" is the recurring misspelling of La Mirada (7324474C,

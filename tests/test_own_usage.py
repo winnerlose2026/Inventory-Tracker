@@ -132,7 +132,8 @@ def test_rep_column_never_shows_our_figure_as_the_reps(monkeypatch):
     js = (Path(__file__).resolve().parent.parent / "static" / "app.js").read_text()
     assert "item.usage_source === 'counts'" in js and "item.rep_weekly_usage" in js
     import app as app_mod
-    it.save_inventory({KEY: _item(unit="cs", price=27.0, low_stock_threshold=1, usage_source="counts", weekly_usage=5.0,
+    it.save_inventory({KEY: _item(unit="cs", price=27.0, low_stock_threshold=1,
+                                  usage_source="counts", weekly_usage=5.0,
                                   rep_weekly_usage=12.0)})
     groups = app_mod.app.test_client().get(
         "/api/distributors", headers={"X-Inventory-Token": "t"}).get_json()

@@ -74,18 +74,23 @@ USF_DC_CITY_TO_WAREHOUSE: dict[str, str] = {
     "ZEBULON":   "Zebulon, NC",
     "LA MIRADA": "La Mirada, CA",
     "ALCOA":     "Alcoa, TN",
-    # --- Chicago metro: TWO physical DCs, ONE logical warehouse -------------
+    # --- Chicago metro: THREE physical DCs, ONE logical warehouse -----------
     # "CHICAGO" never appears as a ship-to city, which is why no Chicago PO
-    # had ever ingested -- both DCs parsed fine and then had every line
+    # had ever ingested -- the DCs parsed fine and then had every line
     # dropped, the same failure as Houston:
     #   3T/2088  US FOODS-AURORA   2810 Duke Pkwy,  AURORA IL 60502
     #   3Y/2099  US FOODS-CHICAGO  800 Supreme Dr,  BENSENVILLE IL 60106
+    #   B5/2077  US FOODS-PLAINFIELD  25815 W 143rd St,  PLAINFIELD IL 60544
     # Per JD (2026-08-03) these roll up to a single "Chicago, IL" warehouse:
     # Bensenville is being replaced by Aurora, so stock never sits in both at
     # once and pooling is safe. Bensenville stays mapped so its historical POs
     # (e.g. 843051, 391 cs, 02/05/26) resolve on a backfill scan.
+    # Plainfield (2026-12-17, PO 442439B5) replaces Bensenville: Louis
+    # Fiorentino will transfer Bensenville's remaining stock there, and JD
+    # (2026-12-23) wants its POs and inventory combined with Chicago.
     "AURORA":      "Chicago, IL",
     "BENSENVILLE": "Chicago, IL",
+    "PLAINFIELD":  "Chicago, IL",
     "CHICAGO":     "Chicago, IL",  # never seen as a ship-to city; safety net
     # NW Houston (DC B2, 13400 Hollister Rd) -- opened on the H&H account
     # 2026-07 with PO 305202B2. Confirmations route through

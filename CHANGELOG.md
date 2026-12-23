@@ -4,13 +4,20 @@ All notable changes to the H&H Bagels Inventory Tracker. Versions follow
 [semantic versioning](https://semver.org/); the current version is in `VERSION`
 and is reported live at `/healthz`.
 
-## [1.5.1] — 2026-12-23
+## [1.5.2] — 2026-12-23
 
 ### Changed
 - Our own usage moved from the Weekly Usage tab to an **Our Usage** column
   beside **Rep Usage** on the Inventory tab, red only when the rep is off by
   half or more. The Weekly Usage tab and `/api/usage/own-weekly` are gone;
   the column reads `/api/usage/own`.
+
+## [1.5.1] — 2026-12-23
+
+### Fixed
+- US Foods **Plainfield** (DC B5), which replaces Bensenville, now rolls up to
+  Chicago, IL: POs, Lineage freight and production sheets. Its first
+  PO (442439B5, 448 cs) had been skipped on every scan since 12/17.
 
 ## [1.5.0] — 2026-12-23
 

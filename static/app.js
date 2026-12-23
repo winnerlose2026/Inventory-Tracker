@@ -734,6 +734,8 @@ function usageCells(item, weekly) {
   const rep = onCounts ? +(item.rep_weekly_usage || 0) : weekly;
   const repTip = onCounts ? 'What the rep says. This warehouse plans on our figure.' : '';
   const repCell = `<td data-label="Rep Usage"${repTip ? ` title="${repTip}"` : ''}>${rep > 0 ? rep.toFixed(1) + '/wk' : none}</td>`;
+  // The weeks remaining come from this figure, so always show it.
+  if (!o && onCounts && weekly > 0) return repCell + `<td data-label="Our Usage" title="From our counts and deliveries." style="color:var(--muted)">${weekly.toFixed(1)}/wk</td>`;
   if (!o) return repCell + `<td data-label="Our Usage" title="Not enough counts yet">${none}</td>`;
   const tip = [o.plan === 'counts' ? 'From our counts and deliveries.' : `From our counts and deliveries, ${o.days} of the last 28 days.`];
   if (o.off) tip.push(`The rep's figure is ${o.off === 'high' ? 'well above' : 'well below'} what was used.`);
