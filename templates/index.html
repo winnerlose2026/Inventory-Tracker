@@ -104,6 +104,11 @@
     white-space: nowrap;
     flex-shrink: 0;
   }
+  /* Ten tabs: tighten before the last one runs off a laptop screen. */
+  @media (min-width: 1025px) and (max-width: 1640px) {
+    .nav-item { padding-left: 9px; padding-right: 9px; font-size: 13.5px; }
+    .nav-item .nav-icon { display: none; }
+  }
   .nav-item:hover { color: var(--text); background: var(--surface2); }
   .nav-item.active { color: var(--accent); background: var(--surface2); border-bottom-color: var(--accent2); font-weight: 600; }
   .nav-icon { font-size: 16px; width: 18px; text-align: center; }
@@ -909,11 +914,14 @@
       <div class="nav-item" onclick="showPage('pending-pos')">
         <span class="nav-icon">🚛</span> Pending POs
       </div>
+      <div class="nav-item" onclick="showPage('weekly-usage')">
+        <span class="nav-icon">📊</span> Weekly Usage
+      </div>
       <div class="nav-item" id="nav-planner" onclick="showPage('planner')">
         <span class="nav-icon">📋</span> Production Planner
       </div>
       <div class="nav-item" onclick="showPage('production')">
-        <span class="nav-icon">🥯</span> Daily Production
+        <span class="nav-icon">🥯</span> Production Log
       </div>
       <div class="nav-item" onclick="showPage('freight')">
         <span class="nav-icon">💰</span> Freight Costs
@@ -1337,9 +1345,53 @@
     <div class="page" id="page-production">
       <div class="page-header">
         <div>
-          <h1 style="margin-bottom:6px">Daily Production</h1>
-          <p class="subtitle" style="margin-bottom:0">Cases baked per PO, fed by the production team's Daily Production Sheet emails. Aggregated by production date and rolled up weekly / monthly.</p>
+          <h1 style="margin-bottom:6px">Production Log</h1>
+          <p class="subtitle" style="margin-bottom:0">Cases baked per PO, from the production team's Daily Production Sheet emails, and the quality checks on each lot.</p>
         </div>
+        <div class="btn-group" id="prod-view-tabs" role="group" aria-label="View">
+          <button class="btn btn-ghost btn-sm active" id="prod-view-runs" onclick="setProdView('runs')">Production</button>
+          <button class="btn btn-ghost btn-sm" id="prod-view-lots" onclick="setProdView('lots')">Lots &amp; quality <span id="prod-view-flag" class="badge" style="display:none;background:var(--red);color:#fff;padding:1px 7px;margin-left:4px"></span></button>
+        </div>
+      </div>
+
+      <!-- Lots & quality (static/quality.js) -->
+      <div id="prod-lots" style="display:none">
+        <div id="qc-cards" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:16px;margin-bottom:20px"></div>
+        <div id="qc-attention"></div>
+        <div class="card" style="margin-bottom:20px">
+          <div class="card-header">
+            <span class="card-title">Production lots</span>
+            <div class="btn-group">
+              <button class="btn btn-ghost btn-sm" id="qc-import-btn" onclick="document.getElementById('qc-file').click()">Import spreadsheet</button>
+              <input id="qc-file" type="file" accept=".xlsx" onchange="qcImport(this)" style="display:none" aria-label="Quality log spreadsheet">
+              <button class="btn btn-primary btn-sm" onclick="qcOpen()">Log a check</button>
+            </div>
+          </div>
+          <div class="filters" style="padding:12px 20px">
+            <div class="filter-group" style="flex:1;min-width:220px">
+              <label for="qc-search">Search</label>
+              <input id="qc-search" type="search" placeholder="Lot number, PO # or warehouse" oninput="qcFilter()">
+            </div>
+            <div class="filter-group"><label for="qc-variety">Variety</label>
+              <select id="qc-variety" onchange="qcFilter()" style="width:190px"><option value="">All</option></select></div>
+            <div class="filter-group"><label for="qc-status">Quality</label>
+              <select id="qc-status" onchange="qcFilter()" style="width:170px">
+                <option value="">All lots</option><option value="any">Checked</option><option value="unchecked">Not checked</option>
+                <option value="open">Open issue or hold</option><option value="resolved">Resolved issue</option>
+              </select></div>
+          </div>
+          <div id="qc-lots" style="overflow-x:auto"></div>
+          <div class="pager-row"><div id="qc-lots-info"></div><div id="qc-lots-nav" style="display:flex;gap:8px"></div></div>
+        </div>
+        <div class="card">
+          <div class="card-header"><span class="card-title">Quality checks</span><span id="qc-checks-sub" style="font-size:12px;color:var(--muted)"></span></div>
+          <div id="qc-checks" style="overflow-x:auto"></div>
+          <div class="pager-row"><div id="qc-checks-info"></div><div id="qc-checks-nav" style="display:flex;gap:8px"></div></div>
+        </div>
+      </div>
+
+      <div id="prod-runs">
+      <div style="display:flex;justify-content:flex-end;margin-bottom:12px">
         <div class="btn-group">
           <button class="btn btn-ghost btn-sm active" id="prod-period-week" onclick="setProdPeriod('week')">Weekly</button>
           <button class="btn btn-ghost btn-sm" id="prod-period-month" onclick="setProdPeriod('month')">Monthly</button>
@@ -1452,6 +1504,37 @@
           </thead>
           <tbody id="prod-tbody"></tbody>
         </table>
+      </div>
+      </div><!-- /prod-runs -->
+    </div>
+
+    <!-- Weekly Usage (static/weekly_usage.js) -->
+    <div class="page" id="page-weekly-usage">
+      <div class="page-header">
+        <div>
+          <h1 style="margin-bottom:6px">Weekly Usage</h1>
+          <p class="subtitle" style="margin-bottom:0">Our own usage, worked out from each warehouse&rsquo;s counts and deliveries, next to what the reps send. For comparison only: plans, run-out dates and the daily burn keep using the figure they use today.</p>
+        </div>
+        <div class="btn-group" role="group" aria-label="Weeks shown">
+          <button class="btn btn-ghost btn-sm" id="wu-w-8" onclick="setUsageWeeks(8)">8 weeks</button>
+          <button class="btn btn-ghost btn-sm active" id="wu-w-12" onclick="setUsageWeeks(12)">12 weeks</button>
+          <button class="btn btn-ghost btn-sm" id="wu-w-26" onclick="setUsageWeeks(26)">26 weeks</button>
+        </div>
+      </div>
+      <div id="wu-cards" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;margin-bottom:20px"></div>
+      <div class="card" style="margin-bottom:20px">
+        <div class="card-header"><span class="card-title">Cases used per week, all warehouses</span></div>
+        <div style="padding:12px 20px 16px"><div style="position:relative;height:280px"><canvas id="wu-chart" role="img" aria-label="Our weekly usage against the reps' figure"></canvas></div>
+        <div id="wu-chart-note" style="font-size:12px;color:var(--muted);margin-top:8px"></div></div>
+      </div>
+      <div class="card" style="margin-bottom:20px">
+        <div class="card-header"><span class="card-title">By warehouse</span><span style="font-size:12px;color:var(--muted)">click a warehouse for its SKUs</span></div>
+        <div id="wu-whs" style="overflow-x:auto"></div>
+      </div>
+      <div class="card">
+        <div class="card-header"><span class="card-title">Holiday spikes</span></div>
+        <div id="wu-holidays" style="overflow-x:auto"></div>
+        <div id="wu-notes" style="font-size:12px;color:var(--muted);padding:10px 20px 16px"></div>
       </div>
     </div>
 
@@ -1927,9 +2010,49 @@
   </div>
 </div>
 
+<!-- Quality check (static/quality.js) -->
+<div class="modal-overlay" id="qc-modal">
+  <div class="modal" style="width:620px;max-width:calc(100vw - 24px)" role="dialog" aria-modal="true" aria-labelledby="qc-title">
+    <h2 id="qc-title">Log a check</h2>
+    <div class="form-grid">
+      <div class="form-group"><label for="qf-lot">Lot number</label><input id="qf-lot" type="text" inputmode="numeric" autocomplete="off" placeholder="e.g. 1150122126, blank if none" oninput="qcLotTyped()"></div>
+      <div class="form-group"><label for="qf-date">Check date *</label><input id="qf-date" type="date"></div>
+      <div class="form-group"><label for="qf-variety">Variety *</label><select id="qf-variety"></select></div>
+      <div class="form-group"><label for="qf-bake_type">Bagel type</label><select id="qf-bake_type"></select></div>
+      <div class="form-group"><label for="qf-bake_time">Bake time</label><select id="qf-bake_time"></select></div>
+      <div class="form-group"><label for="qf-color">Color</label><select id="qf-color"></select></div>
+      <div class="form-group full"><label>Ratings, 1 to 5 <span id="qf-score" style="text-transform:none;letter-spacing:0"></span></label>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(110px,1fr));gap:10px">
+          <select id="qf-appearance" onchange="qcScore()" aria-label="Appearance"></select><select id="qf-crust" onchange="qcScore()" aria-label="Crust"></select>
+          <select id="qf-crumb" onchange="qcScore()" aria-label="Crumb"></select><select id="qf-flavor" onchange="qcScore()" aria-label="Flavor"></select>
+        </div></div>
+      <div class="form-group"><label for="qf-weights">Weights (oz)</label><input id="qf-weights" type="text" placeholder="e.g. 4.3, 4.4, 4.5"></div>
+      <div class="form-group"><label for="qf-reviewer">Reviewed by</label><input id="qf-reviewer" type="text" list="qf-reviewers"><datalist id="qf-reviewers"></datalist></div>
+      <div class="form-group full"><label for="qf-notes">Notes</label><textarea id="qf-notes"></textarea></div>
+      <div class="form-group full"><label for="qf-issue_type">Issue</label><select id="qf-issue_type" onchange="qcIssueToggle()"></select></div>
+      <div id="qf-issue" class="full" style="grid-column:1/-1;display:none">
+        <div class="form-grid" style="border-left:3px solid var(--accent2);padding-left:14px">
+          <div class="form-group"><label for="qf-severity">Severity</label><select id="qf-severity"></select></div>
+          <div class="form-group"><label for="qf-cases_affected">Cases affected</label><input id="qf-cases_affected" type="number" min="0" step="1"></div>
+          <div class="form-group"><label for="qf-issue_status">Issue status</label><select id="qf-issue_status" onchange="qcIssueToggle()"><option value="open">Open</option><option value="resolved">Resolved</option></select></div>
+          <div class="form-group" id="qf-hold-wrap" style="justify-content:flex-end"><label style="display:flex;align-items:center;gap:8px;cursor:pointer;padding-bottom:10px"><input id="qf-hold" type="checkbox" style="width:auto"> Hold this lot</label></div>
+          <div class="form-group full"><label for="qf-action">What was done</label><textarea id="qf-action" placeholder="e.g. Pulled 12 cases, told Gabo, proofer adjusted"></textarea></div>
+          <div class="full" style="grid-column:1/-1;font-size:12px;color:var(--muted)">A hold is a flag for the team. It does not take cases out of inventory or stop a PO.</div>
+        </div></div>
+    </div>
+    <div class="form-actions" style="justify-content:space-between">
+      <button class="btn btn-danger" id="qf-delete" style="visibility:hidden" onclick="qcDelete()">Delete</button>
+      <div style="display:flex;gap:8px"><button class="btn btn-ghost" onclick="closeModal('qc-modal')">Cancel</button>
+      <button class="btn btn-primary" id="qf-save" onclick="qcSave()">Save</button></div>
+    </div>
+  </div>
+</div>
+
 <!-- Toast container -->
 <div id="toast"></div>
 
 <script src="{{ url_for('static', filename='app.js') }}"></script>
+<script src="{{ url_for('static', filename='quality.js') }}"></script>
+<script src="{{ url_for('static', filename='weekly_usage.js') }}"></script>
 </body>
 </html>

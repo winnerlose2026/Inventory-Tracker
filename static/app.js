@@ -66,7 +66,8 @@ function refresh(page) {
   else if (page === 'report') loadReport();
   else if (page === 'pending-pos') loadPendingPOs();
   else if (page === 'freight') { loadFreight(); loadFreightLeadTimes(); }
-  else if (page === 'production') loadProduction();
+  else if (page === 'production') { loadProduction(); loadQuality(); }
+  else if (page === 'weekly-usage') loadWeeklyUsage();
   else if (page === 'planner') loadProductionGuide();
   else if (page === 'traceability') initTraceability();
   else if (page === 'activity') loadActivity();
@@ -3141,7 +3142,7 @@ function _poBakedNoteHtml(g) {
   const dates = p.dates || [];
   const last = p.last_date || dates[dates.length - 1] || '';
   const more = dates.length > 1 ? ` (+${dates.length - 1} day${dates.length === 2 ? '' : 's'})` : '';
-  const tip = escHtml('Daily Production: ' + dates.join(', ') + ((p.lots || []).length ? '\nLots: ' + p.lots.join(', ') : ''));
+  const tip = escHtml('Production Log: ' + dates.join(', ') + ((p.lots || []).length ? '\nLots: ' + p.lots.join(', ') : ''));
   return `<div title="${tip}" style="font-size:11px;color:var(--muted);cursor:help">Baked ${last ? formatDate(last) : ''}${more} &middot; ${(Number(p.baked_cs) || 0).toFixed(0)} cs</div>`;
 }
 
@@ -4648,7 +4649,7 @@ function renderProductionHealth(pageKey, h) {
       ? `Last mailbox scan for sheets: ${escHtml(agoWords(scan.last_attempt))}${scan.last_ok && scan.last_ok !== scan.last_attempt ? `; last complete scan ${escHtml(agoWords(scan.last_ok))}` : ''}.`
       : 'The nightly mailbox scan for sheets has not reported in yet.';
     html += `<div class="notice notice-red" role="alert">
-      <strong>Daily Production may be out of date.</strong>${pageKey === 'planner' ? ' What has been baked for each PO below comes from these sheets, so the bake queue may overstate what is left.' : ''}
+      <strong>The Production Log may be out of date.</strong>${pageKey === 'planner' ? ' What has been baked for each PO below comes from these sheets, so the bake queue may overstate what is left.' : ''}
       <ul>${reasons}</ul>
       <div style="margin-top:4px;font-size:12px;opacity:.85">${scanLine}</div>
     </div>`;
