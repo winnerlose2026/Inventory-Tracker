@@ -108,15 +108,16 @@ def test_cheney_facilities_share_one_email_to_ross(monkeypatch, tmp_path):
     assert "Ocala, FL:" in sent[0][2] and "Punta Gorda, FL:" in sent[0][2]
 
 
-def test_alcoa_low_stock_goes_to_christy_cc_kim(monkeypatch, tmp_path):
+def test_alcoa_low_stock_goes_to_haider_cc_kim(monkeypatch, tmp_path):
     # Alcoa was watch-only until 2026-12-15; now the buyer gets it, Kim cc'd.
     monkeypatch.setattr(lsa.it, "DATA_DIR", tmp_path)
     sent = []
     monkeypatch.setattr(lsa, "_send", lambda to, cc, s, b, k: (sent.append((to, s, b, cc)) or (True, "sent")))
     monkeypatch.setattr(lsa, "_record", lambda summary, **k: None)
     lsa.run(NOW, inv=_inv(_item("Plain", "Alcoa, TN", 5.0, 10.0)))
-    assert len(sent) == 1 and sent[0][0] == ["christy.dunn@usfoods.com"]
+    assert len(sent) == 1 and sent[0][0] == ["haider.cogollo@usfoods.com"]
     assert "kimberly.cobb@usfoods.com" in sent[0][3]
+    assert "christy.dunn@usfoods.com" not in sent[0][3]
 
 
 def test_po_note_goes_to_each_dcs_buyer():
@@ -126,7 +127,7 @@ def test_po_note_goes_to_each_dcs_buyer():
         "Zebulon, NC": ["maria.hernandez@usfoods.com"],
         "La Mirada, CA": ["robin.bell@usfoods.com"],
         "Chicago, IL": ["gabriel.garcia@usfoods.com"],
-        "Alcoa, TN": ["christy.dunn@usfoods.com"],
+        "Alcoa, TN": ["haider.cogollo@usfoods.com"],
         "Houston, TX": ["tom.foley@usfoods.com", "morgan.cooper@usfoods.com"],
         "Riviera Beach, FL": ["marbelf@cheneybrothers.com"],
         "Ocala, FL": ["marbelf@cheneybrothers.com"],

@@ -171,8 +171,10 @@ WAREHOUSES: "dict[str, dict]" = {
             _rep("Kim Cobb", "kimberly.cobb@usfoods.com"),
             _rep("Christy Dunn", "christy.dunn@usfoods.com", no_chase=True),
         ],
-        # Volunteer State area buyer (Knoxville DC 6H, 2270).
-        "po_buyers": [_buyer("Christy Dunn", "christy.dunn@usfoods.com")],
+        # Knoxville DC 6H, 2270. Christy Dunn (Volunteer State area buyer)
+        # handed the H&H line to Haider Cogollo on 2026-12-22 ("Haider is the
+        # new buyer for this line"), so the "next PO" note goes to him now.
+        "po_buyers": [_buyer("Haider Cogollo", "haider.cogollo@usfoods.com")],
     },
     # NW Houston, DC B2 (13400 Hollister Rd). Foley is the area buyer who cuts
     # the POs and holds the DC on-hand -- he is the ONLY Houston rep we chase,
