@@ -2,8 +2,8 @@
 
 Replaces JD's "Quality Control Log - Packaging Bagels.xlsx": same fields and
 1-5 ratings, plus an issue (type, severity, hold, cases, what was done, open /
-resolved). A lot number is the H&H item code + the bake date, MMDDYY
-(1150122126 = par-bake Plain, 12/21/26), so a check joins to the Daily
+resolved). A lot number is the H&H item code + the bake date, MMDDYYYY
+(115012212026 = par-bake Plain, 12/21/26; the older MMDDYY form, 1150122126, still reads), so a check joins to the Daily
 Production sheets' lots and, through them, to the POs and DCs that got it.
 
 Lots come from both sides: the sheets cover distributor POs, while many checks
@@ -34,7 +34,8 @@ ISSUE_TYPES = ["Shape / size", "Color / bake", "Underweight", "Overweight",
                "Mold / shelf life", "Packaging / label", "Other"]
 SEVERITIES = ["Minor", "Major", "Critical"]
 _ALIASES = {"poppy": "Poppy Seed", "cheddar jalapeno": "Jalapeno Cheddar"}
-_LOT_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})(\d{2})$")
+# <item><MMDDYYYY> (12 digits, current) or <item><MMDDYY> (10 digits, legacy).
+_LOT_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})(\d{4}|\d{2})$")
 MAX_TEXT = 2000
 
 
@@ -53,15 +54,24 @@ def parse_lot(lot) -> dict:
     if not m:
         return out
     code, mm, dd, yy = m.groups()
+    year = int(yy) if len(yy) == 4 else 2000 + int(yy)
     if code in HH_MFG_CODE_TO_VARIETY:
         out.update(variety=HH_MFG_CODE_TO_VARIETY[code], bake_type="ParBake")
     elif code in FULL_BAKE_CODES:
         out.update(variety=FULL_BAKE_CODES[code], bake_type="Full Bake")
     try:
-        out["bake_date"] = date(2000 + int(yy), int(mm), int(dd)).isoformat()
+        out["bake_date"] = date(year, int(mm), int(dd)).isoformat()
     except ValueError:
         pass
     return out
+
+
+def _iso_date(v) -> str:
+    """A stored sheet date as ISO, or '' (the parser can keep a raw MM/DD/YYYY)."""
+    try:
+        return date.fromisoformat(str(v or "").strip()[:10]).isoformat()
+    except ValueError:
+        return ""
 
 
 def _lot(v) -> str:
@@ -267,8 +277,9 @@ def build_lots(production: list, log: list) -> list:
                 continue
             row = get(lot)
             row["variety"] = row["variety"] or line.get("variety") or ""
-            if r.get("production_date"):
-                row["produced"].add(r["production_date"])
+            pd = _iso_date(r.get("production_date"))
+            if pd:
+                row["produced"].add(pd)
             try:
                 cs = float(line.get("cs_count") or 0)
             except (TypeError, ValueError):

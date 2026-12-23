@@ -48,6 +48,29 @@ def test_lot_number_spells_out_the_bagel_and_the_bake_date():
     assert ql.parse_lot("N/A")["variety"] == ""
 
 
+def test_twelve_digit_lot_numbers_decode_like_the_ten_digit_form():
+    assert ql.parse_lot("115812212026") == {"variety": "Everything", "bake_type": "ParBake",
+                                            "bake_date": "2026-12-21"}
+    assert ql.parse_lot("116002102025")["bake_type"] == "Full Bake"
+    assert ql.parse_lot("115099992026")["bake_date"] == ""
+    e, errors = ql.clean_entry(dict(GOOD, lot="115012212026", variety="Sesame", bake_type=""),
+                               date(2026, 12, 23))
+    assert any("is Plain, not Sesame" in x for x in errors)
+    e, errors = ql.clean_entry(dict(GOOD, lot="115012212026", variety="", bake_type=""),
+                               date(2026, 12, 23))
+    assert e["variety"] == "Plain" and e["bake_type"] == "ParBake"
+
+
+def test_a_sheet_with_a_non_iso_date_does_not_break_the_lots():
+    prod = [{"production_date": "12/21/2026", "warehouse": "W", "po_number": "1",
+             "lines": [{"variety": "Plain", "cs_count": 3, "lot_number": "115012212026"}]},
+            {"production_date": "2026-02-30", "warehouse": "W", "po_number": "2",
+             "lines": [{"variety": "Plain", "cs_count": 4, "lot_number": "115012212026"}]}]
+    (lot,) = ql.build_lots(prod, [])
+    assert lot["cases"] == 7 and lot["bake_date"] == "2026-12-21"
+    assert lot["lot_date_odd"] is False and lot["production_dates"] == []
+
+
 def test_clean_entry_fills_from_the_lot_and_scores_out_of_20():
     e, errors = ql.clean_entry(GOOD, date(2026, 12, 23))
     assert not errors and (e["variety"], e["bake_type"]) == ("Plain", "ParBake")
