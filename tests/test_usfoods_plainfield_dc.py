@@ -158,3 +158,17 @@ def test_inventory_csv_repeat_rows_of_one_dc_and_other_dates_are_not_added():
     got, errs = _csv(("Plainfield, IL", 30, "cs", 5, D), ("Plainfield, IL", 28, "cs", 5, D),
                      ("Bensenville, IL", 10, "cs", 5, "2027-01-11"))
     assert [g[1] for g in got] == [30.0, 28.0, 10.0] and not errs
+
+
+def test_inventory_csv_adds_dcs_counted_at_different_times_that_day():
+    """Each DC stamps its own time; the total takes the latest, in any order."""
+    rows = [("Aurora, IL", 30, "cs", 5, f"{D}T05:12:00Z"),
+            ("Plainfield, IL", 56, "cs", 6, f"{D}T05:40:00Z"),
+            ("Aurora, IL", 99, "cs", 5, f"{D}T04:00:00Z")]     # superseded
+    head = "variety,warehouse,quantity,unit,weekly_usage,as_of\n"
+    for order in (rows, rows[::-1]):
+        body = "".join(f'Plain,"{w}",{q},{u},{use},{d}\n' for w, q, u, use, d in order)
+        evs, errs = parse_inventory_csv("US Foods", "inv.csv", (head + body).encode())
+        assert not errs and len(evs) == 1
+        assert evs[0]["item"]["quantity"] == 86.0
+        assert evs[0]["count_date"].startswith(f"{D}T05:40")
