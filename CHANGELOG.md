@@ -4,6 +4,13 @@ All notable changes to the H&H Bagels Inventory Tracker. Versions follow
 [semantic versioning](https://semver.org/); the current version is in `VERSION`
 and is reported live at `/healthz`.
 
+## [1.5.1] — 2026-12-23
+
+### Fixed
+- US Foods **Plainfield** (DC B5), which replaces Bensenville, now rolls up to
+  Chicago, IL: POs, Lineage freight and production sheets. Its first
+  PO (442439B5, 448 cs) had been skipped on every scan since 12/17.
+
 ## [1.5.0] — 2026-12-23
 
 ### Added
