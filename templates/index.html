@@ -104,11 +104,6 @@
     white-space: nowrap;
     flex-shrink: 0;
   }
-  /* Ten tabs: tighten before the last one runs off a laptop screen. */
-  @media (min-width: 1025px) and (max-width: 1640px) {
-    .nav-item { padding-left: 9px; padding-right: 9px; font-size: 13.5px; }
-    .nav-item .nav-icon { display: none; }
-  }
   .nav-item:hover { color: var(--text); background: var(--surface2); }
   .nav-item.active { color: var(--accent); background: var(--surface2); border-bottom-color: var(--accent2); font-weight: 600; }
   .nav-icon { font-size: 16px; width: 18px; text-align: center; }
@@ -793,16 +788,17 @@
     /* Inventory (main): Variety · Status / Counted · Theoretical · On order · Weeks */
     .inv-table.inv-main > tbody > tr.sku-row { --mc: 4; }
     .inv-main > tbody > tr.sku-row > td:nth-child(1) { grid-row: 1; grid-column: 1 / 4; }
-    .inv-main > tbody > tr.sku-row > td:nth-child(9) { grid-row: 1; grid-column: 4; justify-self: end; }
+    .inv-main > tbody > tr.sku-row > td:nth-child(10) { grid-row: 1; grid-column: 4; justify-self: end; }
     .inv-main > tbody > tr.sku-row > td:nth-child(5),
     .inv-main > tbody > tr.sku-row > td:nth-child(6),
-    .inv-main > tbody > tr.sku-row > td:nth-child(7) { display: none !important; }
+    .inv-main > tbody > tr.sku-row > td:nth-child(7),
+    .inv-main > tbody > tr.sku-row > td:nth-child(8) { display: none !important; }
     .inv-main > tbody > tr.sku-row > td:nth-child(2)::before { content: 'Cnt'; }
     .inv-main > tbody > tr.sku-row > td:nth-child(3)::before { content: 'Theo'; }
     .inv-main > tbody > tr.sku-row > td:nth-child(4)::before { display: none; }
     .inv-main > tbody > tr.sku-row > td:nth-child(2) > span + span { display: none; }
-    .inv-main > tbody > tr.sku-row > td:nth-child(8)::before { content: 'Left'; }
-    .inv-main > tbody > tr.sku-row > td:nth-child(9)::before { display: none; }
+    .inv-main > tbody > tr.sku-row > td:nth-child(9)::before { content: 'Left'; }
+    .inv-main > tbody > tr.sku-row > td:nth-child(10)::before { display: none; }
     /* Low-stock alerts: Variety · Status / Qty · On order · Weeks */
     .inv-table:not(.inv-main) > tbody > tr.sku-row, #low-stock-body .inv-table > tbody > tr { --mc: 4; display: grid; }
     .inv-table:not(.inv-main) > tbody > tr > td:nth-child(1) { grid-row: 1; grid-column: 1 / 4; }
@@ -913,9 +909,6 @@
       </div>
       <div class="nav-item" onclick="showPage('pending-pos')">
         <span class="nav-icon">🚛</span> Pending POs
-      </div>
-      <div class="nav-item" onclick="showPage('weekly-usage')">
-        <span class="nav-icon">📊</span> Weekly Usage
       </div>
       <div class="nav-item" id="nav-planner" onclick="showPage('planner')">
         <span class="nav-icon">📋</span> Production Planner
@@ -1508,36 +1501,6 @@
       </div><!-- /prod-runs -->
     </div>
 
-    <!-- Weekly Usage (static/weekly_usage.js) -->
-    <div class="page" id="page-weekly-usage">
-      <div class="page-header">
-        <div>
-          <h1 style="margin-bottom:6px">Weekly Usage</h1>
-          <p class="subtitle" style="margin-bottom:0">Our own usage, worked out from each warehouse&rsquo;s counts and deliveries, next to what the reps send. For comparison only: plans, run-out dates and the daily burn keep using the figure they use today.</p>
-        </div>
-        <div class="btn-group" role="group" aria-label="Weeks shown">
-          <button class="btn btn-ghost btn-sm" id="wu-w-8" onclick="setUsageWeeks(8)">8 weeks</button>
-          <button class="btn btn-ghost btn-sm active" id="wu-w-12" onclick="setUsageWeeks(12)">12 weeks</button>
-          <button class="btn btn-ghost btn-sm" id="wu-w-26" onclick="setUsageWeeks(26)">26 weeks</button>
-        </div>
-      </div>
-      <div id="wu-cards" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:16px;margin-bottom:20px"></div>
-      <div class="card" style="margin-bottom:20px">
-        <div class="card-header"><span class="card-title">Cases used per week, all warehouses</span></div>
-        <div style="padding:12px 20px 16px"><div style="position:relative;height:280px"><canvas id="wu-chart" role="img" aria-label="Our weekly usage against the reps' figure"></canvas></div>
-        <div id="wu-chart-note" style="font-size:12px;color:var(--muted);margin-top:8px"></div></div>
-      </div>
-      <div class="card" style="margin-bottom:20px">
-        <div class="card-header"><span class="card-title">By warehouse</span><span style="font-size:12px;color:var(--muted)">click a warehouse for its SKUs</span></div>
-        <div id="wu-whs" style="overflow-x:auto"></div>
-      </div>
-      <div class="card">
-        <div class="card-header"><span class="card-title">Holiday spikes</span></div>
-        <div id="wu-holidays" style="overflow-x:auto"></div>
-        <div id="wu-notes" style="font-size:12px;color:var(--muted);padding:10px 20px 16px"></div>
-      </div>
-    </div>
-
 <!-- Distributors page merged into Inventory -->
 
     <!-- Activity Log -->
@@ -2053,6 +2016,5 @@
 
 <script src="{{ url_for('static', filename='app.js') }}"></script>
 <script src="{{ url_for('static', filename='quality.js') }}"></script>
-<script src="{{ url_for('static', filename='weekly_usage.js') }}"></script>
 </body>
 </html>

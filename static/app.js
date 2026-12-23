@@ -67,7 +67,6 @@ function refresh(page) {
   else if (page === 'pending-pos') loadPendingPOs();
   else if (page === 'freight') { loadFreight(); loadFreightLeadTimes(); }
   else if (page === 'production') { loadProduction(); loadQuality(); }
-  else if (page === 'weekly-usage') loadWeeklyUsage();
   else if (page === 'planner') loadProductionGuide();
   else if (page === 'traceability') initTraceability();
   else if (page === 'activity') loadActivity();
@@ -723,18 +722,51 @@ function loadInventory() {
   return loadPage('inventory', _loadInventory);
 }
 
+// Usage columns: the rep's figure, then what the warehouse's own counts say
+// (/api/usage/own). Ours stays quiet unless the rep is wildly off.
+let _ownUsage = {};
+function usageCells(item, weekly) {
+  const none = '<span style="color:var(--muted)">&mdash;</span>';
+  const o = _ownUsage[(item.name || '').trim().toLowerCase()];
+  // Read off the item, not `o`: a count-usage SKU's weekly_usage is OUR
+  // figure, and must never pass for the rep's when `o` is missing.
+  const onCounts = item.usage_source === 'counts';
+  const rep = onCounts ? +(item.rep_weekly_usage || 0) : weekly;
+  const repTip = onCounts ? 'What the rep says. This warehouse plans on our figure.' : '';
+  const repCell = `<td data-label="Rep Usage"${repTip ? ` title="${repTip}"` : ''}>${rep > 0 ? rep.toFixed(1) + '/wk' : none}</td>`;
+  // The weeks remaining come from this figure, so always show it.
+  if (!o && onCounts && weekly > 0) return repCell + `<td data-label="Our Usage" title="From our counts and deliveries." style="color:var(--muted)">${weekly.toFixed(1)}/wk</td>`;
+  if (!o) return repCell + `<td data-label="Our Usage" title="Not enough counts yet">${none}</td>`;
+  const tip = [o.plan === 'counts' ? 'From our counts and deliveries.' : `From our counts and deliveries, ${o.days} of the last 28 days.`];
+  if (o.off) tip.push(`The rep's figure is ${o.off === 'high' ? 'well above' : 'well below'} what was used.`);
+  if (o.rep_at) tip.push(`Rep figure from ${formatDate(o.rep_at)}.`);
+  if (o.holidays.length) tip.push(`Includes the run-up to ${o.holidays.join(' and ')}.`);
+  return repCell + `<td data-label="Our Usage" title="${escHtml(tip.join(' '))}" style="${o.off ? 'color:var(--red);font-weight:600' : 'color:var(--muted)'}">${o.own.toFixed(1)}/wk</td>`;
+}
+
+// " (ours 264)" after a warehouse's weekly total: same SKUs on both sides, and
+// not where the total already is our figure.
+function ownTotalNote(items) {
+  const own = items.filter(i => (i.weekly_usage || 0) > 0 || _ownUsage[(i.name || '').trim().toLowerCase()])
+    .map(i => _ownUsage[(i.name || '').trim().toLowerCase()]);
+  if (!own.length || own.some(o => !o || o.plan === 'counts')) return '';
+  return ` <span title="What our counts show was used, 4-week average">(ours ${own.reduce((a, o) => a + o.own, 0).toFixed(0)})</span>`;
+}
+
 async function _loadInventory(soft) {
   // Inventory now uses the grouped (distributor -> warehouse -> SKU) layout
   // that used to live on the Distributors tab. It also pulls the lot map
   // so each row can expand a lot-history sub-table.
   // Inventory is the landing page now. Build the grouped data once and feed
   // it to the Low Stock Alerts card so its rows match the table exactly.
-  const [groups, lotMap, insights, hiddenSkus] = await Promise.all([
+  const [groups, lotMap, insights, hiddenSkus, own] = await Promise.all([
     api('/api/distributors'),
     api('/api/production/lots-by-pair').catch(soft('lot history', {})),
     api('/api/insights').catch(soft('count checks and order suggestions', null)),
     api('/api/hidden-skus').catch(soft('the hidden-SKU list', [])),
+    api('/api/usage/own').catch(soft('our own usage', null)),
   ]);
+  _ownUsage = (own && own.items) || {};
   window._hiddenSkus = Array.isArray(hiddenSkus) ? hiddenSkus : [];
   window._lotMapByPair = lotMap || {};
   window._insights = (insights && insights.ok) ? insights : null;
@@ -797,22 +829,23 @@ async function _loadInventory(soft) {
               </div>
               <div style="color:var(--muted);font-size:12px">
                 ${w.item_count} SKU(s) &middot; ${w.total_quantity.toFixed(0)} units &middot; $${w.total_value.toFixed(2)}
-                &middot; ${whWeekly.toFixed(0)}/wk
+                &middot; ${whWeekly.toFixed(0)}/wk${ownTotalNote(w.items)}
                 ${whLow > 0 ? ` &middot; <span style="color:var(--red)">${whLow} low/out</span>` : ''}
                 ${whShort > 0 ? ` &middot; <span style="color:var(--yellow)">${whShort} short</span>` : ''}
               </div>
             </div>
             <table class="inv-table inv-main">
               <colgroup>
-                <col style="width:23%">
+                <col style="width:22%">
                 <col style="width:11%">
                 <col style="width:9%">
                 <col style="width:12%">
                 <col style="width:5%">
                 <col style="width:7%">
-                <col style="width:10%">
-                <col style="width:11%">
-                <col style="width:12%">
+                <col style="width:8%">
+                <col style="width:8%">
+                <col style="width:9%">
+                <col style="width:9%">
               </colgroup>
               <thead>
                 <tr>
@@ -820,7 +853,8 @@ async function _loadInventory(soft) {
                   <th title="The distributor's latest count (actual)">Counted</th>
                   <th title="Today's estimate: the latest count, plus deliveries since, minus the daily usage burn">Theoretical</th>
                   <th>On Order</th><th>Unit</th><th>Price</th>
-                  <th>Weekly Usage</th><th><span class="wks-full">Weeks Remaining</span><span class="wks-abbr">Wks</span></th><th>Status</th>
+                  <th title="The weekly usage the warehouse's rep reports">Rep Usage</th>
+                  <th title="What the counts and deliveries show was used, 4-week average. Red = the rep is off by half or more">Our Usage</th><th><span class="wks-full">Weeks Remaining</span><span class="wks-abbr">Wks</span></th><th>Status</th>
                 </tr>
               </thead>
               <tbody>
@@ -861,7 +895,7 @@ async function _loadInventory(soft) {
                     <td data-label="On Order">${renderOnOrder(i)}</td>
                     <td data-label="Unit">${escHtml(i.unit)}</td>
                     <td data-label="Price">${i.price > 0 ? '$' + i.price.toFixed(2) : '<span style="color:var(--muted)">&mdash;</span>'}</td>
-                    <td data-label="Weekly Usage">${weekly > 0 ? weekly.toFixed(1) + '/wk' : '<span style="color:var(--muted)">&mdash;</span>'}</td>
+                    ${usageCells(i, weekly)}
                     <td data-label="Weeks Remaining" style="${weeksColor}">${weeks !== null ? weeks.toFixed(1) + ' wk' : '<span style="color:var(--muted)">&mdash;</span>'}</td>
                     <td data-label="Status">${stat.badge}</td>
                   </tr>
@@ -878,7 +912,7 @@ async function _loadInventory(soft) {
                     const activeCount = lots.filter(L => !L.is_in_transit && (L.cs_remaining ?? L.cs ?? 0) > 0).length;
                     const depletedCount = lots.filter(L => !L.is_in_transit && (L.cs_remaining ?? L.cs ?? 0) <= 0 && (L.cs_produced ?? 0) > 0).length;
                     return `<tr id="${rowId}" class="lot-detail-row" style="display:none;background:var(--surface-alt,#f7f7f9)">
-                    <td colspan="9" style="padding:8px 16px 12px 30px">
+                    <td colspan="10" style="padding:8px 16px 12px 30px">
                       <div style="font-size:12px;color:var(--muted);margin-bottom:6px">
                         <strong style="color:var(--text)">FIFO &middot; oldest production date first.</strong>
                         ${lots.length} lot${lots.length === 1 ? '' : 's'} &middot;
