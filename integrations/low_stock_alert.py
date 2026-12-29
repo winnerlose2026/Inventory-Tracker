@@ -18,6 +18,9 @@ Rules (chosen by JD 12/14/2026):
   * What triggers: a SKU whose on-hand is OUT / Low / Short AND whose on-hand
     plus open POs is still under 6 weeks. A PO already on its way that covers
     the gap means nobody is asked for one they already cut.
+  * Never: LTO categories, or a discontinued variety (planning_config
+    "ordering.discontinued_varieties") -- on 12/22 and 12/29/2026 the note
+    asked buyers for Whole Wheat Everything after JD had discontinued it.
   * Cadence: weekly while anything is still Short/Low -- at most one email
     per warehouse per ISO week (data/low_stock_alert_state.json), sent
     Tuesday afternoon by the in-process scheduler, after Monday's reports and
@@ -41,6 +44,7 @@ import inventory_tracker as it
 from core.stock_status import (LOW, LOW_WEEKS, OUT, SEVERITY, SHORT,
                                SHORT_WEEKS, classify, needs_attention)
 from core.util import business_dt, business_now
+from integrations.planning_config import discontinued_set
 
 FEED = "low-stock-alert"
 ISSUE_PREFIX = "low-stock-alert"
@@ -88,7 +92,8 @@ def _iso_week(now: datetime) -> str:
 
 def evaluate(inv: dict, now: "datetime | None" = None, *,
              exclude_categories=DEFAULT_EXCLUDE_CATEGORIES,
-             count_max_days: float = DEFAULT_COUNT_MAX_DAYS) -> list:
+             count_max_days: float = DEFAULT_COUNT_MAX_DAYS,
+             discontinued: "set | None" = None) -> list:
     """Per warehouse (US Foods + Cheney): the SKUs to warn about.
 
     Returns [{warehouse, distributor, count_as_of, count_age_days, stale,
@@ -96,6 +101,7 @@ def evaluate(inv: dict, now: "datetime | None" = None, *,
                        on_order, weeks_with_on_order, status, runout_date}]}]
     -- only warehouses with at least one line. Pure."""
     now = now or business_now()
+    gone = discontinued_set() if discontinued is None else discontinued
     by_wh: dict = {}
     for key, item in (inv or {}).items():
         if not isinstance(item, dict) or item.get("hidden"):
@@ -112,6 +118,8 @@ def evaluate(inv: dict, now: "datetime | None" = None, *,
                    > (business_dt(rec["count_as_of"]) or datetime.min)):
             rec["count_as_of"] = lc
         if (item.get("category") or "") in set(exclude_categories or ()):
+            continue
+        if _variety(item, key).lower() in gone:
             continue
         weekly = _f(item.get("weekly_usage"))
         if weekly <= 0:
@@ -305,7 +313,8 @@ def run(now: "datetime | None" = None, *, send: bool = True, force: bool = False
     max_age = float((cfg.get("data_age") or {}).get("count_max_days") or DEFAULT_COUNT_MAX_DAYS)
     if inv is None:
         inv = it.load_inventory()
-    whs = evaluate(inv, now, exclude_categories=excl, count_max_days=max_age)
+    whs = evaluate(inv, now, exclude_categories=excl, count_max_days=max_age,
+                   discontinued=discontinued_set(cfg))
     if warehouses:
         want = {w.strip().lower() for w in warehouses}
         whs = [w for w in whs if w["warehouse"].lower() in want]

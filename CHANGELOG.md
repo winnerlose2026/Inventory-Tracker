@@ -4,6 +4,18 @@ All notable changes to the H&H Bagels Inventory Tracker. Versions follow
 [semantic versioning](https://semver.org/); the current version is in `VERSION`
 and is reported live at `/healthz`.
 
+## [1.5.3] — 2026-12-29
+
+### Fixed
+- **Whole Wheat Everything** (discontinued November 2026) is no longer
+  suggested anywhere: not in the weekly low-stock emails, Suggested Orders
+  (including as pallet filler) or Buffer Watch. It stays on the Inventory tab
+  while the DCs sell through. The list is `ordering.discontinued_varieties`
+  in the planning config.
+
+### Changed
+- Cheney "next PO" notes go to Jordan Beller; Marbel Fox left Cheney.
+
 ## [1.5.2] — 2026-12-23
 
 ### Changed

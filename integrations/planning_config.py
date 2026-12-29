@@ -20,6 +20,12 @@ _VARIETIES = [
     "Whole Wheat Everything",
 ]
 
+# Varieties H&H no longer makes. They stay on the Inventory tab while the DCs
+# sell through, but nothing may suggest, pad or ask for a reorder. JD told
+# US Foods (11/12/2026) and Cheney (11/13) to stop ordering Whole Wheat
+# Everything; "nobody should be reordering that anymore" (12/29/2026).
+DISCONTINUED_VARIETIES = ["Whole Wheat Everything"]
+
 _WAREHOUSES = [
     {"distributor": "US Foods", "warehouse": "Manassas, VA", "region": "Mid-Atlantic", "transit_days": 7, "transfer_group": None},
     {"distributor": "US Foods", "warehouse": "Zebulon, NC", "region": "Southeast", "transit_days": 7, "transfer_group": None, "min_po_pallets": 6},
@@ -81,6 +87,7 @@ DEFAULTS = {
         "count_usage_warehouses": ["Houston, TX"],
         "horizon_days": 56,
         "exclude_categories": ["bagels-lto"],
+        "discontinued_varieties": list(DISCONTINUED_VARIETIES),
         # Seasonal uplift on daily demand (and so on safety stock) for the
         # dates in each window -- "MM-DD" both ends, inclusive; a window may
         # wrap the year end. Edit or empty this list in
@@ -280,6 +287,15 @@ def production_weekdays(cfg: dict | None = None) -> list:
 def weekly_capacity_cs(cfg: dict | None = None) -> float:
     cfg = cfg if cfg is not None else load_planning_config()
     return daily_capacity_cs(cfg) * (len(production_weekdays(cfg)) or 5)
+
+
+def discontinued_set(cfg: dict | None = None) -> set:
+    """Lowercased names in "ordering.discontinued_varieties" (the built-in
+    list when the config doesn't carry the key; an empty list means none)."""
+    names = ((cfg or {}).get("ordering") or {}).get("discontinued_varieties")
+    if names is None:
+        names = DISCONTINUED_VARIETIES
+    return {str(n).strip().lower() for n in names}
 
 
 def planning_inventory(inv: dict, cfg: dict | None = None, *,
