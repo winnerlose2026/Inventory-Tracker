@@ -51,7 +51,7 @@ watch_only      True = the warehouse is watched but never chased (every rep
 po_buyers       who actually cuts the distributor's POs for this DC (name,
                 email). The weekly low-stock "next PO" note goes TO them, with
                 the covering reps cc'd (JD 12/15/2026: the reps were forwarding
-                it -- Thomas Paxson to Lisa Athey, Michael Ross to Marbel Fox).
+                it -- Thomas Paxson to Lisa Athey, Michael Ross to Cheney's buyer).
                 Taken from US Foods' PO confirmations / Cheney's PO threads.
                 Not the same list as the reps: a buyer can be no_chase for the
                 weekly report (Maria, Christy) and still be the PO buyer.
@@ -89,7 +89,7 @@ def _rep(name: str, email: str, parser: str = "usf-report", *,
 
 
 _ROSS = ("Michael Ross", "mross@cheneybrothers.com", "cheney-workbook")
-_MARBEL = ("Marbel Fox", "marbelf@cheneybrothers.com")
+_BELLER = ("Jordan Beller", "jbeller@cheneybrothers.com")
 
 # Warehouse labels match seed_bagels.py exactly. Multiple reps can cover one
 # warehouse; any one of them sending a genuine report clears it.
@@ -198,29 +198,32 @@ WAREHOUSES: "dict[str, dict]" = {
     },
     # Cheney: Michael Ross sends ONE report (per-facility workbooks) covering
     # all three FL facilities, so his address is listed against each.
-    # Marbel Fox's team cuts the Cheney POs for all three (Ross: "I will ...
-    # send to Marbel and her team", 12/15/2026).
+    # Jordan Beller, Category Manager, handles the Cheney POs for all three. He
+    # replaced Marbel Fox, who left Cheney ("Marbel no longer works for Cheney,
+    # please include me instead" -- Beller 12/28/2026; Ross confirmed 12/29).
     "Riviera Beach, FL": {
         "distributor": CHENEY, "chase_variant": CHASE_STANDARD,
         "watch_only": False, "reps": [_rep(*_ROSS)],
-        "po_buyers": [_buyer(*_MARBEL)],
+        "po_buyers": [_buyer(*_BELLER)],
     },
     "Ocala, FL": {
         "distributor": CHENEY, "chase_variant": CHASE_STANDARD,
         "watch_only": False, "reps": [_rep(*_ROSS)],
-        "po_buyers": [_buyer(*_MARBEL)],
+        "po_buyers": [_buyer(*_BELLER)],
     },
     "Punta Gorda, FL": {
         "distributor": CHENEY, "chase_variant": CHASE_STANDARD,
         "watch_only": False, "reps": [_rep(*_ROSS)],
-        "po_buyers": [_buyer(*_MARBEL)],
+        "po_buyers": [_buyer(*_BELLER)],
     },
 }
 
 # Addresses that must never receive an automated email, whatever a task's own
 # list says. Every no_chase rep is on it by construction (never_email());
 # list here only addresses that are NOT reps in the table above.
-NEVER_EMAIL_EXTRA: "tuple[str, ...]" = ()
+NEVER_EMAIL_EXTRA: "tuple[str, ...]" = (
+    "marbelf@cheneybrothers.com",   # Marbel Fox left Cheney (12/2026)
+)
 
 
 # --------------------------------------------------------------------------- #

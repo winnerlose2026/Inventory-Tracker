@@ -124,6 +124,7 @@ def test_watch_only_never_email_and_chase_variants():
     assert RR.never_email() == ["5o-dl-streetsalescoordination@usfoods.com",
                                 "charles.youngblood@usfoods.com",
                                 "christy.dunn@usfoods.com",
+                                "marbelf@cheneybrothers.com",
                                 "maria.hernandez@usfoods.com",
                                 "ozzy.corut@usfoods.com",
                                 "usfcustomercontact@usfoods.com"]

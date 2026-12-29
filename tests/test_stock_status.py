@@ -102,9 +102,9 @@ def test_cheney_facilities_share_one_email_to_ross(monkeypatch, tmp_path):
     inv = _inv(_item("Plain", "Ocala, FL", 40.0, 10.0, dist="Cheney Brothers"),
                _item("Plain", "Punta Gorda, FL", 25.0, 10.0, dist="Cheney Brothers"))
     lsa.run(NOW, inv=inv)
-    assert len(sent) == 1 and sent[0][0] == ["marbelf@cheneybrothers.com"]
+    assert len(sent) == 1 and sent[0][0] == ["jbeller@cheneybrothers.com"]
     assert sent[0][3] == ["mross@cheneybrothers.com", "jd@hhbagels.com", "isaiah@hhbagels.com"]
-    assert "Hi Marbel," in sent[0][2]
+    assert "Hi Jordan," in sent[0][2]
     assert "Ocala, FL:" in sent[0][2] and "Punta Gorda, FL:" in sent[0][2]
 
 
@@ -129,10 +129,14 @@ def test_po_note_goes_to_each_dcs_buyer():
         "Chicago, IL": ["gabriel.garcia@usfoods.com"],
         "Alcoa, TN": ["haider.cogollo@usfoods.com"],
         "Houston, TX": ["tom.foley@usfoods.com", "morgan.cooper@usfoods.com"],
-        "Riviera Beach, FL": ["marbelf@cheneybrothers.com"],
-        "Ocala, FL": ["marbelf@cheneybrothers.com"],
-        "Punta Gorda, FL": ["marbelf@cheneybrothers.com"],
+        "Riviera Beach, FL": ["jbeller@cheneybrothers.com"],
+        "Ocala, FL": ["jbeller@cheneybrothers.com"],
+        "Punta Gorda, FL": ["jbeller@cheneybrothers.com"],
     }
+    # Nobody on the never-email list (people who left included) is a buyer.
+    buyers = {a for wh in RR.WAREHOUSES for a in RR.po_recipients(wh)}
+    assert "marbelf@cheneybrothers.com" in RR.never_email()
+    assert not buyers & set(RR.NEVER_EMAIL_EXTRA)
     groups = lsa.group_by_recipients([{"warehouse": "Manassas, VA"}])
     assert groups[0][0] == ["lisa.athey@usfoods.com"]
     assert groups[0][1] == ["thomas.paxson@usfoods.com", "jasmin.gomez@usfoods.com"]
