@@ -74,6 +74,28 @@ def test_alert_counts_on_order_and_skips_ok_lto_and_other_distributors():
     assert not whs[0]["stale"]
 
 
+def test_discontinued_variety_is_never_reordered():
+    # 12/29/2026: the rep note and Suggested Orders both asked for Whole Wheat
+    # Everything after JD discontinued it. Its near-namesakes still count.
+    names = ("Whole Wheat Everything", "Whole Wheat", "Everything")
+    inv = _inv(*[_item(v, "Manassas, VA", 20.0, 10.0) for v in names])
+    whs = lsa.evaluate(inv, NOW)
+    assert {l["variety"] for l in whs[0]["lines"]} == {"Whole Wheat", "Everything"}
+    cfg = load_planning_config()
+    w = plan_orders(inv, cfg, "reps", now=NOW)["warehouses"][0]
+    cuts = [w["order_now"], *w["projected_orders"]]
+    assert cuts and all(l["variety"] != names[0] for o in cuts for l in o["lines"])
+    assert {l["variety"] for l in w["order_now"]["lines"]} == {"Whole Wheat", "Everything"}
+    # Low on nothing but the discontinued bagel: no email, no suggested order.
+    only = _inv(_item(names[0], "Riviera Beach, FL", 10.0, 12.0, dist="Cheney Brothers"),
+                _item("Plain", "Riviera Beach, FL", 900.0, 10.0, dist="Cheney Brothers"))
+    assert lsa.evaluate(only, NOW) == []
+    assert not plan_orders(only, cfg, "reps", now=NOW)["warehouses"][0]["order_now"]
+    # The list is config: emptying it brings the variety back.
+    cfg["ordering"]["discontinued_varieties"] = []
+    assert plan_orders(only, cfg, "reps", now=NOW)["warehouses"][0]["order_now"]
+
+
 def test_stale_count_is_held_and_weekly_marker(monkeypatch, tmp_path):
     monkeypatch.setattr(lsa.it, "DATA_DIR", tmp_path)
     sent = []

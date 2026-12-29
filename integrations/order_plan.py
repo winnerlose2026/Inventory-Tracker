@@ -36,6 +36,7 @@ from datetime import datetime, timedelta
 
 from core.stock_status import SHORT_WEEKS, classify
 from core.util import business_dt, business_now, naive_local_dt
+from integrations.planning_config import discontinued_set
 
 ORDER_DEFAULTS = {
     "lead_days": 30, "review_days": 7, "safety_days_top4": 14,
@@ -213,11 +214,13 @@ def plan_orders(inv: dict, cfg: dict, basis: str = "reps",
 
     by_wh: dict = {}
     excluded = set()
+    gone = discontinued_set(cfg)
     for key, it in inv.items():
         if (it.get("distributor") or "") not in oc["distributors"]:
             continue
         variety = _variety(it.get("name") or key)
-        if (it.get("category") or "") in oc["exclude_categories"]:
+        if ((it.get("category") or "") in oc["exclude_categories"]
+                or variety.lower() in gone):
             excluded.add(variety)
             continue
         wk, used_basis = usage_rate(it, key, basis, count_items, oc)

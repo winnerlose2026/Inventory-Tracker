@@ -181,6 +181,16 @@ def test_buffer_watch_skips_hidden_and_finished_lto():
     assert g["buffer_watch"] == []
 
 
+def test_buffer_watch_skips_discontinued_varieties():
+    vs = ("Whole Wheat Everything", "Whole Wheat")
+    inv = {v: {"name": f"{v} Bagel 4oz [USF - Chicago]", "category": "bagels",
+               "distributor": "US Foods", "warehouse": "Chicago, IL", "quantity": 1} for v in vs}
+    demand = [{"warehouse": "Chicago, IL", "variety": v, "rate_cs_per_day": 5.0, "stale": False}
+              for v in vs]
+    g = build_production_guide(inv, [], demand, CFG, now=NOW)
+    assert [b["variety"] for b in g["buffer_watch"]] == ["Whole Wheat"]
+
+
 def test_planning_inventory_filter():
     from integrations.planning_config import planning_inventory
     inv = {"a": {"hidden": True}, "b": {"category": "bagels-lto"}, "c": {}}

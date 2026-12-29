@@ -46,6 +46,7 @@ def build_production_guide(inv: dict, ledger: list, demand_rows: list,
     pallet = int(config.get("pallet_cs") or 56)
     cap = config.get("capacity") or {}
     from integrations.planning_config import (daily_capacity_cs,
+                                              discontinued_set,
                                               production_weekdays)
     dep_day = float(cap.get("dependable_cs_per_day") or 224)
     # ONE daily cap for the whole page: the load table and bake schedule use
@@ -57,6 +58,7 @@ def build_production_guide(inv: dict, ledger: list, demand_rows: list,
     wk_max = max_day * prod_days
     today = now.date()
     excl_cats = set(((config.get("ordering") or {}).get("exclude_categories")) or [])
+    gone = discontinued_set(config)
     prio = {d: i for i, d in enumerate(config.get("distributor_priority")
             or ["US Foods", "Cheney Brothers", "Chefs Warehouse"])}
     top4 = set(config.get("top4") or [])
@@ -184,11 +186,14 @@ def build_production_guide(inv: dict, ledger: list, demand_rows: list,
     # =====================================================================
     onhand, dist_of = {}, {}
     for key, item in (inv or {}).items():
-        # Hidden SKUs and finished LTOs are not a build-ahead risk.
+        # Hidden SKUs, finished LTOs and discontinued varieties are not a
+        # build-ahead risk.
         if item.get("hidden") or (item.get("category") or "") in excl_cats:
             continue
         wh = item.get("warehouse") or ""
         var = _variety(item.get("name") or key)
+        if var.lower() in gone:
+            continue
         onhand[(wh, var)] = onhand.get((wh, var), 0.0) + float(item.get("quantity") or 0)
         dist_of[wh] = item.get("distributor") or dist_of.get(wh, "")
     rate_of = {(r["warehouse"], r["variety"]): float(r.get("rate_cs_per_day") or 0) for r in demand_rows or []}
