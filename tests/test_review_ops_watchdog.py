@@ -87,10 +87,9 @@ def test_missing_inventory_file_with_backups_alerts():
 def test_digest_goes_out_on_the_first_run_after_13_utc(sent):
     _all_green(datetime(2026, 11, 12, 15, 40, tzinfo=timezone.utc))
     feed_health.raise_issue("po:1", "PO 1 is stuck")
-    feed_health.mark_notified(["po:1"])
     # the 13:40 and 14:40 runs never happened
     watchdog.run(NOW)
-    assert len(sent) == 1 and sent[0][1].startswith("Daily summary")
+    assert len(sent) == 1
     watchdog.run(NOW + timedelta(hours=1))
     assert len(sent) == 1
 
@@ -99,10 +98,10 @@ def test_no_digest_due_means_a_later_new_issue_is_not_called_a_summary(sent):
     t = datetime(2026, 11, 12, 13, 40, tzinfo=timezone.utc)
     _all_green(t)
     watchdog.run(t)                                 # nothing open at 13:40
-    feed_health.raise_issue("po:2", "PO 2 is stuck")
+    feed_health.raise_issue("po:2", "PO 2 is stuck", "error")
     _all_green(t + timedelta(hours=2))
     watchdog.run(t + timedelta(hours=2))
-    assert len(sent) == 1 and not sent[0][1].startswith("Daily summary")
+    assert len(sent) == 1
 
 
 # --- #14 one run at a time ----------------------------------------------

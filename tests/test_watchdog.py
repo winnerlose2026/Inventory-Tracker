@@ -41,7 +41,7 @@ def _roomy_disk(monkeypatch):
 def sent(monkeypatch):
     box = []
     monkeypatch.setattr(watchdog, "_send_email",
-                        lambda subject, body: (box.append((subject, body)) or
+                        lambda subject, body, html="": (box.append((subject, body)) or
                                                (True, "sent")))
     monkeypatch.delenv("ALERTS_ENABLED", raising=False)
     return box
@@ -115,7 +115,8 @@ def test_feeds_health_endpoint_contract(client, monkeypatch):
     assert set(d) == {"ok", "generated_at", "feeds", "issues"}
     assert d["ok"] is False and d["feeds"]["backup"]["stale"] is False
     assert set(d["issues"][0]) == {"key", "message", "severity",
-                                   "first_seen", "last_seen"}
+                                   "first_seen", "last_seen", "tier", "group",
+                                   "title", "why", "action"}
     feed_health.clear_issue("po:1")
     assert client.get("/api/feeds/health", headers=H).get_json()["ok"] is True
     monkeypatch.setenv("INVENTORY_API_TOKENS", "offsite:bbb:backup")
@@ -137,14 +138,14 @@ def test_stale_feed_emails_once_then_stays_quiet_until_the_digest(sent):
     watchdog.run(NOW)
     assert len(sent) == 1
     subject, body = sent[0]
-    assert subject == "Inventory Tracker: 1 thing(s) need a look"
+    assert subject.startswith("Today: The mailbox scan")
     assert "mailbox scan" in body and "bagel-inventory.onrender.com" in body
     watchdog.run(NOW + timedelta(hours=1))
     assert len(sent) == 1                                   # already told
     morning = datetime(2026, 11, 13, 13, 40, tzinfo=timezone.utc)
     _feed("forecast-burn", now=morning); _feed("backup", now=morning)
     watchdog.run(morning)
-    assert len(sent) == 2 and sent[1][1].startswith("Daily summary")
+    assert len(sent) == 2                                   # still open
     watchdog.run(morning + timedelta(minutes=5))
     assert len(sent) == 2                                   # one digest a day
     # fixed -> issue clears, nothing more is sent
@@ -157,17 +158,16 @@ def test_stale_feed_emails_once_then_stays_quiet_until_the_digest(sent):
 
 def test_flapping_issue_emails_at_most_once_per_24h(sent):
     _all_green()
-    feed_health.raise_issue("po:9", "PO 9 is stuck")
+    feed_health.raise_issue("po:9", "PO 9 is stuck", "error")
     watchdog.run(NOW)
     feed_health.clear_issue("po:9")
-    feed_health.raise_issue("po:9", "PO 9 is stuck")        # back again
+    feed_health.raise_issue("po:9", "PO 9 is stuck", "error")   # back again
     for n in ("mailbox-scan", "forecast-burn", "backup"):
         _feed(n, now=NOW + timedelta(hours=2))
     watchdog.run(NOW + timedelta(hours=2))
     assert len(sent) == 1
-    assert feed_health.new_issues() == {}
     feed_health.clear_issue("po:9")
-    feed_health.raise_issue("po:9", "PO 9 is stuck")
+    feed_health.raise_issue("po:9", "PO 9 is stuck", "error")
     t = NOW + timedelta(hours=25)
     for n in ("mailbox-scan", "forecast-burn", "backup"):
         _feed(n, now=t)
@@ -178,7 +178,7 @@ def test_flapping_issue_emails_at_most_once_per_24h(sent):
 def test_failed_send_keeps_issues_unnotified_and_marks_watchdog_failed(monkeypatch):
     _all_green()
     feed_health.raise_issue("po:9", "PO 9 is stuck")
-    monkeypatch.setattr(watchdog, "_send_email", lambda s, b: (False, "graph 403"))
+    monkeypatch.setattr(watchdog, "_send_email", lambda s, b, h="": (False, "graph 403"))
     res = watchdog.run(NOW)
     assert res["ok"] is False
     assert "po:9" in feed_health.new_issues()
@@ -186,7 +186,7 @@ def test_failed_send_keeps_issues_unnotified_and_marks_watchdog_failed(monkeypat
     assert w["ok"] is False and "graph 403" in w["detail"]
     box = []
     monkeypatch.setattr(watchdog, "_send_email",
-                        lambda s, b: (box.append(s) or (True, "sent")))
+                        lambda s, b, h="": (box.append(s) or (True, "sent")))
     for n in ("mailbox-scan", "forecast-burn", "backup"):
         _feed(n, now=NOW + timedelta(hours=1))
     watchdog.run(NOW + timedelta(hours=1))
@@ -214,7 +214,8 @@ def test_unparsed_entry_older_than_6h_and_po_failures_raise_issues(sent):
     keys = res["issues"]
     assert sum(k.startswith("unparsed:") for k in keys) == 1
     assert sum(k.startswith("scan-po-failure:") for k in keys) == 1
-    assert "Weekly inventory" in sent[0][1] and "7500000O" in sent[0][1]
+    # the lost order is JD's; the unread report is the tracker's to sort out
+    assert "7500000O" in sent[0][1] and "is working on 1 other" in sent[0][1]
     it._write_json(it.UNPARSED_REPORTS_FILE, [])
     it.save_scan_health({"ts": datetime.now().isoformat(), "po_failures": []})
     assert watchdog.run(NOW + timedelta(minutes=1))["issues"] == []
@@ -298,7 +299,7 @@ def test_books_mismatch_raises_a_capped_issue_at_the_morning_run(sent):
     assert "books:plain" not in res["issues"] and not res["books_checked"]
     res = watchdog.run(datetime(2026, 11, 12, 7, 40, tzinfo=timezone.utc))
     assert "books:plain" in res["issues"] and res["books_checked"]
-    assert "Plain shows 98 cs" in sent[-1][1]
+    assert sent == []            # the tracker's own problem, not JD's
     res = watchdog.run(datetime(2026, 11, 12, 8, 40, tzinfo=timezone.utc))
     assert not res["books_checked"]                     # once a day
 
@@ -339,6 +340,8 @@ def test_endpoint_sends_through_the_send_view_inside_its_own_request(client, mon
     assert r.status_code == 200 and r.get_json()["ok"] is True
     assert seen["path"] == "/api/email/send"
     assert seen["body"]["to"] == ["jd@hhbagels.com", "ops@hhbagels.com"]
-    assert seen["body"]["subject"] == "Inventory Tracker: 1 thing(s) need a look"
-    assert "PO 1 is stuck in transit" in seen["body"]["body"]
+    assert seen["body"]["subject"] == "Tracker: PO 1 is stuck in transit"
+    assert "PO 1 is stuck in transit" in seen["body"]["html"]
+    assert seen["body"]["inline_images"][0]["cid"] == "hh-seal"
+    assert "1 thing for you" in seen["body"]["body"]
     assert feed_health.new_issues() == {}

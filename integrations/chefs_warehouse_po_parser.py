@@ -77,6 +77,11 @@ from typing import Optional
 
 import pypdf
 
+try:
+    from .hh_mfg_codes import HH_MFG_CODE_TO_VARIETY
+except ImportError:  # standalone / test use
+    from hh_mfg_codes import HH_MFG_CODE_TO_VARIETY  # type: ignore
+
 
 # ---------------------------------------------------------------------------
 # Reference data
@@ -182,6 +187,74 @@ CW_DESCRIPTION_TO_VARIETY: dict[str, str] = {
 }
 
 
+# CW catalog item # -> H&H variety, for the items seen on real POs. The item
+# number is what CW never re-words: PO 1291179 and 1293018 (Dec 2026) printed
+# 10507825 as "BAGELS EVERYTHING" instead of "BAGELS HH EVERYTHING".
+CW_ITEM_TO_VARIETY: dict[str, str] = {
+    "10507796": "Plain",
+    "10507809": "Sesame",
+    "10507817": "Cinnamon Raisin",
+    "10507825": "Everything",
+    "10507833": "Assorted",
+    "10531083": "Whole Wheat",
+}
+
+_CW_NOISE_RE = re.compile(r"\b(?:BAGELS?|H\s*&\s*H|HH)\b|[^A-Z ]")
+
+
+def _flavor_words(desc: str) -> str:
+    """The description without "BAGEL(S)", "HH" / "H&H" and punctuation."""
+    return " ".join(_CW_NOISE_RE.sub(" ", (desc or "").upper()).split())
+
+
+_CW_FLAVOR_TO_VARIETY: dict[str, str] = {
+    **{_flavor_words(v): v for v in HH_MFG_CODE_TO_VARIETY.values()},
+    **{_flavor_words(d): v for d, v in CW_DESCRIPTION_TO_VARIETY.items()}}
+
+
+def resolve_variety(cw_item: str, desc: str, learned: Optional[dict] = None) -> str:
+    """The H&H variety of a CW line, or "" when it cannot be told for sure.
+
+    In order: the exact description; the flavor words alone (CW drops or adds
+    "HH" at will); the CW item number, from the list above or from ``learned``
+    (item # -> variety, built from POs already on file). When the flavor words
+    and the item number name DIFFERENT varieties nothing is guessed."""
+    key = " ".join((desc or "").upper().split())
+    exact = CW_DESCRIPTION_TO_VARIETY.get(key, "")
+    if exact:
+        return exact
+    item = (cw_item or "").strip().upper()
+    base = item[:-3] if item.endswith("SLD") else item
+    sliced = item.endswith("SLD") or key.endswith(" SLICED")
+    by_words = _CW_FLAVOR_TO_VARIETY.get(_flavor_words(key), "")
+    by_item = CW_ITEM_TO_VARIETY.get(base) or (learned or {}).get(base) or ""
+    if by_item and sliced:
+        by_item = f"{by_item} Sliced"
+    if by_words and sliced and not by_words.endswith(" Sliced"):
+        by_words = f"{by_words} Sliced"
+    if by_words and by_item and by_words != by_item:
+        return ""
+    return by_words or by_item
+
+
+def learned_items(records: list) -> dict:
+    """{CW item #: variety} from the POs on file, so an item CW has sent once
+    under a name we know is recognised under any later name. An item seen with
+    two varieties is left out."""
+    seen: dict = {}
+    for rec in records or []:
+        for ln in (rec or {}).get("lines") or []:
+            item = str(ln.get("cw_item") or "").strip().upper()
+            variety = str(ln.get("variety") or "").strip()
+            if not item.startswith("105") or not variety:
+                continue
+            base = item[:-3] if item.endswith("SLD") else item
+            if variety.endswith(" Sliced"):
+                variety = variety[: -len(" Sliced")]
+            seen.setdefault(base, set()).add(variety)
+    return {k: next(iter(v)) for k, v in seen.items() if len(v) == 1}
+
+
 def _case_size_from_pack(pack: str) -> Optional[int]:
     """Pack '10/6 CT' = 10 sleeves of 6 = 60 bagels/case."""
     m = re.match(r"^\s*(\d+)\s*/\s*(\d+)\s*$", pack or "")
@@ -284,8 +357,9 @@ def _extract_text(pdf_bytes: bytes) -> str:
     return "\n".join((p.extract_text() or "") for p in reader.pages)
 
 
-def parse_po_pdf(pdf_bytes: bytes, dc_code: str = "") -> ChefsWarehousePO:
-    return parse_po_text(_extract_text(pdf_bytes), dc_code=dc_code)
+def parse_po_pdf(pdf_bytes: bytes, dc_code: str = "",
+                 learned: Optional[dict] = None) -> ChefsWarehousePO:
+    return parse_po_text(_extract_text(pdf_bytes), dc_code=dc_code, learned=learned)
 
 
 _PO_NUMBER_RE   = re.compile(r"PURCHASE ORDER #\s*(\d+)")
@@ -315,7 +389,8 @@ _LINE_DETAIL_RE = re.compile(
 )
 
 
-def parse_po_text(text: str, dc_code: str = "") -> ChefsWarehousePO:
+def parse_po_text(text: str, dc_code: str = "",
+                  learned: Optional[dict] = None) -> ChefsWarehousePO:
     po = ChefsWarehousePO(dc_code=(dc_code or "").strip().upper())
 
     if m := _PO_NUMBER_RE.search(text):
@@ -436,7 +511,7 @@ def parse_po_text(text: str, dc_code: str = "") -> ChefsWarehousePO:
                 qty, unit_cost, ext_cost = 0.0, None, None
                 pack, pack_um, qty_um = "", "", "CS"
 
-            variety = CW_DESCRIPTION_TO_VARIETY.get(desc.upper(), "")
+            variety = resolve_variety(cw_item, desc, learned)
             sliced = desc.upper().endswith(" SLICED") or cw_item.endswith("SLD")
             if not cw_item.startswith("105"):
                 variety = ""
@@ -495,6 +570,9 @@ __all__ = [
     "CW_SHIP_TO_TO_WAREHOUSE",
     "CW_DC_CITY_TO_WAREHOUSE",
     "CW_DESCRIPTION_TO_VARIETY",
+    "CW_ITEM_TO_VARIETY",
+    "resolve_variety",
+    "learned_items",
     "CW_SHIP_TO_TO_DC_CODE",
     "cw_dc_code",
     "record_integrity_errors",

@@ -69,8 +69,15 @@ Imperative summary, 72 characters or fewer
   that runs but fails shows `ok: false` with the reason in `detail`.
 - `issues`: specific things for a person (`key`, `message`, `severity`).
 
-The watchdog emails `ALERT_EMAIL_TO` once per new issue and a summary each
-morning while anything is open. `/readyz` is the quick yes/no;
+Each issue also has a `tier`: `now` / `soon` are for a person, `tracker` is
+ours to fix. The watchdog emails `ALERT_EMAIL_TO` only the first two
+(`integrations/alert_text.py`; give any new issue key a rule there).
+
+**A `tracker` issue is a bug report.** Fix the cause so that KIND of input
+reads correctly next time, with a test built from the real case. Never fix one
+by loosening a guard, muting a key or hard-coding one message.
+
+`/readyz` is the quick yes/no;
 `/healthz/deep` has file sizes and details.
 
 ## Restoring from a backup

@@ -24,7 +24,7 @@ chasers and the off-site backup pull.
 | production-scan | 23:30 | in-process | Daily Production sheets, 14-day lookback |
 | delivery-sync | :07/:27/:47, 10:00-03:59 | in-process | read Lineage delivery confirmations |
 | backup | hourly :20 | in-process | snapshot `data/*.json` to `data/backups/` |
-| watchdog | hourly :40 | in-process | checks below; alert email; books check 07:40; digest 13:40 |
+| watchdog | hourly :40 | in-process | checks below; urgent alert email; books check 07:40; morning email 13:40 |
 | scheduler | every 5 min | in-process | heartbeat |
 | catch-up | 90 s after start | in-process | re-runs any job that missed its slot |
 | lineage-po-followups | 14:50, 20:50 Mon-Fri | Render cron (to be created) | `scripts/lineage_followups.py` |
@@ -125,7 +125,7 @@ optional `issues` (raised as `ingest:<key>`); `/api/sync` raises its issues.
 | `onhand-undated:`, `onhand-rejected:`, `unit-rejected:`, `sync-rejected:` | A count was refused (no date / implausible / units); the previous count stands. | Read the message named in the key. |
 | `ingest:usf-screenshot-usage:<wh>:<msg>` | Houston usage line unreadable; counts applied, usage not. | Ask Tom for `<USF item #> - N cases a week`. |
 
-Issues clear themselves when the condition goes away.
+Issues clear themselves. Who gets emailed about what: `integrations/alert_text.py` (tiers now / soon / tracker).
 
 ## Restore procedure
 

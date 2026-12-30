@@ -101,9 +101,16 @@ MIN_ROWS = 10
 
 
 def senders_for_warehouse(warehouse: str) -> list[str]:
-    """Report reps mapped to ``warehouse`` (lowercased emails)."""
-    return sorted(e for e, (_d, wh) in REPORT_SENDER_TO_WAREHOUSE.items()
-                  if wh == warehouse)
+    """Report reps mapped to ``warehouse`` (lowercased emails), plus anyone
+    standing in for one of them right now (integrations/rep_absence)."""
+    out = {e for e, (_d, wh) in REPORT_SENDER_TO_WAREHOUSE.items()
+           if wh == warehouse}
+    try:
+        from integrations.rep_absence import covers
+        out |= {e for e, wh in covers().items() if wh == warehouse}
+    except Exception:  # noqa: BLE001 -- standalone use, or nothing on file
+        pass
+    return sorted(out)
 
 
 @dataclass

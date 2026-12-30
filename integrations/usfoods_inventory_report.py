@@ -60,7 +60,7 @@ from __future__ import annotations
 import io
 import re
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from html.parser import HTMLParser
 from typing import Optional
 
@@ -417,6 +417,43 @@ def _drop_duplicate_varieties(report) -> None:
         report.lines = [ln for ln in report.lines if ln.variety not in dupes]
 
 
+def _header_date_label(cell) -> str:
+    """A header cell that is ONLY a date, as "m/d/yyyy"; "" for anything else."""
+    if isinstance(cell, (datetime, date)):
+        return f"{cell.month}/{cell.day}/{cell.year}"
+    s = str(cell or "").strip()
+    return s if _BARE_DATE_RE.fullmatch(s) else ""
+
+
+def _merge_two_row_header(rows: list, header_idx: int) -> list:
+    """The header row with each bare-date heading joined to the word above it.
+
+    Zebulon's workbook (Kathleen Waggener, since 12/21/2026) spreads the
+    heading over two rows: "ON ORDER | Forecast | Forecast ..." and, below,
+    only the dates. Read alone, the lower row has no usage column, so on hand
+    was applied and usage silently stopped refreshing. Only date cells change;
+    a blank above a date carries "Forecast" on from the left (a merged cell),
+    never "ON ORDER"."""
+    header = list(rows[header_idx])
+    if header_idx == 0:
+        return header
+    above = rows[header_idx - 1]
+    carry = ""
+    for i, cell in enumerate(header):
+        day = _header_date_label(cell)
+        if not day:
+            carry = ""
+            continue
+        word = above[i] if i < len(above) else None
+        word = word.strip() if isinstance(word, str) else ""
+        if not word:
+            word = carry
+        carry = word if _norm(word).startswith("forecast") else ""
+        if word:
+            header[i] = f"{word} {day}"
+    return header
+
+
 def item_col_by_content(rows: list, header_idx: int, skip=()) -> Optional[int]:
     """The column whose cells below the header are mostly known US Foods item
     numbers (USF_ITEM_NO_TO_MFG) -- for a report whose item heading is new."""
@@ -745,11 +782,12 @@ def parse_report_xlsx(xlsx_bytes: bytes, *, distributor: str = "",
     if header_idx is None:
         return None
 
-    header = rows[header_idx]
+    header = _merge_two_row_header(rows, header_idx)
     norms = [_norm(c) for c in header]
     col_item = col_mfg = col_desc = col_oo = None
     oh_cands: list = []
     col_use_list = []
+    week_cols: list = []       # "Forecast <date>" columns, one per week
     week_label = ""
     for idx, (raw, n) in enumerate(zip(header, norms)):
         if n in _ITEM_HEADERS and col_item is None:
@@ -767,6 +805,8 @@ def parse_report_xlsx(xlsx_bytes: bytes, *, distributor: str = "",
             # Informational only -- the open PO is ingested from its own
             # confirmation, so it is never applied to on hand here.
             col_oo = idx
+        elif n.startswith("forecast") and _parse_header_date(str(raw)):
+            week_cols.append(idx)
         elif looks_usage(n, raw):
             col_use_list.append(idx)
         if raw and "time frame" in str(raw).lower() and not week_label:
@@ -787,6 +827,14 @@ def parse_report_xlsx(xlsx_bytes: bytes, *, distributor: str = "",
     # together, so "Average Cost" / "Avg Price" / "Last Week Sold $" were
     # blended into weekly_usage (148.17 cs/wk for a SKU that moves 5).
     col_use = _pick_column(col_use_list, _usage_rank, header, "usage", pick_warn)
+    if len(week_cols) == 1 and col_use is None:
+        col_use, week_cols = week_cols[0], []
+    if week_cols:
+        # One column per forecast week: weekly usage is their AVERAGE, the same
+        # rule as the pasted-table layout (_build_report_from_table).
+        col_use = None
+        first = min(week_cols, key=lambda c: _parse_header_date(str(header[c])))
+        week_label = week_label or str(header[first]).strip()
     # Fall back to the usage column's own header as the week label (the
     # Assortment Management Tool has no "time frame" cell).
     if not week_label and col_use is not None:
@@ -795,7 +843,7 @@ def parse_report_xlsx(xlsx_bytes: bytes, *, distributor: str = "",
     report = InventoryReport(distributor=distributor, warehouse=warehouse,
                              week_label=week_label)
     report.warnings.extend(pick_warn)
-    if col_use is None:
+    if col_use is None and not week_cols:
         report.warnings.append(
             "on hand was read but NO usage column was found (expected Cases / "
             "Forecast / Weekly Average Demand / <N> Week Average ...) -- "
@@ -816,6 +864,10 @@ def parse_report_xlsx(xlsx_bytes: bytes, *, distributor: str = "",
                     if (col_oo is not None and col_oo < len(r)) else None)
         _wv = (_to_float(r[col_use])
                if (col_use is not None and col_use < len(r)) else None)
+        if week_cols:
+            _wks = [v for v in (_to_float(r[c]) for c in week_cols if c < len(r))
+                    if v is not None]
+            _wv = sum(_wks) / len(_wks) if _wks else None
         weekly = round(_wv, 2) if _wv is not None else None
         mfg = _clean_code(r[col_mfg]) if (col_mfg is not None and col_mfg < len(r)) else ""
         if not _check_item_vs_mfg(usf_item, mfg, report):

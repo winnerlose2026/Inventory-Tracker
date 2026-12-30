@@ -10,9 +10,10 @@ Runs hourly (scheduler.py -> POST /api/watchdog/run). Each run:
   3. runs its own checks and opens / clears issues in core.feed_health;
   4. at the first run at or after 07:00 UTC each day, checks each SKU's
      on-hand against last count + receipts since - burns since;
-  5. emails ONE message listing the issues nobody has been told about yet,
-     and at the first run at or after 13:00 UTC each day a digest when
-     anything is still open. Nothing is sent when everything is green.
+  5. emails JD only what HE has to do (_notify; the wording and who each
+     issue is for live in integrations/alert_text): urgent items at once, the
+     rest at the first run at or after 13:00 UTC. Problems the software can
+     clear itself never cause an email unless they last 3 days.
 
 Only one run at a time (a non-blocking file lock across gunicorn workers):
 a second concurrent call returns {"ok": True, "skipped": "already running"}
@@ -77,6 +78,7 @@ DISK_MIN_FREE_FRACTION = 0.20
 BOOKS_TOLERANCE_CS = 0.5
 BOOKS_MAX_ISSUES = 20
 RENOTIFY_HOURS = 24
+REMIND_DAYS = 3              # re-list a "this week" item this often
 BOOKS_HOUR_UTC = 7
 DIGEST_HOUR_UTC = 13
 
@@ -232,10 +234,16 @@ def feeds_view(now: datetime | None = None) -> dict:
             "stale": bool(stale),
             "max_age_hours": FEED_MAX_AGE_HOURS.get(name),
         }
+    from integrations.alert_text import describe
+    said = {k: describe(k, v, now) for k, v in (snap.get("issues") or {}).items()}
     issues = [{"key": k, "message": v.get("message") or "",
                "severity": v.get("severity") or "warn",
                "first_seen": v.get("first_seen") or "",
-               "last_seen": v.get("last_seen") or ""}
+               "last_seen": v.get("last_seen") or "",
+               # who it is for (now / soon / tracker) and what to do about it
+               "tier": said[k]["tier"], "group": said[k]["group"],
+               "title": said[k]["title"], "why": said[k]["why"],
+               "action": said[k]["do"]}
               for k, v in sorted((snap.get("issues") or {}).items(),
                                  key=lambda kv: kv[1].get("first_seen") or "")]
     ok = (not issues
@@ -321,12 +329,19 @@ def _check_feeds(view: dict, now: datetime | None = None) -> None:
 
 def _check_unparsed(now: datetime) -> None:
     keep = set()
+    already = [k for k in feed_health.snapshot()["issues"]
+               if k.startswith(("po-parse:", "report-held:", "fetch-failed:"))]
     for e in it.load_unparsed_reports() or []:
         recv = _parse(e.get("received") or "")
         if recv is None or now - recv < timedelta(hours=UNPARSED_MAX_AGE_HOURS):
             continue
-        key = "unparsed:" + _hash(e.get("id") or (e.get("sender", "")
-                                                   + e.get("subject", "")))
+        if e.get("id") and any(str(e["id"]) in k for k in already):
+            continue          # the scan already raised this very message
+        # The scan's own key for this message (blueprints/email.py), so the two
+        # keep ONE issue open instead of closing each other's and resetting
+        # its age.
+        key = ("unparsed:" + str(e["id"]) if e.get("id") else
+               "unparsed:" + _hash(e.get("sender", "") + e.get("subject", "")))[:200]
         keep.add(key)
         feed_health.raise_issue(
             key, "A report email could not be read: \"%s\" from %s, received "
@@ -340,7 +355,12 @@ def _check_unparsed(now: datetime) -> None:
 def _check_scan_po_failures() -> None:
     keep = set()
     rec = it.load_scan_health() or {}
+    already = " ".join(
+        str(v.get("message") or "") for k, v in feed_health.snapshot()["issues"].items()
+        if k.startswith(("po-parse:", "po-failure:")))
     for err in (rec.get("po_failures") or [])[:15]:
+        if str(err)[:150] in already:
+            continue          # the scan raised it with the sender's name
         key = "scan-po-failure:" + _hash(err)
         keep.add(key)
         feed_health.raise_issue(
@@ -617,7 +637,7 @@ def _recipients() -> list:
     return [a.strip() for a in raw.split(",") if a.strip()]
 
 
-def _send_email(subject: str, body: str) -> tuple:
+def _send_email(subject: str, body: str, html: str = "") -> tuple:
     """(sent, detail). Goes through the SAME view function as
     POST /api/email/send (blueprints.email.api_email_send), so its recipient
     allowlist and pinned sender apply here too; called in a nested request
@@ -631,6 +651,9 @@ def _send_email(subject: str, body: str) -> tuple:
             flask_app = _app_mod.app
         from blueprints.email import api_email_send
         payload = {"to": _recipients(), "subject": subject, "body": body}
+        if html:
+            from integrations.alert_email import logo_attachment
+            payload.update(html=html, inline_images=logo_attachment())
         with flask_app.test_request_context("/api/email/send", method="POST",
                                             json=payload):
             resp = flask_app.make_response(api_email_send())
@@ -661,68 +684,92 @@ def _load_state() -> dict:
     return st
 
 
-def _compose(lines: list, intro: str) -> str:
-    out = [intro, ""]
-    out += ["- " + ln for ln in lines]
-    out += ["", "Open the app: " + _app_url(),
-            "Details: %s/api/feeds/health" % _app_url(), "",
-            "You get this once per problem; a summary follows each morning "
-            "while anything is still open."]
-    return "\n".join(out)
+def _week_stats(snap: dict, now: datetime) -> dict:
+    """Alerts cleared in the last 7 days, and new ones this week against the
+    week before (left out until the log is two weeks deep). Counted by group,
+    so one problem that flapped is one."""
+    from integrations import alert_text
+    log = [r for r in snap.get("resolved") or [] if isinstance(r, dict)]
+
+    def _groups(rows, field, lo, hi):
+        return len({alert_text.describe(r.get("key") or "", r, now)["group"]
+                    for r in rows
+                    if (_parse(r.get(field) or "") or lo) > lo
+                    and (_parse(r.get(field) or "") or lo) <= hi})
+    wk = timedelta(days=7)
+    out = {"cleared_7d": _groups(log, "closed_at", now - wk, now)}
+    closed = [t for t in (_parse(r.get("closed_at") or "") for r in log) if t]
+    if closed and min(closed) <= now - 2 * wk:
+        rows = log + [dict(v, key=k) for k, v in (snap.get("issues") or {}).items()]
+        out["new_7d"] = _groups(rows, "first_seen", now - wk, now)
+        out["prev_7d"] = _groups(rows, "first_seen", now - 2 * wk, now - wk)
+    return out
 
 
 def _notify(now: datetime, digest: bool, send: bool, summary: dict) -> bool:
-    """Email new issues (and the digest). Returns False when a send failed."""
+    """Email JD what HE has to do. Returns False when a send failed.
+
+    integrations/alert_text sorts every open issue into now / soon / tracker:
+      * a new "now" item is emailed on the next hourly run;
+      * the morning email goes out when something for JD is new or due a
+        reminder: daily for a "now" item's first REMIND_DAYS days, otherwise
+        every REMIND_DAYS days;
+      * "tracker" items never cause an email. They are one line at the bottom
+        of one, and become "soon" if they have not cleared in 3 days.
+    """
+    from integrations import alert_email, alert_text
     state = _load_state()
     cutoff = now - timedelta(hours=RENOTIFY_HOURS)
     state["notified"] = {k: v for k, v in state["notified"].items()
                          if (_parse(v) or now) >= cutoff - timedelta(days=7)}
     snap = feed_health.snapshot()
     issues = snap.get("issues") or {}
-    new = {k: v for k, v in issues.items() if not v.get("notified_at")}
+    items = alert_text.build(issues, now)
+    you = [d for d in items if d["tier"] != alert_text.TRACKER]
+    handled = [d for d in items if d["tier"] == alert_text.TRACKER]
+    urgent = [d for d in you if d["tier"] == alert_text.NOW]
+    never = datetime.min.replace(tzinfo=timezone.utc)
+
+    def _told(d):
+        return _parse(state["notified"].get(d["group"]) or "") or never
     # A problem that clears and comes back is "new" again to feed_health;
-    # this keeps it to one email per key per 24 h.
-    fresh = {k: v for k, v in new.items()
-             if (_parse(state["notified"].get(k) or "") or
-                 datetime.min.replace(tzinfo=timezone.utc)) < cutoff}
+    # this keeps it to one email per problem per 24 h.
+    fresh = [d for d in urgent if _told(d) < cutoff
+             and any(not issues[k].get("notified_at") for k in d["keys"])]
     today = now.date().isoformat()
     digest_due = bool(digest and state.get("last_digest") != today)
-    want_digest = bool(digest_due and issues)
+    # Half a day of slack: the morning run drifts by minutes from day to day.
+    remind = now - timedelta(days=REMIND_DAYS) + timedelta(hours=12)
+    daily = now - timedelta(hours=12)
+    want_digest = digest_due and any(
+        _told(d) < (daily if d["tier"] == alert_text.NOW
+                    and d["days_open"] <= REMIND_DAYS else remind) for d in you)
     summary["new_issues"] = len(fresh)
     summary["open_issues"] = len(issues)
-    if digest_due and not issues:
-        # Nothing to summarise today: the digest is done, so a problem that
-        # shows up this afternoon gets a "new" email, not a "summary".
+    summary["for_you"], summary["handled"] = len(you), len(handled)
+    if digest_due and not want_digest:
+        # Nothing for JD this morning: the digest is done for today.
         state["last_digest"] = today
         _save_state(state)
     if not (fresh or want_digest):
-        if new and (send and alerts_enabled()):
-            feed_health.mark_notified(list(new))     # repeats inside 24 h
         return True
     if not send or not alerts_enabled():
         summary["email"] = "not sent (alerts off)" if send else "not sent (send=false)"
         return True
-    if want_digest:
-        listed = issues
-        intro = ("Daily summary: %d thing(s) in the Inventory Tracker still "
-                 "need a look." % len(listed))
-    else:
-        listed = fresh
-        intro = ("%d new thing(s) in the Inventory Tracker need a look."
-                 % len(listed))
-    order = {"error": 0, "warn": 1}
-    lines = [v.get("message") or k for k, v in sorted(
-        listed.items(), key=lambda kv: (order.get(kv[1].get("severity"), 2),
-                                        kv[1].get("first_seen") or ""))]
-    subject = "Inventory Tracker: %d thing(s) need a look" % len(listed)
-    ok, detail = _send_email(subject, _compose(lines, intro))
+    listed = you if want_digest else fresh
+    stats = _week_stats(snap, now)
+    quiet = handled if want_digest else []
+    ok, detail = _send_email(
+        alert_email.subject(listed),
+        alert_email.text(listed, quiet, stats, _app_url()),
+        alert_email.html(listed, quiet, stats, _app_url()))
     summary["email"] = detail
     if not ok:
         return False
-    feed_health.mark_notified(list(new))
+    feed_health.mark_notified([k for d in listed for k in d["keys"]])
     stamp = _iso(now)
-    for k in listed:
-        state["notified"][k] = stamp
+    for d in listed:
+        state["notified"][d["group"]] = stamp
     if want_digest:
         state["last_digest"] = today
     _save_state(state)
