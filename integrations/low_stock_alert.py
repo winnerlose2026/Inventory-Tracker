@@ -13,8 +13,8 @@ Rules (chosen by JD 12/14/2026):
     cut the PO (rep_registry po_buyers: Lisa Athey, Jordan Beller, ...) -- cc the
     warehouse's covering reps (rep_registry.chase_recipients) plus JD + Isaiah
     (LOW_STOCK_ALERT_CC overrides). A DC with no buyer on file goes to its
-    reps as before. Warehouses with the same buyers and reps (Beller / Ross for
-    all three Cheney FL facilities) get ONE email.
+    reps as before. Warehouses with the same buyers and reps (Windebank / Ross
+    for Ocala and Punta Gorda) get ONE email.
   * What triggers: a SKU whose on-hand is OUT / Low / Short AND whose on-hand
     plus open POs is still under 6 weeks. A PO already on its way that covers
     the gap means nobody is asked for one they already cut.
