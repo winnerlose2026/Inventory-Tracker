@@ -26,6 +26,8 @@ _MAX_ISSUES = 300
 # Closed issues kept for the alert email's "cleared without you" line.
 _RESOLVED_KEEP_DAYS = 35
 _MAX_RESOLVED = 500
+# An issue that comes back this soon is the same one (keeps its first_seen).
+REOPEN_HOURS = 24
 
 
 def _now() -> str:
@@ -70,6 +72,17 @@ def record(feed: str, ok: bool, detail: str = "", **extra) -> None:
               file=sys.stderr)
 
 
+def _reopened_since(rec: dict, key: str) -> str:
+    """first_seen of the same issue if it closed within the last day: a
+    problem that flaps keeps its age, or it would never look old."""
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=REOPEN_HOURS)
+              ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    for r in reversed(rec.get("resolved") or []):
+        if (r or {}).get("key") == key:
+            return (r.get("first_seen") or "") if r.get("closed_at", "") >= cutoff else ""
+    return ""
+
+
 def raise_issue(key: str, message: str, severity: str = "warn") -> bool:
     """Open (or refresh) an issue. Returns True when it is NEW."""
     try:
@@ -79,7 +92,8 @@ def raise_issue(key: str, message: str, severity: str = "warn") -> bool:
             cur = rec["issues"].get(key)
             is_new = cur is None
             if is_new:
-                cur = {"first_seen": now, "notified_at": ""}
+                cur = {"first_seen": _reopened_since(rec, key) or now,
+                       "notified_at": ""}
             cur["message"] = str(message or "")[:600]
             cur["severity"] = severity
             cur["last_seen"] = now

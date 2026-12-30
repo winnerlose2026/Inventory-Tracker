@@ -146,17 +146,18 @@ def for_warehouse(warehouse: str, now: datetime | None = None) -> dict:
 
 
 def covers(now: datetime | None = None) -> dict:
-    """{cover's email: warehouse} for everyone standing in right now. A rep
-    with several warehouses is left out: the mail would not say which."""
+    """{cover's email: warehouse} for everyone standing in right now. Left
+    out, because the mail would not say which warehouse it is about: the cover
+    of a rep with several warehouses, and one person covering for reps at
+    different warehouses. Their count then raises "unknown rep" instead."""
     from integrations.rep_registry import warehouses_for_address
     now = now or datetime.now(timezone.utc)
-    out: dict = {}
+    seen: dict = {}
     for addr, rec in _load().items():
-        whs = warehouses_for_address(addr)
         cover = ((rec or {}).get("cover") or {}).get("email")
-        if cover and len(whs) == 1 and _active(rec, now, COVER_GRACE_DAYS):
-            out.setdefault(cover, whs[0])
-    return out
+        if cover and _active(rec, now, COVER_GRACE_DAYS):
+            seen.setdefault(cover, set()).update(warehouses_for_address(addr))
+    return {c: next(iter(whs)) for c, whs in seen.items() if len(whs) == 1}
 
 
 def cover_for(address: str, now: datetime | None = None) -> tuple:

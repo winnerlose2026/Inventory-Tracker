@@ -330,16 +330,18 @@ def _check_feeds(view: dict, now: datetime | None = None) -> None:
 def _check_unparsed(now: datetime) -> None:
     keep = set()
     already = [k for k in feed_health.snapshot()["issues"]
-               if k.startswith(("po-parse:", "report-held:", "fetch-failed:",
-                                "unparsed:"))]
+               if k.startswith(("po-parse:", "report-held:", "fetch-failed:"))]
     for e in it.load_unparsed_reports() or []:
         recv = _parse(e.get("received") or "")
         if recv is None or now - recv < timedelta(hours=UNPARSED_MAX_AGE_HOURS):
             continue
         if e.get("id") and any(str(e["id"]) in k for k in already):
             continue          # the scan already raised this very message
-        key = "unparsed:" + _hash(e.get("id") or (e.get("sender", "")
-                                                   + e.get("subject", "")))
+        # The scan's own key for this message (blueprints/email.py), so the two
+        # keep ONE issue open instead of closing each other's and resetting
+        # its age.
+        key = ("unparsed:" + str(e["id"]) if e.get("id") else
+               "unparsed:" + _hash(e.get("sender", "") + e.get("subject", "")))[:200]
         keep.add(key)
         feed_health.raise_issue(
             key, "A report email could not be read: \"%s\" from %s, received "

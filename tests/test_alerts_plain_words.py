@@ -284,3 +284,47 @@ def test_closed_alerts_are_remembered_and_trend_waits_for_two_weeks_of_log():
 def test_alert_email_carries_the_real_logo_within_the_send_limits():
     (img,) = alert_email.logo_attachment()
     assert img["content_type"] == "image/png" and len(img["content_b64"]) < 40000
+
+
+# --- review findings on PR #54 ----------------------------------------------
+
+@pytest.mark.parametrize("key,severity", [
+    ("feed-stale:backup-offsite", "error"), ("feed-failing:mailbox-scan", "warn"),
+    ("feed-stale:some-new-required-feed", "error")])
+def test_a_required_feed_that_stops_is_todays_problem(key, severity):
+    d = alert_text.describe(key, {"message": "X has not run", "severity": severity}, NOW)
+    assert d["tier"] == "now"
+
+
+def test_scan_and_watchdog_share_one_unparsed_issue_so_it_can_grow_old():
+    import inventory_tracker as it
+    from blueprints.email import _collect_scan_issues
+    _green(NOW)
+    entry = {"id": "<m9@x>", "sender": "rep@usfoods.com", "subject": "Weekly inventory",
+             "mailbox": "jd", "received": "2026-12-23T17:40:13Z"}
+    it._write_json(it.UNPARSED_REPORTS_FILE, [entry])
+    scan = type("S", (), {"issues": [], "unparsed": [entry]})()
+    (issue,) = _collect_scan_issues({}, scan)
+    feed_health.raise_issue(issue["key"], issue["message"], issue["severity"])
+    _age(issue["key"], 4)
+    old = feed_health.snapshot()["issues"][issue["key"]]["first_seen"]
+    watchdog.run(NOW, send=False)
+    left = {k: v for k, v in feed_health.snapshot()["issues"].items()
+            if k.startswith("unparsed:")}
+    assert list(left) == [issue["key"]] and left[issue["key"]]["first_seen"] == old
+
+
+def test_an_issue_that_flaps_keeps_its_age():
+    feed_health.raise_issue("unmapped:7", "x")
+    _age("unmapped:7", 5)
+    old = feed_health.snapshot()["issues"]["unmapped:7"]["first_seen"]
+    feed_health.clear_issue("unmapped:7")
+    feed_health.raise_issue("unmapped:7", "x")
+    assert feed_health.snapshot()["issues"]["unmapped:7"]["first_seen"] == old
+
+
+def test_one_cover_for_two_warehouses_is_never_guessed():
+    rep_absence.note(TOM, "Automatic reply: x", OOO, "2026-12-24T15:33:35Z")
+    rep_absence.note("sam.travlos@usfoods.com", "Automatic reply: x", OOO,
+                     "2026-12-24T15:33:35Z")
+    assert rep_absence.cover_for("robert.hanson@usfoods.com", NOW) == (None, None)

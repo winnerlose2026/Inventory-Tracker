@@ -292,7 +292,8 @@ _RULES = (
     ("count-usage:", _own("Houston usage wasn’t refreshed")),
 )
 # These jobs carry the stock numbers: when one stops, that is today's problem.
-_CRITICAL_FEEDS = ("mailbox-scan", "forecast-burn", "backup", "scheduler")
+_CRITICAL_FEEDS = ("mailbox-scan", "forecast-burn", "backup", "backup-offsite",
+                   "scheduler")
 
 
 def describe(key: str, rec: dict, now: datetime | None = None) -> dict:
@@ -311,7 +312,10 @@ def describe(key: str, rec: dict, now: datetime | None = None) -> dict:
                 out = {}
             break
     out.setdefault("tier", NOW if severity == "error" else SOON)
-    if key.startswith("feed-stale:") and key.split(":", 1)[1] in _CRITICAL_FEEDS:
+    if key.startswith(("feed-stale:", "feed-failing:")) and (
+            severity == "error" or key.split(":", 1)[1] in _CRITICAL_FEEDS):
+        # "error" is the watchdog's own word for a feed it requires, e.g. an
+        # overdue off-site backup.
         out["tier"] = NOW
     out.setdefault("group", key)
     if not out.get("title"):
