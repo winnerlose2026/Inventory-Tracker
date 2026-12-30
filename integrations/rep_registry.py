@@ -90,6 +90,7 @@ def _rep(name: str, email: str, parser: str = "usf-report", *,
 
 _ROSS = ("Michael Ross", "mross@cheneybrothers.com", "cheney-workbook")
 _BELLER = ("Jordan Beller", "jbeller@cheneybrothers.com")
+_WINDEBANK = ("Erin Windebank", "erinw@cheneybrothers.com")
 
 # Warehouse labels match seed_bagels.py exactly. Multiple reps can cover one
 # warehouse; any one of them sending a genuine report clears it.
@@ -198,9 +199,10 @@ WAREHOUSES: "dict[str, dict]" = {
     },
     # Cheney: Michael Ross sends ONE report (per-facility workbooks) covering
     # all three FL facilities, so his address is listed against each.
-    # Jordan Beller, Category Manager, handles the Cheney POs for all three. He
-    # replaced Marbel Fox, who left Cheney ("Marbel no longer works for Cheney,
-    # please include me instead" -- Beller 12/28/2026; Ross confirmed 12/29).
+    # PO contacts are Cheney's category managers, split by warehouse since
+    # 12/30/2026 (Beller: "I will be your category manager for Riviera/Port St.
+    # Lucie and Erin Windebank ... for Ocala and Punta Gorda"). They replaced
+    # Marbel Fox, who left Cheney.
     "Riviera Beach, FL": {
         "distributor": CHENEY, "chase_variant": CHASE_STANDARD,
         "watch_only": False, "reps": [_rep(*_ROSS)],
@@ -209,12 +211,12 @@ WAREHOUSES: "dict[str, dict]" = {
     "Ocala, FL": {
         "distributor": CHENEY, "chase_variant": CHASE_STANDARD,
         "watch_only": False, "reps": [_rep(*_ROSS)],
-        "po_buyers": [_buyer(*_BELLER)],
+        "po_buyers": [_buyer(*_WINDEBANK)],
     },
     "Punta Gorda, FL": {
         "distributor": CHENEY, "chase_variant": CHASE_STANDARD,
         "watch_only": False, "reps": [_rep(*_ROSS)],
-        "po_buyers": [_buyer(*_BELLER)],
+        "po_buyers": [_buyer(*_WINDEBANK)],
     },
 }
 

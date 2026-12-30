@@ -4,6 +4,12 @@ All notable changes to the H&H Bagels Inventory Tracker. Versions follow
 [semantic versioning](https://semver.org/); the current version is in `VERSION`
 and is reported live at `/healthz`.
 
+## [1.6.1] — 2026-12-30
+
+### Changed
+- Cheney "next PO" notes are split by category manager: Erin Windebank for
+  Ocala and Punta Gorda, Jordan Beller for Riviera Beach.
+
 ## [1.6.0] — 2026-12-30
 
 ### Changed
