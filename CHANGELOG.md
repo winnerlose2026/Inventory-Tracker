@@ -4,6 +4,32 @@ All notable changes to the H&H Bagels Inventory Tracker. Versions follow
 [semantic versioning](https://semver.org/); the current version is in `VERSION`
 and is reported live at `/healthz`.
 
+## [1.6.0] — 2026-12-30
+
+### Changed
+- The alert email now lists only what a person has to do, sorted into Today
+  and This Week, each with why it matters and one next step. The subject line
+  is the first item. Problems the tracker can clear itself never cause an
+  email unless they last 3 days. "This week" items repeat every third day,
+  not every morning. Wording and routing live in `integrations/alert_text.py`.
+- One bad document is one alert, not three.
+- `/api/feeds/health` issues also carry `tier`, `group`, `title`, `why` and
+  `action`; the page banner uses them.
+
+### Added
+- Out-of-office replies from reps are read (`integrations/rep_absence.py`):
+  the alert names who is covering, with a ready-to-send email, and the
+  cover's own count is accepted while they stand in.
+- Chefs Warehouse item numbers are learned from POs on file, so a reworded
+  product name still resolves.
+
+### Fixed
+- Zebulon weekly usage was not refreshed since its report split the heading
+  over two rows (12/21).
+- "BAGELS EVERYTHING" (CW item 10507825) reads as Everything.
+- A US Foods letter that mentions purchase orders is no longer a lost order,
+  and a sale flyer is no longer an unknown rep's count.
+
 ## [1.5.3] — 2026-12-29
 
 ### Fixed

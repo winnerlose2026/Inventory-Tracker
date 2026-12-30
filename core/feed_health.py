@@ -17,12 +17,15 @@ Never raises: a health write must not break the job it is reporting on.
 from __future__ import annotations
 
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import inventory_tracker as _it
 
 FEED_HEALTH_FILE = _it.DATA_DIR / "feed_health.json"
 _MAX_ISSUES = 300
+# Closed issues kept for the alert email's "cleared without you" line.
+_RESOLVED_KEEP_DAYS = 35
+_MAX_RESOLVED = 500
 
 
 def _now() -> str:
@@ -94,11 +97,25 @@ def raise_issue(key: str, message: str, severity: str = "warn") -> bool:
         return False
 
 
+def _log_resolved(rec: dict, closed: dict) -> None:
+    """Append closed issues to rec["resolved"], pruned by age and count."""
+    now = datetime.now(timezone.utc)
+    cutoff = (now - timedelta(days=_RESOLVED_KEEP_DAYS)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    log = [r for r in rec.get("resolved") or []
+           if str((r or {}).get("closed_at") or "") >= cutoff]
+    log += [{"key": k, "message": str((v or {}).get("message") or "")[:200],
+             "first_seen": (v or {}).get("first_seen") or "",
+             "closed_at": _now()} for k, v in closed.items()]
+    rec["resolved"] = log[-_MAX_RESOLVED:]
+
+
 def clear_issue(key: str) -> None:
     try:
         with _it.data_lock():
             rec = _load()
-            if rec["issues"].pop(key, None) is not None:
+            old = rec["issues"].pop(key, None)
+            if old is not None:
+                _log_resolved(rec, {key: old})
                 _save(rec)
     except Exception as exc:  # noqa: BLE001
         print(f"[feed_health] clear_issue({key}) failed: {type(exc).__name__}",
@@ -113,9 +130,9 @@ def clear_issues_with_prefix(prefix: str, keep: set | None = None) -> None:
         with _it.data_lock():
             rec = _load()
             gone = [k for k in rec["issues"] if k.startswith(prefix) and k not in keep]
-            for k in gone:
-                rec["issues"].pop(k, None)
+            closed = {k: rec["issues"].pop(k) for k in gone}
             if gone:
+                _log_resolved(rec, closed)
                 _save(rec)
     except Exception as exc:  # noqa: BLE001
         print(f"[feed_health] clear prefix {prefix} failed: {type(exc).__name__}",

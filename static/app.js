@@ -373,13 +373,19 @@ function renderHealthBanner(h) {
   if (!el) return;
   _healthData = h;
   if (!h || h.ok !== false) { el.style.display = 'none'; el.innerHTML = ''; return; }
-  const issues = Array.isArray(h.issues) ? h.issues : [];
+  // Only what a person has to act on; one line per problem (same grouping as
+  // the alert email). What the tracker is fixing itself is counted, not listed.
+  const all = Array.isArray(h.issues) ? h.issues : [];
+  const mine = new Map();
+  all.filter(i => i.tier !== 'tracker').forEach(i => mine.set(i.group || i.key, i));
+  const issues = [...mine.values()];
+  const handled = all.length - all.filter(i => i.tier !== 'tracker').length;
   const feeds = Object.entries(h.feeds || {})
     .filter(([, f]) => f && (f.ok === false || f.stale))
     .map(([name, f]) => ({ name, ...f }));
   const n = issues.length + feeds.length;
   if (!n) { el.style.display = 'none'; el.innerHTML = ''; return; }
-  const red = feeds.some(f => f.ok === false) || issues.some(i => (i.severity || '') === 'error');
+  const red = feeds.some(f => f.ok === false) || issues.some(i => (i.tier ? i.tier === 'now' : (i.severity || '') === 'error'));
   const rows = [];
   feeds.forEach(f => {
     const last = f.last_ok ? `last worked ${agoWords(f.last_ok)}` : 'has not worked yet';
@@ -388,8 +394,11 @@ function renderHealthBanner(h) {
   });
   issues.forEach(i => {
     const since = i.first_seen ? ` <span class="health-detail">since ${escHtml(agoWords(i.first_seen))}</span>` : '';
-    rows.push(`<li>${escHtml(i.message || i.key || 'Needs a look')}${since}</li>`);
+    rows.push(i.title
+      ? `<li><strong>${escHtml(i.title)}</strong> ${escHtml(i.action || '')}${since}</li>`
+      : `<li>${escHtml(i.message || i.key || 'Needs a look')}${since}</li>`);
   });
+  if (handled) rows.push(`<li class="health-detail">${handled} more being handled automatically.</li>`);
   el.className = 'health-strip ' + (red ? 'health-red' : 'health-amber');
   el.style.display = '';
   el.innerHTML = `<button class="health-head" onclick="toggleHealth()" aria-expanded="${_healthOpen ? 'true' : 'false'}">
