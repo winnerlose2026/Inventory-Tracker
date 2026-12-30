@@ -479,6 +479,11 @@ _PO_TEXT_RE = re.compile(r"purchase\s+order|\bPO\s+request\b|\bP\.?O\.?\s*(#|num
                          re.I)
 
 
+_PO_EVIDENCE_RE = re.compile(
+    r"(?:purchase\s+order|\bP\.?O\.?)\s*(?:request\b|#|number\b|no\b\.?|num\b|:|\d)"
+    r"|\d\s*(?:cs|cases?|ctn)\b|\bbagels?\b|\b150345\b", re.I)
+
+
 def _pdf_text_looks_like_po(pdf_bytes) -> bool:
     """Does the PDF's own first-page text call itself a purchase order?
     Best-effort: an unreadable PDF is simply "can't tell" (False)."""
@@ -493,7 +498,10 @@ def _pdf_text_looks_like_po(pdf_bytes) -> bool:
         return False
     if _PDF_NOT_PO_RE.search(text):
         return False
-    return bool(_PO_TEXT_RE.search(text))
+    # A letter ABOUT purchase orders is not one. US Foods' Plainfield notice
+    # (12/23/2026) says "purchase orders" three times and was raised as a lost
+    # order for a week. An order carries a number, a case count or our product.
+    return bool(_PO_TEXT_RE.search(text) and _PO_EVIDENCE_RE.search(text))
 
 
 def _zero_line_po_error(po, pdf_bytes, subject, filename="") -> Optional[str]:
@@ -679,6 +687,21 @@ _REPORT_BODY_MARKERS = (
 _AUTO_REPLY_SUBJECT_RE = re.compile(
     r"^\s*(automatic reply|auto(matic)?[- ]?reply|out of office|undeliverable"
     r"|delivery status notification|read:)\b", re.I)
+
+
+def _note_rep_absence(m: dict) -> None:
+    """Remember a covering rep's out-of-office reply (integrations/rep_absence):
+    who is away, until when, who covers. Best-effort."""
+    try:
+        subject = m.get("subject") or ""
+        if not _AUTO_REPLY_SUBJECT_RE.match(subject):
+            return
+        from . import rep_absence
+        rep_absence.note(
+            ((m.get("from") or {}).get("emailAddress") or {}).get("address") or "",
+            subject, m.get("bodyPreview") or "", m.get("receivedDateTime") or "")
+    except Exception as exc:  # noqa: BLE001
+        _log_scan_exc(exc, "rep absence")
 
 
 def _is_auto_reply(msg: Message, subject: str) -> bool:
@@ -1158,6 +1181,17 @@ def _cheney_po_to_events(pdf_bytes, distributor, msg_id, subject,
     return events, errors
 
 
+def _cw_learned() -> dict:
+    """CW item # -> variety learned from the POs on file. {} on any failure."""
+    try:
+        from inventory_tracker import load_chefs_warehouse_pos
+        from .chefs_warehouse_po_parser import learned_items
+        return learned_items(load_chefs_warehouse_pos())
+    except Exception as exc:  # noqa: BLE001 -- learning is optional
+        _log_scan_exc(exc, "chefs-warehouse learned items")
+        return {}
+
+
 def _chefs_warehouse_po_to_record(pdf_bytes, msg_id, subject):
     """Parse a Chefs Warehouse PO PDF into a serializable record.
 
@@ -1171,7 +1205,7 @@ def _chefs_warehouse_po_to_record(pdf_bytes, msg_id, subject):
     errors = []
     try:
         dc_code = _cw_dc_code_from_subject(subject)
-        po = _cw_parse_po_pdf(pdf_bytes, dc_code=dc_code)
+        po = _cw_parse_po_pdf(pdf_bytes, dc_code=dc_code, learned=_cw_learned())
     except Exception as exc:  # noqa: BLE001
         _log_scan_exc(exc, "chefs-warehouse PO PDF")
         errors.append(f"chefs-warehouse PO PDF parse failed ({subject!r}) -- see server log")
@@ -1383,6 +1417,11 @@ def _usfoods_inventory_report_to_events(html, text, sender, msg_id, subject,
     events = []
     errors = []
     distributor, warehouse = _report_warehouse_for_sender(sender)
+    if not warehouse:
+        # someone standing in for an away rep (their auto-reply named them)
+        from .rep_absence import cover_for
+        from .rep_map import sender_address as _addr_of
+        distributor, warehouse = cover_for(_addr_of(sender))
     report = None
     if xlsx is not None:
         report = _parse_report_xlsx(
@@ -1410,6 +1449,12 @@ def _usfoods_inventory_report_to_events(html, text, sender, msg_id, subject,
         return events, errors  # not an inventory & usage report
 
     if not warehouse:
+        # Only a table that lists OUR bagels, or mail that calls itself the
+        # report, is a new rep's count. "Holiday Promo" (12/21/2026) was a
+        # 194-item US Foods sale list with a "Current On Hand" column.
+        if not any(ln.variety for ln in report.lines) \
+                and not _looks_like_inventory_worksheet(subject):
+            return events, errors
         errors.append(
             f"inventory & usage report ({subject!r}): unknown rep {sender!r} -- "
             "add them to usfoods_inventory_report.REPORT_SENDER_TO_WAREHOUSE"
@@ -2145,7 +2190,7 @@ class EmailInboxClient:
             "$top": str(top),
             "$select": ("id,internetMessageId,parentFolderId,subject,from,"
                         "toRecipients,ccRecipients,receivedDateTime,isRead,"
-                        "hasAttachments"),
+                        "hasAttachments,bodyPreview"),
             "$orderby": "receivedDateTime desc",
         }
         if filt:
@@ -2207,6 +2252,7 @@ class EmailInboxClient:
                 # `fetched`, so max_messages bounds the count of QUALIFIED
                 # (MIME-fetched) messages, not pages scanned -- a wide lookback
                 # can page deep through Graph without ballooning the budget.
+                _note_rep_absence(m)
                 if filt and not _msg_event_candidate(m):
                     continue
                 fetched += 1
