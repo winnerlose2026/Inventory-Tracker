@@ -76,7 +76,8 @@ ours to fix. The watchdog emails `ALERT_EMAIL_TO` only the first two
 **A `tracker` issue is a bug report.** Fix the cause so that KIND of input
 reads correctly next time, with a test built from the real case. Never fix one
 by loosening a guard, muting a key or hard-coding one message.
- `/readyz` is the quick yes/no;
+
+`/readyz` is the quick yes/no;
 `/healthz/deep` has file sizes and details.
 
 ## Restoring from a backup
