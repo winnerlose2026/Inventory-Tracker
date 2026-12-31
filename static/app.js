@@ -69,6 +69,7 @@ function refresh(page) {
   else if (page === 'production') { loadProduction(); loadQuality(); }
   else if (page === 'planner') loadProductionGuide();
   else if (page === 'traceability') initTraceability();
+  else if (page === 'history') loadHistory();
   else if (page === 'activity') loadActivity();
 }
 

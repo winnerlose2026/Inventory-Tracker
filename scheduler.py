@@ -14,6 +14,7 @@ same from outside). All times UTC.
   production-scan         23:30 daily               POST /api/production/scan
   delivery-sync           every 10 min (:07..:57), 10:00-03:59  POST /api/pos/delivery/sync-threads
   toast-nightly           08:15 daily               POST /api/toast/nightly-pull
+  history                 07:10 daily               POST /api/history/build
   backup                  hourly at :20             POST /api/admin/backup/run
   watchdog                hourly at :40             POST /api/watchdog/run
   low-stock-alert         Tuesdays 19:05            POST /api/planning/low-stock-alert/run
@@ -317,6 +318,16 @@ def _run_toast_nightly() -> None:
           optional=True)
 
 
+def _run_history_build() -> None:
+    """Add yesterday to the long-run history (integrations/history_store.py)."""
+    # The endpoint records feed "history" itself; this notes a run that never
+    # got there.
+    status, _res = _post("/api/history/build", timeout=300)
+    if status not in (200, 500):
+        _record("history", False,
+                f"HTTP {status}" if status else "history endpoint not reached")
+
+
 def _run_backup() -> None:
     """Hourly snapshot of every data file (integrations/backups.py)."""
     # The endpoint records feed "backup" itself (with the snapshot's name);
@@ -377,6 +388,7 @@ _CATCH_UP = (
     ("graph-renew", _run_graph_renew, ((9, 0), (21, 0)), False),
     ("production-scan", _run_production_scan, ((23, 30),), False),
     ("toast-nightly", _run_toast_nightly, ((8, 15),), False),
+    ("history", _run_history_build, ((7, 10),), True),
     # Weekly: (weekday Mon=0, hour, minute). The module's once-per-ISO-week
     # marker stops a double send if the regular fire also ran.
     ("low-stock-alert", _run_low_stock_alert, ((1, 19, 5),), False),
@@ -544,6 +556,15 @@ def start_scheduler() -> BackgroundScheduler | None:
         coalesce=True,
         misfire_grace_time=3600,
     )
+    # History -- 07:10 UTC: past midnight in New York all year, after the burn.
+    sched.add_job(
+        _run_history_build,
+        CronTrigger(hour=7, minute=10, timezone=UTC),
+        id="history-nightly",
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=3600,
+    )
     # Hourly backup at :20 and watchdog at :40.
     sched.add_job(
         _run_backup,
@@ -601,6 +622,7 @@ def start_scheduler() -> BackgroundScheduler | None:
         "in-process scheduler started: forecast-burn 05:05 UTC, "
         "graph-renew 09:00 + 21:00 UTC, production-scan 23:30 UTC, "
         "delivery-sync every 10 min 10:00-03:59 UTC, toast-nightly 08:15 UTC, "
+        "history 07:10 UTC, "
         "backup hourly :20, watchdog hourly :40, heartbeat every 5 min, "
         "catch-up in 90 s (base=%s)",
         _self_base_url(),

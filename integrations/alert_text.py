@@ -290,6 +290,7 @@ _RULES = (
     ("cheney-feed-stale", _own("Cheney’s data feed is quiet")),
     ("low-stock-alert-stale", _own("A low-stock email is waiting for a fresh count")),
     ("count-usage:", _own("Houston usage wasn’t refreshed")),
+    ("history-held:", _own("Some records vanished from a history source")),
 )
 # These jobs carry the stock numbers: when one stops, that is today's problem.
 _CRITICAL_FEEDS = ("mailbox-scan", "forecast-burn", "backup", "backup-offsite",

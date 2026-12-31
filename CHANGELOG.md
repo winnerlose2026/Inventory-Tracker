@@ -4,6 +4,22 @@ All notable changes to the H&H Bagels Inventory Tracker. Versions follow
 [semantic versioning](https://semver.org/); the current version is in `VERSION`
 and is reported live at `/healthz`.
 
+## [1.7.0] — 2026-12-31
+
+### Added
+- **History tab**: usage (ours and the reps'), on hand, ordered, delivered,
+  baked, shipped, freight cost and bakery sales by week, month, quarter or
+  year, over time or year against year, by warehouse, variety or distributor,
+  with a CSV download.
+- **History database** (`history.sqlite3`): one row per SKU per day, kept for
+  good and included in every backup. It fills itself from what is on file
+  (warehouse stock from June 2026, POs from May 2026, baking from June 2024,
+  Lineage invoices and bakery sales from 2021) and adds a day every night.
+
+### Fixed
+- In the history, a Lineage lumper invoice adds its dollars but not the PO's
+  cases a second time, and a count corrected the same day is not usage.
+
 ## [1.6.1] — 2026-12-30
 
 ### Changed

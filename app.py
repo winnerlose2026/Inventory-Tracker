@@ -35,6 +35,7 @@ from blueprints.insights import insights_bp  # noqa: E402
 from blueprints.ops import ops_bp  # noqa: E402
 from blueprints.usage_check import usage_check_bp  # noqa: E402
 from blueprints.quality import quality_bp  # noqa: E402
+from blueprints.history import history_bp  # noqa: E402
 app.register_blueprint(health_bp)
 app.register_blueprint(webhooks_bp)
 app.register_blueprint(freight_bp)
@@ -51,6 +52,7 @@ app.register_blueprint(insights_bp)
 app.register_blueprint(ops_bp)
 app.register_blueprint(usage_check_bp)
 app.register_blueprint(quality_bp)
+app.register_blueprint(history_bp)
 
 # Session config — 30-day signed cookies. SECRET_KEY should come from Render's
 # environment (FLASK_SECRET_KEY). Without it the key is a random one generated

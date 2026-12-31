@@ -55,6 +55,8 @@
 /api/graph/subscriptions GET,POST
 /api/graph/subscriptions/renew POST
 /api/hidden-skus GET
+/api/history GET
+/api/history/build POST
 /api/ingest/cheney-810 POST
 /api/ingest/cheney-inventory-csv POST
 /api/insights GET
