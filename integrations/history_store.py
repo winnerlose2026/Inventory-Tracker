@@ -68,6 +68,12 @@ CREATE TABLE IF NOT EXISTS since (
     kind TEXT PRIMARY KEY,      -- POs from before the tracker started are only
     day  TEXT NOT NULL          -- strays: totals are complete from this day on
 );
+CREATE TABLE IF NOT EXISTS held (
+    kind TEXT NOT NULL,         -- refs kept when many vanished at once, and the
+    ref  TEXT NOT NULL,         -- day it happened
+    day  TEXT NOT NULL,
+    PRIMARY KEY (kind, ref)
+) WITHOUT ROWID;
 """
 
 _ready: set = set()
@@ -193,7 +199,7 @@ def sku_days(inv: dict, usage: list, history: dict, last: str) -> dict:
                 days[dt.isoformat()][1] = round(rate, 3)
         own_from = _biz_day(since.get(it.get("warehouse") or "")) or "9999"
         for r in rows:
-            d = _day(r.get("forecast_date"))
+            d = _day(r.get("forecast_date") or r.get("timestamp"))
             if (r.get("source") != "forecast-daily" or r.get("reversed")
                     or d not in days or d >= own_from):
                 continue
@@ -220,7 +226,8 @@ def _place(raw: str) -> str:
 
 def po_flows(ledger: list, arrivals: "dict | None" = None) -> list:
     """ordered / delivered rows from the PO ledger. ``arrivals`` is
-    {po: day} for arrived rows too old to carry an arrival date."""
+    {(po, item_key): day}, each arrived line's own date: the PO's date is the
+    pending half's when only part of it has landed."""
     out = []
     for r in ledger or []:
         po, status = str(r.get("po_number") or "").strip(), r.get("status") or ""
@@ -233,7 +240,8 @@ def po_flows(ledger: list, arrivals: "dict | None" = None) -> list:
                 continue
             out.append(("ordered", po, _day(r.get("ordered_at")), *base, var, qty))
             if status == "arrived" or ln.get("arrived"):
-                day = ((arrivals or {}).get(po) or _day(r.get("arrival_date"))
+                day = ((arrivals or {}).get((po, ln.get("item_key") or ""))
+                       or _day(r.get("arrival_date"))
                        or _biz_day(r.get("rolled_at")))
                 out.append(("delivered", po, day, *base, var, qty))
     return out
@@ -241,8 +249,9 @@ def po_flows(ledger: list, arrivals: "dict | None" = None) -> list:
 
 def production_flows(records: list) -> list:
     out = []
-    for i, r in enumerate(records or []):
-        ref = str(r.get("source_message_id") or "") or f"{r.get('po_number')}#{i}"
+    for r in records or []:
+        ref = str(r.get("source_message_id") or "") or "|".join(
+            str(r.get(k) or "") for k in ("po_number", "warehouse", "production_date"))
         for ln in r.get("lines") or []:
             out.append(("produced", ref, _day(r.get("production_date")),
                         r.get("distributor") or "", _place(r.get("warehouse")),
@@ -250,20 +259,29 @@ def production_flows(records: list) -> list:
     return out
 
 
+def _extra_charge(x: dict) -> bool:
+    """A lumper / detention invoice, not a truck: Lineage bills those on a
+    separate invoice that repeats the PO's cases, with a base charge of $0 or
+    $0.01 (all 32 on file to 12/2026)."""
+    base = [_f(ln.get("total")) for ln in x.get("line_items") or []
+            if "BASIS" in str(ln.get("description") or "").upper()]
+    return bool(base) and sum(base) <= 1
+
+
 def freight_flows(invoices: list) -> list:
-    """shipped (cases) and freight (dollars) by ship date. Lineage bills
-    lumper and detention on a second invoice that repeats the PO's cases:
-    its dollars count, its cases must not."""
+    """shipped (cases) and freight (dollars) by ship date. Every invoice's
+    dollars count; cases count once per shipment."""
     out, seen = [], set()
     for x in sorted(invoices or [], key=lambda x: str(x.get("invoice_number") or "")):
         ref, day = str(x.get("invoice_number") or ""), _day(x.get("ship_date"))
         if not ref or not day:
             continue
         base = (x.get("distributor") or "", _place(x.get("dest_dc")))
-        cases, po = _f(x.get("cases")), str(x.get("po_number") or "").strip()
-        if base[0] != "H&H Internal" and not (po and (po, base, cases) in seen):   # not returns
-            seen.add((po, base, cases))
-            out.append(("shipped", ref, day, *base, "", cases))
+        load = str(x.get("shipment_id") or "").rstrip(". ") or ref
+        if (base[0] != "H&H Internal" and load not in seen      # returns are not shipments
+                and not _extra_charge(x)):
+            seen.add(load)
+            out.append(("shipped", ref, day, *base, "", _f(x.get("cases"))))
         out.append(("freight", ref, day, *base, "", _f(x.get("total_due"))))
     return out
 
@@ -311,7 +329,8 @@ def _write_sku_days(con, inv: dict, data: dict, cutoff: str) -> int:
 
 
 def _write_flows(con, kind: str, rows: list, cutoff: str, today: str) -> tuple:
-    """Returns (rows written, refs that vanished but were kept)."""
+    """Returns (rows written, refs kept after vanishing in the last week).
+    A held ref is settled: it stays, and later single removals work again."""
     agg: dict = {}
     for k, ref, day, dist, wh, var, amt in rows:
         if k == kind and day and day <= today and amt:
@@ -320,9 +339,16 @@ def _write_flows(con, kind: str, rows: list, cutoff: str, today: str) -> tuple:
     refs = {key[1] for key in agg}
     recent = {r for (r,) in con.execute(
         "SELECT DISTINCT ref FROM flow WHERE kind=? AND day>=?", (kind, cutoff))}
-    gone, held = recent - refs, 0
+    con.executemany("DELETE FROM held WHERE kind=? AND ref=?", [(kind, r) for r in refs])
+    gone = recent - refs - {r for (r,) in con.execute(
+        "SELECT ref FROM held WHERE kind=?", (kind,))}
     if len(gone) > max(VANISH_MIN, VANISH_SHARE * len(recent)):
-        gone, held = set(), len(gone)
+        con.executemany("INSERT INTO held (kind, ref, day) VALUES (?,?,?)",
+                        [(kind, r, today) for r in gone])
+        gone = set()
+    week = (date.fromisoformat(today) - timedelta(days=7)).isoformat()
+    held = con.execute("SELECT COUNT(*) FROM held WHERE kind=? AND day>?",
+                       (kind, week)).fetchone()[0]
     con.executemany("DELETE FROM flow WHERE kind=? AND ref=?",
                     [(kind, r) for r in refs | gone])
     con.executemany("INSERT INTO flow (kind, ref, day, distributor, warehouse, variety, "
@@ -351,8 +377,9 @@ def build(now: "datetime | None" = None) -> dict:
     arrivals: dict = {}
     for r in usage:
         po = str(r.get("po_number") or "").strip()
-        if po and not r.get("arrival_date") and (rollover_row_live(r) or absorbed_row_live(r)):
-            arrivals[po] = max(arrivals.get(po, ""), _day(_rollover_arrival(r)))
+        if po and (rollover_row_live(r) or absorbed_row_live(r)):
+            key = (po, r.get("item_key") or "")
+            arrivals[key] = max(arrivals.get(key, ""), _day(_rollover_arrival(r)))
     flows = (po_flows(ledger, arrivals) + production_flows(produced)
              + freight_flows(invoices) + bakery_flows(bakery))
     data = sku_days(inv, usage, hist, last)
@@ -502,6 +529,8 @@ def query(metric: str, period: str = "month", split: str = "total",
                 for other in vals.values():
                     other.pop(p[0], None)
         s[p[0]] = s.get(p[0], 0.0) + amt
+    if not vals:
+        return {"periods": [], "series": [], "first_day": lo, "last_day": hi}
     # Every period in the range, so a month with nothing in it shows as zero.
     first = min(p[1] for p in info.values())
     end = max(p[1] for p in info.values())
@@ -547,7 +576,7 @@ def choices() -> dict:
 # backup / restore (integrations/backups.py)
 # ---------------------------------------------------------------------------
 
-_TABLES = {"sku": 5, "sku_day": 5, "flow": 7, "since": 2}
+_TABLES = {"sku": 5, "sku_day": 5, "flow": 7, "since": 2, "held": 3}
 
 
 def backup_to(dest) -> bool:

@@ -72,14 +72,20 @@ def test_a_count_run_dc_keeps_the_reps_own_figure():
 
 
 def test_lumper_invoice_adds_dollars_not_cases_and_returns_are_not_shipments():
-    inv = {"ship_date": "2026-01-09", "distributor": "US Foods", "dest_dc": "La Mirada, CA",
-           "po_number": "5959034C", "cases": 336}
+    def inv(n, shipment, base, due, extra="FUEL SURCHARGE"):
+        return {"invoice_number": n, "shipment_id": shipment, "ship_date": "2026-01-09",
+                "distributor": "US Foods", "dest_dc": "La Mirada, CA", "po_number": "5959034C",
+                "cases": 336, "total_due": due,
+                "line_items": [{"description": "BASIS ITEM", "total": base},
+                               {"description": extra, "total": due - base}]}
     rows = hs.freight_flows([
-        dict(inv, invoice_number="1", total_due=3621), dict(inv, invoice_number="2", total_due=320),
+        inv("1", "HHB-5959034C", 2764.2, 3621), inv("2", "DUMMY:HHB-5959034C", 0.01, 320, "LUMPER"),
+        inv("4", "HHB-5959034C.", 250, 250),              # the same load billed again
+        inv("5", "HHB-5959034C-2", 2764.2, 3621),         # a second, equal truck
         {"invoice_number": "3", "ship_date": "2026-01-10", "distributor": "H&H Internal",
          "dest_dc": "H&H (Returns)", "cases": 100, "total_due": 50}])
-    assert sum(r[-1] for r in rows if r[0] == "shipped") == 336
-    assert sum(r[-1] for r in rows if r[0] == "freight") == 3991
+    assert sum(r[-1] for r in rows if r[0] == "shipped") == 672
+    assert sum(r[-1] for r in rows if r[0] == "freight") == 7862
 
 
 def test_po_flows_skip_canceled_and_date_a_broken_eta_by_when_it_rolled():
@@ -89,10 +95,19 @@ def test_po_flows_skip_canceled_and_date_a_broken_eta_by_when_it_rolled():
         {"po_number": "8513015G", "status": "arrived", "ordered_at": "2026-06-10",
          "arrival_date": "0002-07-17T00:00:00", "rolled_at": "2026-07-02T15:18:07", "lines": line},
         {"po_number": "3", "status": "pending", "ordered_at": "2026-07-01", "lines": line}],
-        {"8513015G": ""})
+        {("8513015G", ""): ""})
     assert [(r[0], r[1], r[2]) for r in rows] == [
         ("ordered", "8513015G", "2026-06-10"), ("delivered", "8513015G", "2026-07-02"),
         ("ordered", "3", "2026-07-01")]
+
+
+def test_the_landed_half_of_a_split_po_keeps_its_own_date():
+    rows = hs.po_flows([{"po_number": "9", "status": "pending", "arrival_date": "2026-08-20",
+                         "ordered_at": "2026-07-01", "lines": [
+                             {"variety": "Plain", "qty": 8, "item_key": "a"},
+                             {"variety": "Egg", "qty": 16, "item_key": "b", "arrived": True}]}],
+                       {("9", "b"): "2026-07-20"})
+    assert [(r[2], r[-1]) for r in rows if r[0] == "delivered"] == [("2026-07-20", 16.0)]
 
 
 def _sheet(i, day="2026-07-01"):
@@ -119,6 +134,17 @@ def test_build_repeats_safely_and_never_loses_history_to_a_bad_source():
     # The whole file wiped: nothing is removed and it is reported.
     it.save_production([])
     assert hs.build(NOW)["held"] == {"produced": 19} and _baked() == 200
+    # Held once, not for ever: a later single removal works, and the notice
+    # ends after a week. Back in the source, the refs are ordinary again.
+    it.save_production([_sheet("x"), _sheet("y")])
+    hs.build(NOW)
+    it.save_production([_sheet("y")])
+    assert hs.build(datetime(2026, 8, 6))["held"] == {} and _baked() == 210
+    it.save_production([_sheet(i) for i in range(1, 20)] + [_sheet("y")])
+    hs.build(datetime(2026, 8, 6))
+    it.save_production([_sheet(i) for i in range(2, 20)] + [_sheet("y")])
+    hs.build(datetime(2026, 8, 6))
+    assert _baked() == 200
 
     # The ledger trimmed months later: the days already recorded stand.
     _seed([])
@@ -136,6 +162,13 @@ def test_query_marks_partial_periods_and_fills_empty_months():
     assert r["series"][0]["values"] == [10.0, 0.0, 10.0]
     assert [p["partial"] for p in r["periods"]][:2] == [True, False]
     assert hs.query("used", "month")["periods"][0]["partial"] is True      # July from the 6th
+
+
+def test_nothing_measured_is_an_empty_answer():
+    u = [_sync("2026-07-27T15:00:00", 0.0)]          # one count: no usage yet
+    _seed(u)
+    hs.build(NOW)
+    assert hs.query("on_hand", "month")["series"] and hs.query("used", "month")["periods"] == []
 
 
 def test_two_distributors_in_one_city_stay_apart():
@@ -166,7 +199,7 @@ def test_routes(monkeypatch):
     assert c.post("/api/history/build", headers=h).get_json()["ok"] is True
     d = c.get("/api/history?metric=on_hand&split=warehouse", headers=h).get_json()
     assert d["ok"] and d["series"][0]["name"] == PG and PG in d["choices"]["warehouses"]
-    for bad in ("metric=x", "period=day", "split=x", "from=tomorrow"):
+    for bad in ("metric=x", "period=day", "split=x", "from=tomorrow", "from=05-14-2026"):
         assert c.get("/api/history?" + bad, headers=h).status_code == 400
     from core import feed_health
     assert feed_health._load()["feeds"]["history"]["ok"] is True

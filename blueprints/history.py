@@ -20,7 +20,7 @@ def api_history():
     if metric not in hs.METRICS or period not in hs.PERIODS or split not in hs.SPLITS:
         return jsonify({"ok": False, "error": "unknown metric, period or split"}), 400
     since, until = a.get("from") or "", a.get("to") or ""
-    if any(d and not hs._day(d) for d in (since, until)):
+    if any(d and hs._day(d) != d for d in (since, until)):
         return jsonify({"ok": False, "error": "from / to must be YYYY-MM-DD"}), 400
     try:
         out = hs.query(metric, period, split, a.get("warehouse") or "",
