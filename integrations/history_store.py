@@ -120,6 +120,11 @@ def _f(v) -> float:
         return 0.0
 
 
+def _dicts(rows) -> list:
+    """The records in a stored list; a junk entry must not stop the build."""
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+
 def _day(raw) -> str:
     """YYYY-MM-DD of a stored date ("05-14-2026" too), or ""."""
     s = str(raw or "").strip()
@@ -155,7 +160,7 @@ def sku_days(inv: dict, usage: list, history: dict, last: str) -> dict:
     from integrations.own_usage import daily_rates, usage_windows
 
     by_key: dict = {}
-    for r in usage or []:
+    for r in _dicts(usage):
         by_key.setdefault(r.get("item_key") or "", []).append(r)
     since = history.get("count_usage_since") or {}
     out: dict = {}
@@ -229,12 +234,12 @@ def po_flows(ledger: list, arrivals: "dict | None" = None) -> list:
     {(po, item_key): day}, each arrived line's own date: the PO's date is the
     pending half's when only part of it has landed."""
     out = []
-    for r in ledger or []:
+    for r in _dicts(ledger):
         po, status = str(r.get("po_number") or "").strip(), r.get("status") or ""
         if not po or status == "canceled":
             continue
         base = (r.get("distributor") or "", _place(r.get("warehouse")))
-        for ln in r.get("lines") or []:
+        for ln in _dicts(r.get("lines")):
             qty, var = _f(ln.get("qty")), ln.get("variety") or ""
             if qty <= 0:
                 continue
@@ -249,10 +254,10 @@ def po_flows(ledger: list, arrivals: "dict | None" = None) -> list:
 
 def production_flows(records: list) -> list:
     out = []
-    for r in records or []:
+    for r in _dicts(records):
         ref = str(r.get("source_message_id") or "") or "|".join(
             str(r.get(k) or "") for k in ("po_number", "warehouse", "production_date"))
-        for ln in r.get("lines") or []:
+        for ln in _dicts(r.get("lines")):
             out.append(("produced", ref, _day(r.get("production_date")),
                         r.get("distributor") or "", _place(r.get("warehouse")),
                         ln.get("variety") or "", _f(ln.get("cs_count"))))
@@ -263,7 +268,7 @@ def _extra_charge(x: dict) -> bool:
     """A lumper / detention invoice, not a truck: Lineage bills those on a
     separate invoice that repeats the PO's cases, with a base charge of $0 or
     $0.01 (all 32 on file to 12/2026)."""
-    base = [_f(ln.get("total")) for ln in x.get("line_items") or []
+    base = [_f(ln.get("total")) for ln in _dicts(x.get("line_items"))
             if "BASIS" in str(ln.get("description") or "").upper()]
     return bool(base) and sum(base) <= 1
 
@@ -272,7 +277,7 @@ def freight_flows(invoices: list) -> list:
     """shipped (cases) and freight (dollars) by ship date. Every invoice's
     dollars count; cases count once per shipment."""
     out, seen = [], set()
-    for x in sorted(invoices or [], key=lambda x: str(x.get("invoice_number") or "")):
+    for x in sorted(_dicts(invoices), key=lambda x: str(x.get("invoice_number") or "")):
         ref, day = str(x.get("invoice_number") or ""), _day(x.get("ship_date"))
         if not ref or not day:
             continue
@@ -290,11 +295,12 @@ def bakery_flows(rows: list) -> list:
     """The bakery workbook's weekly sales, one row per channel, on the week's
     first day (a week that straddles two months counts in the first)."""
     out = []
-    for r in rows or []:
+    for r in _dicts(rows):
         day, total = _day(r.get("week_start")), _f(r.get("total"))
         ref = f"{r.get('location') or 'Bakery'}|{day}"
         left = total
-        for ch, v in (r.get("channels") or {}).items():
+        ch_rows = r.get("channels")
+        for ch, v in (ch_rows if isinstance(ch_rows, dict) else {}).items():
             out.append(("bakery_sales", ref, day, "", str(ch), "", _f(v)))
             left -= _f(v)
         if abs(left) >= 0.5:

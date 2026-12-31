@@ -171,6 +171,15 @@ def test_nothing_measured_is_an_empty_answer():
     assert hs.query("on_hand", "month")["series"] and hs.query("used", "month")["periods"] == []
 
 
+def test_junk_records_do_not_stop_the_build():
+    ok = {"invoice_number": "1", "ship_date": "2026-01-09", "cases": 56, "total_due": 9,
+          "line_items": [{"description": "BASIS ITEM", "total": 9}, "junk"]}
+    assert [r[-1] for r in hs.freight_flows([ok, "junk", None])] == [56, 9]
+    assert hs.production_flows(["junk", dict(_sheet(1), lines=["junk"])]) == []
+    assert hs.bakery_flows(["junk", {"week_start": "2026-01-05", "total": 5, "channels": []}])[0][-1] == 5
+    assert hs.po_flows(["junk", {"po_number": "1", "lines": ["junk"]}]) == []
+
+
 def test_two_distributors_in_one_city_stay_apart():
     _seed(MISREAD)
     it.save_production([
