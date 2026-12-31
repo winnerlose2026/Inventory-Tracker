@@ -5,11 +5,14 @@ Why: the live files answer "where are we now". A rep's weekly usage is
 overwritten by the next report, on-hand by the next count, and the audit
 trail keeps 5,000 rows. Nothing recorded what a day looked like.
 
-Two tables:
+The tables:
   sku_day  one row per SKU per day: on-hand at the end of the day, cases used
            that day (ours, from the counts) and the rep's weekly rate in force.
   flow     dated events per PO / sheet / invoice / week: ordered, delivered,
            produced, shipped, freight, bakery_sales.
+  past_day like sku_day, for days before the tracker: old rep reports and
+           spreadsheets (history_past.py). build() never touches it, nor the
+           flow kind store_usage that comes with it.
 
 build() runs nightly and reads only what the app already stores. Rules that
 keep it trustworthy:
@@ -53,6 +56,18 @@ CREATE TABLE IF NOT EXISTS sku_day (
     rep_rate REAL,
     PRIMARY KEY (day, sku_id)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS past_day (
+    day      TEXT NOT NULL,
+    sku_id   INTEGER NOT NULL,
+    on_hand  REAL,
+    used     REAL,
+    rep_rate REAL,
+    PRIMARY KEY (day, sku_id)
+) WITHOUT ROWID;
+CREATE VIEW IF NOT EXISTS any_day AS
+    SELECT day, sku_id, on_hand, used, rep_rate FROM sku_day
+    UNION ALL SELECT p.day, p.sku_id, p.on_hand, p.used, p.rep_rate FROM past_day p
+    WHERE NOT EXISTS (SELECT 1 FROM sku_day s WHERE s.day = p.day AND s.sku_id = p.sku_id);
 CREATE TABLE IF NOT EXISTS flow (
     kind        TEXT NOT NULL,
     ref         TEXT NOT NULL,
@@ -419,17 +434,39 @@ METRICS = {
     "on_hand": ("On hand", "cs"), "ordered": ("Ordered on POs", "cs"),
     "delivered": ("Delivered", "cs"), "produced": ("Baked", "cs"),
     "shipped": ("Shipped by Lineage", "cs"), "freight": ("Freight cost", "$"),
-    "bakery_sales": ("Bakery sales", "$"),
+    "bakery_sales": ("Bakery sales", "$"), "store_usage": ("NYC store usage", "cs"),
 }
 PERIODS = ("week", "month", "quarter", "year")
 SPLITS = ("total", "warehouse", "variety", "distributor")
 _SKU_COL = {"used": "used", "rep_usage": "rep_rate / 7.0", "on_hand": "on_hand"}
 # A usage period is a fair total only if most SKU-days in it were measured.
 FULL_COVERAGE = 0.85
-# The warehouses' first counts came in over a few weeks: totals are complete
-# once every SKU that started inside this window has one.
-_COMPLETE_FROM = """SELECT MAX(f) FROM (SELECT MIN(day) AS f FROM sku_day GROUP BY sku_id)
-    WHERE f <= (SELECT date(MIN(day), '+45 days') FROM sku_day)"""
+# The warehouses' first counts came in over a few weeks: a SKU first counted
+# inside this window was already in stock when the tracker started.
+START_WINDOW = 45
+
+
+def _spans(con, cond: str, args: list) -> list:
+    """[(distributor, warehouse, variety, first day, last day, sure)] per SKU:
+    the days it should have a figure for. ``sure``: the tracker saw it start."""
+    t0 = con.execute("SELECT MIN(day) FROM sku_day").fetchone()[0]
+    limit = (date.fromisoformat(t0) + timedelta(days=START_WINDOW)).isoformat() if t0 else ""
+    return [(d, w, v, min(a, t0) if live and live <= limit else a, b, a == live and a > limit)
+            for d, w, v, live, a, b in con.execute(
+        "SELECT distributor, warehouse, variety, (SELECT MIN(day) FROM sku_day s WHERE "
+        "s.sku_id = sku.id), MIN(day), MAX(day) FROM any_day JOIN sku ON sku.id = sku_id "
+        f"WHERE {cond} GROUP BY sku.id", args)]
+
+
+def _due(spans: list, a: str, b: str) -> int:
+    """SKU-days expected in a..b. A SKU whose first report falls inside the
+    period counts for all of it: what came before may only be missing."""
+    n = 0
+    for *_sku, first, last, sure in spans:
+        start, end = max(a, first) if sure else a, min(b, last)
+        if first <= b and end >= start:
+            n += (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
+    return n
 
 
 def period_of(day: str, period: str) -> tuple:
@@ -487,13 +524,13 @@ def query(metric: str, period: str = "month", split: str = "total",
     sku = metric in _SKU_COL
     if sku:
         col = _SKU_COL[metric]
-        sql = (f"SELECT day, distributor, warehouse, variety, SUM({col}), COUNT({col}), COUNT(*) "
-               f"FROM sku_day JOIN sku ON sku.id = sku_id WHERE {cond} "
+        sql = (f"SELECT day, distributor, warehouse, variety, SUM({col}), COUNT({col}) "
+               f"FROM any_day JOIN sku ON sku.id = sku_id WHERE {cond} "
                "GROUP BY day, distributor, warehouse, variety ORDER BY day")
-        full = f"SELECT MIN(day), MAX(day) FROM sku_day WHERE {col} IS NOT NULL"
+        full = f"SELECT MIN(day), MAX(day) FROM any_day WHERE {col} IS NOT NULL"
         full_args: tuple = ()
     else:
-        sql = ("SELECT day, distributor, warehouse, variety, SUM(amount), COUNT(*), COUNT(*) "
+        sql = ("SELECT day, distributor, warehouse, variety, SUM(amount), COUNT(*) "
                f"FROM flow WHERE kind = ? AND {cond} "
                "GROUP BY day, distributor, warehouse, variety ORDER BY day")
         args = [metric, *args]
@@ -501,17 +538,23 @@ def query(metric: str, period: str = "month", split: str = "total",
     with closing(_connect()) as con:
         rows = con.execute(sql, args).fetchall()
         lo, hi = con.execute(full, full_args).fetchone()
-        started = con.execute(_COMPLETE_FROM if sku else "SELECT day FROM since WHERE kind = ?",
-                              () if sku else (metric,)).fetchone()
-        if lo and started and started[0]:
-            lo = max(lo, started[0])
-            if not sku:                  # strays from before the tracker started
+        spans = []
+        if sku:                          # expected by day, whatever range is asked for
+            spans = _spans(con, "variety = ?" if variety else "1=1", [variety] if variety else [])
+        else:
+            started = con.execute("SELECT day FROM since WHERE kind = ?", (metric,)).fetchone()
+            if lo and started:           # strays from before the tracker started
+                lo = max(lo, started[0])
                 rows = [r for r in rows if r[0] >= lo]
     if warehouse:                        # by its label: two distributors share a city
         rows = [r for r in rows if _group("warehouse", *r[1:4]) == warehouse]
+        spans = [s for s in spans if _group("warehouse", *s[:3]) == warehouse]
     if not rows or not lo:
         return {"periods": [], "series": [], "first_day": lo, "last_day": hi}
-    if not sku:                          # an event feed is current to yesterday
+    months = {r[0][:7] for r in rows}    # store_usage is whole months, typed in
+    if metric == "store_usage":
+        hi = period_of(hi, "month")[2].isoformat()
+    elif not sku:                        # an event feed is current to yesterday
         from core.util import business_today
         hi = max(hi, (business_today() - timedelta(days=1)).isoformat())
     if since:
@@ -519,21 +562,21 @@ def query(metric: str, period: str = "month", split: str = "total",
     if until:
         hi = min(hi, until[:10])
 
-    info, vals, seen, all_, last_day = {}, {}, {}, {}, {}
+    info, vals, seen, last_day, last_n = {}, {}, {}, {}, {}
     memo: dict = {}
-    for day, dist, wh, var, amt, n, total in rows:
+    for day, dist, wh, var, amt, n in rows:
         p = memo.get(day) or memo.setdefault(day, period_of(day, period))
         info[p[0]] = p
         seen[p[0]] = seen.get(p[0], 0) + n
-        all_[p[0]] = all_.get(p[0], 0) + total
         if amt is None:
             continue
         s = vals.setdefault(_group(split, dist, wh, var), {})
         if metric == "on_hand":          # rows come oldest first
             if last_day.get(p[0]) != day:
-                last_day[p[0]] = day
+                last_day[p[0]], last_n[p[0]] = day, 0
                 for other in vals.values():
                     other.pop(p[0], None)
+            last_n[p[0]] += n
         s[p[0]] = s.get(p[0], 0.0) + amt
     if not vals:
         return {"periods": [], "series": [], "first_day": lo, "last_day": hi}
@@ -547,13 +590,24 @@ def query(metric: str, period: str = "month", split: str = "total",
         d = p[2] + timedelta(days=1)
     periods = []
     for k, a, b, label, slot in keys:
-        cov = seen[k] / all_[k] if sku and all_.get(k) else (0.0 if sku else 1.0)
-        partial = (b.isoformat() < lo if metric == "on_hand"
-                   else b.isoformat() > hi or a.isoformat() < lo)
+        a_, b_ = a.isoformat(), b.isoformat()
+        if metric == "on_hand":          # the closing day, with every SKU counted
+            day, end = last_day.get(k), min(b_, hi)
+            due = _due(spans, day, day) if day else 0
+            partial = (not due or last_n[k] < FULL_COVERAGE * due
+                       or (date.fromisoformat(end) - date.fromisoformat(day)).days > 7)
+        elif sku:
+            due = _due(spans, a_, b_)
+            partial = b_ > hi or a_ < lo or not due or seen.get(k, 0) < FULL_COVERAGE * due
+        elif metric == "store_usage":    # a month not on file is missing, not zero
+            need = {(a + timedelta(days=i)).isoformat()[:7] for i in range((b - a).days + 1)}
+            partial = not need <= months
+        else:
+            partial = b_ > hi or a_ < lo
         periods.append({"key": k, "start": a.isoformat(), "label": label,
                         "year": int(k[:4]), "slot": slot,
-                        "partial": bool(partial or (metric != "on_hand" and cov < FULL_COVERAGE))})
-    blank = None if sku else 0.0
+                        "partial": bool(partial)})
+    blank = None if sku or metric == "store_usage" else 0.0
     series = [{"name": name, "values": [None if v is None else round(v, 1) for v in (
         s.get(p["key"], blank) for p in periods)]} for name, s in vals.items()]
     series.sort(key=lambda s: -sum(v or 0 for v in s["values"]))
@@ -566,13 +620,14 @@ def choices() -> dict:
     with closing(_connect()) as con:
         wh = {_group("warehouse", d, w, "") for d, w in con.execute(
             "SELECT distributor, warehouse FROM sku UNION SELECT distributor, warehouse "
-            "FROM flow WHERE kind != 'bakery_sales'")}
+            "FROM flow WHERE kind NOT IN ('bakery_sales', 'store_usage')")}
         var = {r[0] for r in con.execute("SELECT variety FROM sku UNION SELECT variety FROM flow")}
         first = dict(con.execute("SELECT kind, MIN(day) FROM flow GROUP BY kind"))
         for kind, day in con.execute("SELECT kind, day FROM since"):
             first[kind] = max(first.get(kind) or "", day)
-        whole = con.execute(_COMPLETE_FROM).fetchone()[0]
-        first.update(dict.fromkeys(_SKU_COL, whole))
+        for kind, col in _SKU_COL.items():
+            first[kind] = con.execute(
+                f"SELECT MIN(day) FROM any_day WHERE {col} IS NOT NULL").fetchone()[0]
     return {"warehouses": sorted(wh - {"", "Not recorded"}), "varieties": sorted(var - {""}),
             "metrics": [{"key": k, "label": v[0], "unit": v[1], "first_day": first.get(k) or ""}
                         for k, v in METRICS.items()]}
@@ -582,7 +637,12 @@ def choices() -> dict:
 # backup / restore (integrations/backups.py)
 # ---------------------------------------------------------------------------
 
-_TABLES = {"sku": 5, "sku_day": 5, "flow": 7, "since": 2, "held": 3}
+_TABLES = {"sku": 5, "sku_day": 5, "past_day": 5, "flow": 7, "since": 2, "held": 3}
+
+
+def _has(con, table: str) -> bool:
+    return bool(con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+                            (table,)).fetchone())
 
 
 def backup_to(dest) -> bool:
@@ -600,6 +660,8 @@ def restore_from(snapshot_db) -> int:
     with closing(sqlite3.connect(str(snapshot_db))) as snap, closing(_connect()) as con:
         con.execute("BEGIN IMMEDIATE")
         for t, cols in _TABLES.items():
+            if not _has(snap, t):        # a snapshot from before the table existed
+                continue
             con.execute(f"DELETE FROM {t}")
             marks = ",".join("?" * cols)
             n += con.executemany(f"INSERT INTO {t} VALUES ({marks})",
@@ -615,18 +677,23 @@ def fingerprint(path=None) -> tuple:
         return tuple(con.execute(
             "SELECT COUNT(*), MIN(day), MAX(day), ROUND(TOTAL(on_hand), 1), "
             "ROUND(TOTAL(used), 1), ROUND(TOTAL(rep_rate), 1) FROM sku_day").fetchone()
-            + con.execute("SELECT COUNT(*), ROUND(TOTAL(amount), 1) FROM flow").fetchone())
+            + con.execute("SELECT COUNT(*), ROUND(TOTAL(amount), 1) FROM flow").fetchone()
+            + (con.execute("SELECT COUNT(*), ROUND(TOTAL(on_hand), 1), ROUND(TOTAL(used), 1), "
+                           "ROUND(TOTAL(rep_rate), 1) FROM past_day").fetchone()
+               if _has(con, "past_day") else (0, 0.0, 0.0, 0.0)))
 
 
 def count() -> int:
     ensure_ready()
     with closing(_connect()) as con:
         return con.execute("SELECT (SELECT COUNT(*) FROM sku_day) + "
-                           "(SELECT COUNT(*) FROM flow)").fetchone()[0]
+                           "(SELECT COUNT(*) FROM past_day) + (SELECT COUNT(*) FROM flow)").fetchone()[0]
 
 
 def describe_db(path) -> dict:
     with closing(sqlite3.connect(str(path))) as con:
         n, lo, hi = con.execute("SELECT COUNT(*), MIN(day), MAX(day) FROM sku_day").fetchone()
         flows = con.execute("SELECT COUNT(*) FROM flow").fetchone()[0]
+        if _has(con, "past_day"):
+            flows += con.execute("SELECT COUNT(*) FROM past_day").fetchone()[0]
     return {"type": "sqlite", "rows": n + flows, "first_date": lo or "", "last_date": hi or ""}

@@ -4,6 +4,19 @@ All notable changes to the H&H Bagels Inventory Tracker. Versions follow
 [semantic versioning](https://semver.org/); the current version is in `VERSION`
 and is reported live at `/healthz`.
 
+## [1.8.0] — 2026-12-31
+
+### Added
+- The History tab can hold usage and stock from before the tracker started,
+  taken from old rep reports and spreadsheets (`POST /api/history/import`).
+  A drop between two counts is used only when no delivery could be hidden in
+  it. Kept apart from what the tracker records, and in every backup.
+- "NYC store usage" in the History tab, by month and variety.
+
+### Changed
+- A period in the History tab is marked partial when a warehouse we know was
+  stocked has no figures for it, so gaps never look like a drop in usage.
+
 ## [1.7.0] — 2026-12-31
 
 ### Added
