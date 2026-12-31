@@ -55,3 +55,21 @@ def api_history_build():
     feed_health.record("history", True, f"through {res['through']}: {res['sku_days']} SKU-days, "
                                         f"{sum(res['flows'].values())} event rows")
     return jsonify(res)
+
+
+@history_bp.route("/api/history/import", methods=["POST"])
+def api_history_import():
+    """Older usage from rep reports and spreadsheets (integrations/history_past.py):
+    {dry_run: true, reports: [{distributor, warehouse, day, on_hand: {variety: cases},
+    weekly: {variety: cases}, rate_from, transfer}], windows: [{distributor, warehouse, from, to,
+    cases}], store_months: [{month: "2025-03", cases}]}. A dry run unless told not to."""
+    from integrations.history_past import BadImport, import_past
+    body = request.get_json(silent=True)
+    try:
+        dry = not (isinstance(body, dict) and body.get("dry_run") is False)
+        return jsonify(import_past(body, dry_run=dry))
+    except BadImport as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 400
+    except Exception as exc:  # noqa: BLE001
+        _log_exc(exc, "history import")
+        return jsonify({"ok": False, "error": "internal error"}), 500

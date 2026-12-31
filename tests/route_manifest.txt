@@ -57,6 +57,7 @@
 /api/hidden-skus GET
 /api/history GET
 /api/history/build POST
+/api/history/import POST
 /api/ingest/cheney-810 POST
 /api/ingest/cheney-inventory-csv POST
 /api/insights GET

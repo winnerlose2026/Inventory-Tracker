@@ -3,14 +3,15 @@ let _hist = null, _histView = 'time', _histChart = null, _histSeq = 0, _histTabl
 const HIST_COLORS = ['#051747', '#0068FF', '#EC5039', '#C98B3A', '#2E7D5B', '#7A5BA8', '#5E9BD6', '#8A8F9C'];
 const HIST_NO_VARIETY = ['shipped', 'freight', 'bakery_sales'];
 const HIST_NOTES = {
-  used: 'Cases that left the warehouses, worked out from each count and the deliveries in between.',
-  rep_usage: 'The weekly usage each rep reported, spread over the days it was in force.',
+  used: 'Cases that left the warehouses, worked out from each count and the deliveries in between. Before June 2026 it comes from old rep reports, so there are gaps.',
+  rep_usage: 'The weekly usage each rep reported, spread over the days it was in force. Before June 2026 it comes from old emails and spreadsheets.',
   on_hand: 'Cases in the warehouses at the end of each period.',
   ordered: 'By PO date, canceled POs left out.',
   delivered: 'By delivery date.',
   produced: 'From the Daily Production sheets, by bake date.',
   shipped: 'From Lineage invoices, by ship date. Before 2026 it covers only the invoices we have on file.',
   freight: 'Lineage invoices, by ship date. Before 2026 it covers only the invoices we have on file.',
+  store_usage: 'Cases the NYC stores used, from the Bagel Usage YTD workbook. Entered by hand, one month at a time.',
   bakery_sales: 'From the bakery workbook, by the week it started. Channels were not split out before 2024.',
 };
 const _hel = id => document.getElementById('hist-' + id);
@@ -27,13 +28,17 @@ function _histControls() {
   const bakery = m === 'bakery_sales', split = _hel('split'), period = _hel('period');
   split.querySelector('[value=warehouse]').textContent = bakery ? 'Channel' : 'Warehouse';
   split.querySelector('[value=variety]').disabled = HIST_NO_VARIETY.includes(m);
-  split.querySelector('[value=distributor]').disabled = bakery;
+  split.querySelector('[value=warehouse]').disabled = m === 'store_usage';
+  split.querySelector('[value=distributor]').disabled = bakery || m === 'store_usage';
   if (split.selectedOptions[0].disabled) split.value = 'total';
   split.disabled = years;
   period.querySelector('[value=year]').disabled = years;
   if (years && period.value === 'year') period.value = 'month';
+  // The workbook has whole months only.
+  period.querySelector('[value=week]').disabled = m === 'store_usage';
+  if (m === 'store_usage' && period.value === 'week') period.value = 'month';
   _hel('variety').disabled = HIST_NO_VARIETY.includes(m);
-  _hel('warehouse').disabled = bakery;
+  _hel('warehouse').disabled = bakery || m === 'store_usage';
 }
 
 async function loadHistory() {
