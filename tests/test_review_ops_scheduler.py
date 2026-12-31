@@ -27,6 +27,7 @@ def test_deploy_over_the_daily_fire_time_still_burns(monkeypatch):
     day2 = datetime(2026, 11, 13, 5, 31, 30, tzinfo=timezone.utc)
     _ok_at("forecast-burn", datetime(2026, 11, 12, 5, 6, tzinfo=timezone.utc))
     _ok_at("backup", day2 - timedelta(minutes=5))
+    _ok_at("history", day2 - timedelta(hours=20))
     assert scheduler._catch_up(day2) == ["forecast-burn"]
 
 
@@ -38,6 +39,7 @@ def test_fire_time_after_start_belongs_to_the_live_scheduler(monkeypatch):
     start = datetime(2026, 11, 13, 5, 4, tzinfo=timezone.utc)
     _ok_at("forecast-burn", datetime(2026, 11, 12, 5, 6, tzinfo=timezone.utc))
     _ok_at("backup", start)
+    _ok_at("history", start)
     # the 05:05 job fired after start (it is running / ran itself)
     assert scheduler._catch_up(start + timedelta(seconds=90), started=start) == []
 

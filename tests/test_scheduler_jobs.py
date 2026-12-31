@@ -172,15 +172,15 @@ def test_catch_up_runs_only_what_is_overdue(monkeypatch):
         for feed, _fn, fires, even in scheduler._CATCH_UP))
     monkeypatch.setattr(scheduler, "_started_at", None)
     now = datetime(2026, 11, 12, 12, 0, tzinfo=timezone.utc)
-    # first deploy: only the two required jobs
-    assert scheduler._catch_up(now) == ["backup", "forecast-burn"]
-    for f in ("backup", "forecast-burn", "graph-renew", "production-scan"):
+    # first deploy: the two required jobs, and the history fills itself
+    assert scheduler._catch_up(now) == ["backup", "forecast-burn", "history"]
+    for f in ("backup", "forecast-burn", "graph-renew", "production-scan", "history"):
         _ok_at(f, now)
     ran.clear()
     assert scheduler._catch_up(now) == []
     assert scheduler._catch_up(now + timedelta(hours=2)) == ["backup"]
     assert scheduler._catch_up(now + timedelta(hours=26)) == [
-        "backup", "forecast-burn", "graph-renew", "production-scan"]
+        "backup", "forecast-burn", "graph-renew", "production-scan", "history"]
 
 
 def test_scheduler_registers_every_job(monkeypatch):
@@ -192,7 +192,7 @@ def test_scheduler_registers_every_job(monkeypatch):
         assert ids == {"forecast-decrement-daily", "graph-subscriptions-renew",
                        "graph-subscriptions-renew-pm", "graph-subscriptions-renew-retry",
                        "production-scan-daily",
-                       "delivery-sync-20m", "toast-nightly-pull", "backup-hourly",
+                       "delivery-sync-20m", "toast-nightly-pull", "history-nightly", "backup-hourly",
                        "watchdog-hourly", "low-stock-alert-weekly",
                        "scheduler-heartbeat", "catch-up-once"}
         # gunicorn.conf.py formats every job's next run time at start-up

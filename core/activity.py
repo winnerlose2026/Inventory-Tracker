@@ -78,6 +78,7 @@ LABELS = {
     "production.api_admin_production_renormalize_varieties": "Production varieties renormalized",
     "production.api_admin_production_repair": "Production repaired",
     "production.api_production_delete": "Production record deleted",
+    "history.api_history_build": "History updated",
     "ops.api_backup_run": "Backup taken",
     "ops.api_backups_restore": "Backup restored",
     "ops.api_backups_upload": "Backup archive uploaded",

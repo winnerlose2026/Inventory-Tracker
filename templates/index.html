@@ -105,6 +105,7 @@
     flex-shrink: 0;
   }
   .nav-item:hover { color: var(--text); background: var(--surface2); }
+  @media (min-width: 1024px) and (max-width: 1500px) { .nav-item { padding-left: 9px; padding-right: 9px; font-size: 13px; } }
   .nav-item.active { color: var(--accent); background: var(--surface2); border-bottom-color: var(--accent2); font-weight: 600; }
   .nav-icon { font-size: 16px; width: 18px; text-align: center; }
   /* Per-warehouse count-freshness chip (Inventory page) */
@@ -925,6 +926,9 @@
       <div class="nav-item" onclick="showPage('report')">
         <span class="nav-icon">📈</span> Report
       </div>
+      <div class="nav-item" onclick="showPage('history')">
+        <span class="nav-icon">🗓️</span> History
+      </div>
       <div class="nav-item" id="nav-activity" onclick="showPage('activity')">
         <span class="nav-icon">🧾</span> Activity Log <span id="nav-activity-flag" class="badge badge-red" style="display:none;font-size:10px;padding:1px 7px;margin-left:4px"></span>
       </div>
@@ -1592,6 +1596,49 @@
       </div>
     </div>
 
+    <!-- History (static/history.js) -->
+    <div class="page" id="page-history">
+      <div class="page-header">
+        <div>
+          <h1 style="margin-bottom:6px">History</h1>
+          <p class="subtitle" style="margin-bottom:0">Every day is saved for good, so you can compare months and years. Updated nightly through yesterday.</p>
+        </div>
+        <div class="btn-group">
+          <button class="btn btn-ghost btn-sm active" id="hist-view-time" onclick="setHistView('time')">Over time</button>
+          <button class="btn btn-ghost btn-sm" id="hist-view-years" onclick="setHistView('years')">Year vs year</button>
+        </div>
+      </div>
+      <div class="card" style="margin-bottom:14px">
+        <div class="filters" style="padding:12px 20px">
+          <div class="filter-group"><label for="hist-metric">Show</label>
+            <select id="hist-metric" onchange="loadHistory()"><option value="used">Usage (ours)</option></select></div>
+          <div class="filter-group"><label for="hist-period">By</label>
+            <select id="hist-period" onchange="loadHistory()">
+              <option value="week">Week</option><option value="month" selected>Month</option>
+              <option value="quarter">Quarter</option><option value="year">Year</option></select></div>
+          <div class="filter-group"><label for="hist-split">Split by</label>
+            <select id="hist-split" onchange="loadHistory()">
+              <option value="total">Nothing (total)</option><option value="warehouse">Warehouse</option>
+              <option value="variety">Variety</option><option value="distributor">Distributor</option></select></div>
+          <div class="filter-group"><label for="hist-warehouse">Warehouse</label>
+            <select id="hist-warehouse" onchange="loadHistory()"><option value="">All</option></select></div>
+          <div class="filter-group"><label for="hist-variety">Variety</label>
+            <select id="hist-variety" onchange="loadHistory()"><option value="">All</option></select></div>
+        </div>
+      </div>
+      <div class="card" style="margin-bottom:14px">
+        <div class="card-header">
+          <span class="card-title" id="hist-title" style="font-size:22px">History</span>
+          <button class="btn btn-ghost btn-sm" onclick="downloadHistory()">Download CSV</button>
+        </div>
+        <div style="padding:14px 20px">
+          <div style="height:340px;position:relative"><canvas id="hist-chart" role="img" aria-label="History chart; the table below has the same numbers"></canvas></div>
+          <p id="hist-note" style="color:var(--muted);font-size:12px;margin:10px 0 0"></p>
+        </div>
+      </div>
+      <div class="card"><div id="hist-table" class="table-scroll" style="overflow-x:auto"></div></div>
+    </div>
+
     <!-- Usage Log -->
     <div class="page" id="page-usage">
       <div class="page-header">
@@ -2016,5 +2063,6 @@
 
 <script src="{{ url_for('static', filename='app.js') }}"></script>
 <script src="{{ url_for('static', filename='quality.js') }}"></script>
+<script src="{{ url_for('static', filename='history.js') }}"></script>
 </body>
 </html>

@@ -1267,6 +1267,8 @@ SALES_FILE = DATA_DIR / "sales.json"       # legacy; imported once, see below
 # Since 11/2026 the rows live in SQLite (integrations/sales_store.py): the JSON
 # list had grown to 52 MB and every reader parsed all of it.
 SALES_DB_FILE = DATA_DIR / "sales.sqlite3"
+# Day-by-day history for the History tab (integrations/history_store.py).
+HISTORY_DB_FILE = DATA_DIR / "history.sqlite3"
 
 # Retail location registry — every Toast restaurant the integration is
 # approved on, excluding DCs and disabled locations. Surfaces in the

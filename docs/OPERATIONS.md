@@ -20,6 +20,7 @@ chasers and the off-site backup pull.
 | mailbox-scan | 00/06/12/18:00 | Render cron `bagel-inventory-6h-scan` | `POST /api/email/scan`, then `/api/freight/scan` |
 | forecast-burn | 05:05 | in-process | daily usage off stock; fills missed days (last 7) |
 | toast-nightly | 08:15 | in-process | `POST /api/toast/nightly-pull` |
+| history | 07:10 | in-process | adds yesterday to `history.sqlite3` (History tab) |
 | graph-renew | 09:00, 21:00 | in-process | renew mailbox subscriptions (expire after ~71 h) |
 | production-scan | 23:30 | in-process | Daily Production sheets, 14-day lookback |
 | delivery-sync | :07/:27/:47, 10:00-03:59 | in-process | read Lineage delivery confirmations |
@@ -142,8 +143,7 @@ Issues clear themselves. Who gets emailed about what: `integrations/alert_text.p
 6. Disk lost entirely: redeploy, then `POST /api/admin/backups/upload` with
    the off-site `.tar.gz` as the body, and restore it as above.
 
-A single file can also be recovered by hand from `data/<name>.bak` (the
-previous write) over a Render shell.
+A single file can also be recovered by hand from `data/<name>.bak` (the previous write) over a Render shell.
 
 `POST /api/admin/restore-inventory` (rebuild `inventory.json` from a saved
 `/api/inventory` response) still exists: `dry_run` defaults to true and

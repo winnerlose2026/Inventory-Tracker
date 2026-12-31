@@ -48,12 +48,22 @@ _MEMBER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*\.(json|jsonl|sqlite3)$")
 #: online backup, never byte-copied: a raw copy of a live WAL database can
 #: be torn.
 SALES_DB_MEMBER = "sales.sqlite3"
+#: The long-run history (integrations/history_store.py), copied the same way.
+HISTORY_DB_MEMBER = "history.sqlite3"
+DB_MEMBERS = (SALES_DB_MEMBER, HISTORY_DB_MEMBER)
 MANIFEST = "MANIFEST.json"
 
 # Restored only when asked for by name: live state that must not be wound
 # back with the stock data (open alerts, the Graph subscription ids Microsoft
 # currently holds for us).
 RESTORE_SKIP_BY_DEFAULT = ("feed_health.json", "graph_subscriptions.json")
+
+
+def _db_store(member: str):
+    """The module that owns a database member (backup_to / restore_from /
+    fingerprint / describe_db / count)."""
+    from integrations import history_store, sales_store
+    return history_store if member == HISTORY_DB_MEMBER else sales_store
 
 
 def backup_dir() -> Path:
@@ -124,8 +134,7 @@ def _summarize_path(path) -> dict:
     if path.name.endswith(".sqlite3"):
         out = {"bytes": size}
         try:
-            from integrations import sales_store
-            out.update(sales_store.describe_db(path))
+            out.update(_db_store(path.name).describe_db(path))
             out["valid"] = True
         except Exception:  # noqa: BLE001
             out["valid"] = False
@@ -293,13 +302,13 @@ def _make_snapshot(label: str) -> dict:
                 except OSError as exc:
                     print("[backups] could not copy %s: %s" % (src.name, exc),
                           file=sys.stderr)
-            try:
-                from integrations import sales_store
-                if sales_store.backup_to(stage / SALES_DB_MEMBER):
-                    staged.append(stage / SALES_DB_MEMBER)
-            except Exception as exc:  # noqa: BLE001 -- the rest still backs up
-                print("[backups] could not back up the sales store: %s"
-                      % type(exc).__name__, file=sys.stderr)
+            for member in DB_MEMBERS:
+                try:
+                    if _db_store(member).backup_to(stage / member):
+                        staged.append(stage / member)
+                except Exception as exc:  # noqa: BLE001 -- the rest still backs up
+                    print("[backups] could not back up %s: %s"
+                          % (member, type(exc).__name__), file=sys.stderr)
         if not staged:
             return {"ok": False, "skipped": "empty",
                     "error": "no data files to back up yet"}
@@ -480,14 +489,13 @@ def store_upload(raw: bytes, original_name: str = "") -> dict:
     return {"ok": True, "name": name, "size": len(raw), "files": sorted(docs)}
 
 
-def _describe_db_bytes(raw: bytes) -> dict:
+def _describe_db_bytes(member: str, raw: bytes) -> dict:
     import tempfile
-    from integrations import sales_store
     fd, tmp = tempfile.mkstemp(suffix=".sqlite3")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(raw)
-        return sales_store.describe_db(tmp)
+        return _db_store(member).describe_db(tmp)
     except Exception:  # noqa: BLE001
         return {"valid": False}
     finally:
@@ -497,14 +505,14 @@ def _describe_db_bytes(raw: bytes) -> dict:
             pass
 
 
-def _sales_db_matches(raw: bytes) -> bool:
+def _db_matches(member: str, raw: bytes) -> bool:
     import tempfile
-    from integrations import sales_store
     fd, tmp = tempfile.mkstemp(suffix=".sqlite3")
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(raw)
-        return sales_store.fingerprint(tmp) == sales_store.fingerprint()
+        store = _db_store(member)
+        return store.fingerprint(tmp) == store.fingerprint()
     except Exception:  # noqa: BLE001
         return False
     finally:
@@ -514,10 +522,9 @@ def _sales_db_matches(raw: bytes) -> bool:
             pass
 
 
-def _current_sales() -> dict:
+def _current_db(member: str) -> dict:
     try:
-        from integrations import sales_store
-        return {"type": "sqlite", "rows": sales_store.count()}
+        return {"type": "sqlite", "rows": _db_store(member).count()}
     except Exception as exc:  # noqa: BLE001
         return {"unreadable": type(exc).__name__}
 
@@ -557,16 +564,16 @@ def restore(name: str, *, dry_run: bool = True, files=None) -> dict:
     if files:
         wanted = {str(f) for f in files}
     plan, docs, problems = {}, {}, []
-    sales_rows = sales_db = None     # restored into the sales store, not a file
+    sales_rows, dbs = None, {}       # restored into their stores, not as files
     with it.data_lock():
         for fname in sorted(members):
-            if fname == SALES_DB_MEMBER and (wanted is None or fname in wanted):
-                same = _sales_db_matches(members[fname])
-                plan[fname] = {"snapshot": _describe_db_bytes(members[fname]),
-                               "current": _current_sales(),
+            if fname in DB_MEMBERS and (wanted is None or fname in wanted):
+                same = _db_matches(fname, members[fname])
+                plan[fname] = {"snapshot": _describe_db_bytes(fname, members[fname]),
+                               "current": _current_db(fname),
                                "action": "unchanged" if same else "replace"}
                 if not same:
-                    sales_db = members[fname]
+                    dbs[fname] = members[fname]
                 continue
             if fname == MANIFEST or not fname.endswith(".json"):
                 continue
@@ -583,7 +590,7 @@ def restore(name: str, *, dry_run: bool = True, files=None) -> dict:
                     problems.append("sales.json in the backup is not valid JSON")
                     continue
                 plan[fname] = {"snapshot": _describe(fname, sales_rows),
-                               "current": _current_sales(), "action": "replace"}
+                               "current": _current_db(SALES_DB_MEMBER), "action": "replace"}
                 continue
             if wanted is None and fname in RESTORE_SKIP_BY_DEFAULT:
                 plan[fname] = {"action": "skipped (live state; name it in "
@@ -618,7 +625,7 @@ def restore(name: str, *, dry_run: bool = True, files=None) -> dict:
         not_in_snapshot = sorted(present - set(members))
         result = {"ok": not problems, "dry_run": bool(dry_run), "name": name,
                   "files": plan, "would_write": sorted(p.name for p in docs)
-                  + ([SALES_DB_MEMBER] if sales_db is not None else [])
+                  + sorted(dbs)
                   + (["sales.json"] if isinstance(sales_rows, list) else []),
                   "not_in_snapshot": not_in_snapshot, "problems": problems}
         if problems:
@@ -637,19 +644,19 @@ def restore(name: str, *, dry_run: bool = True, files=None) -> dict:
             it.commit_state(docs)
         result["written"] = sorted(p.name for p in docs)
         from integrations import sales_store
-        if sales_db is not None:
-            tmp = it.DATA_DIR / (".restore-sales-%d.sqlite3" % os.getpid())
+        for member, raw in sorted(dbs.items()):
+            tmp = it.DATA_DIR / (".restore-%d-%s" % (os.getpid(), member))
             try:
-                tmp.write_bytes(sales_db)
-                sales_store.restore_from(tmp)
+                tmp.write_bytes(raw)
+                _db_store(member).restore_from(tmp)
             finally:
                 for suffix in ("", "-wal", "-shm"):
                     try:
                         os.unlink(str(tmp) + suffix)
                     except OSError:
                         pass
-            result["written"].append(SALES_DB_MEMBER)
-        elif isinstance(sales_rows, list):
+            result["written"].append(member)
+        if SALES_DB_MEMBER not in dbs and isinstance(sales_rows, list):
             sales_store.replace_all(sales_rows)
             result["written"].append("sales.json (into the sales store)")
         return result

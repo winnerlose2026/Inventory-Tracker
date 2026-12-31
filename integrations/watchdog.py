@@ -42,6 +42,7 @@ FEED_MAX_AGE_HOURS = {
     "graph-renew": 26,
     "delivery-sync": 1.5,      # only inside its 10:00-03:59 UTC window
     "toast-nightly": 26,
+    "history": 50,             # nightly; one missed night catches itself up
     "backup": 26,
     "backup-offsite": 30,
     "bakery-workbook": 240,    # 10 days
@@ -65,6 +66,7 @@ FRIENDLY = {
     "graph-renew": "The mailbox subscription renewal",
     "delivery-sync": "The Lineage delivery-confirmation check",
     "toast-nightly": "The nightly Toast sales pull",
+    "history": "The nightly history update",
     "backup": "The hourly backup",
     "backup-offsite": "The daily off-site copy of the backup",
     "bakery-workbook": "The Bakery Model workbook import",
