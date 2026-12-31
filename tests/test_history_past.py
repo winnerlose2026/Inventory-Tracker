@@ -77,6 +77,8 @@ def test_import_lets_two_years_be_compared_and_the_build_leaves_it_alone():
     hs.build(NOW)
     assert hs.fingerprint() == before
     s = hs.query("store_usage", "quarter")
+    egg = hs.query("store_usage", "month", variety="Egg")         # a stated 0 is a 0
+    assert egg["series"][0]["values"] == [0.0] and egg["periods"][0]["partial"] is False
     assert s["series"][0]["values"] == [200.0] and s["periods"][0]["partial"] is True   # 1 month of 3
     assert hs.query("store_usage", "month")["periods"][0]["partial"] is False
 
@@ -96,6 +98,20 @@ def test_a_month_missing_a_warehouse_is_partial():
         ("2025-07", False), ("2025-08", True), ("2025-09", True)]
 
 
+def test_a_warehouse_with_no_old_reports_makes_the_old_total_partial():
+    _live()
+    _load()
+    with hs._connect() as con:                                    # stocked when the tracker began
+        con.execute("INSERT INTO sku VALUES (99, 'x', 'Plain', 'US Foods', 'Chicago, IL')")
+        con.execute("INSERT INTO sku_day VALUES ('2026-07-08', 99, 5, 1, 1)")
+    july = lambda **k: hs.query("used", "month", **k)["periods"][0]    # noqa: E731
+    assert july()["key"] == "2025-07" and july()["partial"] is True
+    assert july(warehouse=RB)["partial"] is False
+    with hs._connect() as con:                                    # its first load says it opened later
+        con.execute("INSERT INTO flow VALUES ('shipped', '1', '2026-04-18', 'US Foods', 'Chicago, IL', '', 952)")
+    assert july()["partial"] is False
+
+
 @pytest.mark.parametrize("body", [
     None, {"reports": {}}, {"reports": ["junk"]}, {"reports": [dict(WH, day="7/1/2025")]},
     {"reports": [dict(WH, day="2025-07-01", on_hand={"Rye": 5})]},
@@ -104,7 +120,8 @@ def test_a_month_missing_a_warehouse_is_partial():
     {"reports": [dict(WH, day="2099-07-01")]}, {"reports": [dict(WH, day="2025-07-01")] * 2},
     {"reports": [{"warehouse": "Mars", "day": "2025-07-01"}]},
     {"windows": [dict(WH, **{"from": "2025-07-01", "to": "2025-06-01", "cases": {}})]},
-    {"store_months": [{"month": "2025-13", "cases": {}}]}])
+    {"store_months": [{"month": "2025-13", "cases": {}}]},
+    {"store_months": [{"month": "2025-03", "cases": {"Egg": 1}}] * 2}])
 def test_a_bad_entry_saves_nothing(monkeypatch, body):
     monkeypatch.setenv("INVENTORY_API_TOKEN", "t")
     _live()
@@ -128,7 +145,7 @@ def test_the_route_is_a_dry_run_unless_told_otherwise(monkeypatch):
 def test_backups_carry_it_and_an_older_snapshot_does_not_wipe_it():
     from integrations import backups
     _live()
-    _load()
+    _load(store_months=[{"month": "2025-07", "cases": {"Plain": 200}}])
     want = hs.fingerprint()
     snap = backups.make_snapshot("test", record_feed=False)["name"]
     with hs._connect() as con:
@@ -140,5 +157,6 @@ def test_backups_carry_it_and_an_older_snapshot_does_not_wipe_it():
     with hs._connect(old) as con:                                 # as 1.7.0 wrote it
         con.execute("DROP VIEW any_day")
         con.execute("DROP TABLE past_day")
+        con.execute("DELETE FROM flow WHERE kind = 'store_usage'")
     hs.fingerprint(old), hs.describe_db(old), hs.restore_from(old)
     assert hs.fingerprint() == want

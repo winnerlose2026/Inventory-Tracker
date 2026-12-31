@@ -448,14 +448,28 @@ START_WINDOW = 45
 
 def _spans(con, cond: str, args: list) -> list:
     """[(distributor, warehouse, variety, first day, last day, sure)] per SKU:
-    the days it should have a figure for. ``sure``: the tracker saw it start."""
+    the days it should have a figure for. ``sure``: that first day is known,
+    not just the first report we happen to hold."""
     t0 = con.execute("SELECT MIN(day) FROM sku_day").fetchone()[0]
     limit = (date.fromisoformat(t0) + timedelta(days=START_WINDOW)).isoformat() if t0 else ""
-    return [(d, w, v, min(a, t0) if live and live <= limit else a, b, a == live and a > limit)
-            for d, w, v, live, a, b in con.execute(
-        "SELECT distributor, warehouse, variety, (SELECT MIN(day) FROM sku_day s WHERE "
-        "s.sku_id = sku.id), MIN(day), MAX(day) FROM any_day JOIN sku ON sku.id = sku_id "
-        f"WHERE {cond} GROUP BY sku.id", args)]
+    # A warehouse was stocked from its first Lineage load, reports or not.
+    opened = {(d, w): day for d, w, day in con.execute(
+        "SELECT distributor, warehouse, MIN(day) FROM flow WHERE kind='shipped' GROUP BY 1, 2")}
+    out = []
+    for d, w, v, live, a, b in con.execute(
+            "SELECT distributor, warehouse, variety, (SELECT MIN(day) FROM sku_day s WHERE "
+            "s.sku_id = sku.id), MIN(day), MAX(day) FROM any_day JOIN sku ON sku.id = sku_id "
+            f"WHERE {cond} GROUP BY sku.id", args):
+        first, sure = a, a == live and a > limit
+        load = opened.get((d, w), "9999")
+        if load < a:
+            first, sure = load, True
+        elif a == live and not sure:     # in stock before the tracker, since who knows when
+            first = "0001-01-01"
+        if live and live <= limit:
+            first = min(first, t0)
+        out.append((d, w, v, first, b, sure))
+    return out
 
 
 def _due(spans: list, a: str, b: str) -> int:
@@ -659,10 +673,14 @@ def restore_from(snapshot_db) -> int:
     n = 0
     with closing(sqlite3.connect(str(snapshot_db))) as snap, closing(_connect()) as con:
         con.execute("BEGIN IMMEDIATE")
+        # A snapshot from before the older reports were loaded (1.7.0) has
+        # neither half of them: what is live stays.
+        old = not _has(snap, "past_day")
         for t, cols in _TABLES.items():
-            if not _has(snap, t):        # a snapshot from before the table existed
+            if old and t == "past_day":
                 continue
-            con.execute(f"DELETE FROM {t}")
+            con.execute(f"DELETE FROM {t}" + (
+                " WHERE kind != 'store_usage'" if old and t == "flow" else ""))
             marks = ",".join("?" * cols)
             n += con.executemany(f"INSERT INTO {t} VALUES ({marks})",
                                  snap.execute(f"SELECT * FROM {t}")).rowcount

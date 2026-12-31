@@ -22,23 +22,29 @@ from integrations import history_store as hs
 
 HOLD_COUNT, HOLD_RATE, MAX_GAP = 14, 31, 45
 MAX_CASES = 5000
+
+
+class BadImport(ValueError):
+    """An entry the import refuses; the text is written here, for the operator."""
+
+
 # A truck shipped this many days before a count may land after it, and one
 # shipped this close to the next count has not landed yet.
 SLOW, FAST = 5, 3
 
 
 def _num(v, low=0) -> "float | None":
-    """A plain number in range, None for a blank; ValueError otherwise."""
+    """A plain number in range, None for a blank; BadImport otherwise."""
     if v is None:
         return None
     if isinstance(v, bool) or not isinstance(v, (int, float)) or not low <= v <= MAX_CASES:
-        raise ValueError(f"{v!r} is not a case count")
+        raise BadImport(f"{v!r} is not a case count")
     return float(v)
 
 
 def _date(v) -> str:
     if not isinstance(v, str) or hs._day(v) != v:
-        raise ValueError(f"{v!r} is not a YYYY-MM-DD day")
+        raise BadImport(f"{v!r} is not a YYYY-MM-DD day")
     return v
 
 
@@ -97,46 +103,47 @@ def derive(reports: list, windows: list, shipped=()) -> dict:
 
 
 def _clean(payload: dict, known: dict, today: str) -> tuple:
-    """(reports and windows per warehouse, store usage rows); ValueError names
+    """(reports and windows per warehouse, store usage rows); BadImport names
     the first bad entry."""
     by_wh: dict = {}
 
     def place(r):
         key = (r.get("distributor") or "", r.get("warehouse") or "")
         if key not in known:
-            raise ValueError(f"unknown warehouse {key}")
+            raise BadImport(f"unknown warehouse {key}")
         return key
 
     def lines(raw, key, low=0):
         got = {v: _num(n, low) for v, n in (raw or {}).items()}
         bad = [v for v in got if v not in known[key]]
         if bad:
-            raise ValueError(f"unknown variety {bad[0]!r} at {key[1]}")
+            raise BadImport(f"unknown variety {bad[0]!r} at {key[1]}")
         return {v: n for v, n in got.items() if n is not None}
 
     def one(r, i, what, fn):
         try:
             return fn(r)
         except (AttributeError, KeyError, TypeError, ValueError) as exc:
-            raise ValueError(f"{what} {i + 1}: {exc}") from exc
+            raise BadImport(f"{what} {i + 1}: " + (str(exc) if isinstance(exc, BadImport)
+                            else "a field is missing or malformed")) from exc
 
     def report(r):
         key, day = place(r), _date(r["day"])
         since = _date(r.get("rate_from") or day)
         if day >= today or not 0 <= _gap(since, day) <= MAX_GAP:
-            raise ValueError("day or rate_from out of range")
+            raise BadImport("day or rate_from out of range")
         row = {"day": day, "rate_from": since, "transfer": r.get("transfer") is True,
                "on_hand": lines(r.get("on_hand"), key),
                "weekly": lines(r.get("weekly"), key)}
         slot = by_wh.setdefault(key, ([], []))[0]
         if any(x["day"] == day for x in slot):
-            raise ValueError(f"two reports for {key[1]} on {day}")
+            raise BadImport(f"two reports for {key[1]} on {day}")
         slot.append(row)
 
     def window(r):
         key, a, b = place(r), _date(r["from"]), _date(r["to"])
         if b >= today or not 0 <= _gap(a, b) <= MAX_GAP:
-            raise ValueError("from / to out of range")
+            raise BadImport("from / to out of range")
         # A recount can make one week slightly negative; the total still holds.
         by_wh.setdefault(key, ([], []))[1].append(
             {"from": a, "to": b, "cases": lines(r["cases"], key, -50)})
@@ -144,21 +151,24 @@ def _clean(payload: dict, known: dict, today: str) -> tuple:
     def month(r):
         day = _date(r["month"] + "-01")
         if day >= today:
-            raise ValueError("a month still to come")
+            raise BadImport("a month still to come")
+        if r["month"] in months:
+            raise BadImport(f"two entries for {r['month']}")
+        months.add(r["month"])
         varieties = set().union(*known.values())
         bad = [v for v in r["cases"] if v not in varieties]
         if bad:
-            raise ValueError(f"unknown variety {bad[0]!r}")
-        return [("store_usage", r["month"], day, "", "NYC stores", v, _num(n) or 0.0)
-                for v, n in r["cases"].items()]
+            raise BadImport(f"unknown variety {bad[0]!r}")
+        return [("store_usage", r["month"], day, "", "NYC stores", v, _num(n))
+                for v, n in r["cases"].items() if n is not None]
 
     if not isinstance(payload, dict):
-        raise ValueError("a JSON object is needed")
-    stores = []
+        raise BadImport("a JSON object is needed")
+    stores, months = [], set()
     for what, fn in (("reports", report), ("windows", window), ("store_months", month)):
         rows = payload.get(what, [])
         if not isinstance(rows, list):
-            raise ValueError(f"{what} must be a list")
+            raise BadImport(f"{what} must be a list")
         for i, r in enumerate(rows):
             stores += one(r, i, what, fn) or []
     return by_wh, stores
@@ -199,7 +209,7 @@ def import_past(payload: dict, dry_run: bool = True) -> dict:
         con.executemany("DELETE FROM flow WHERE kind='store_usage' AND ref=?",
                         {(r[1],) for r in stores})
         con.executemany("INSERT INTO flow (kind, ref, day, distributor, warehouse, variety, "
-                        "amount) VALUES (?,?,?,?,?,?,?)", [r for r in stores if r[-1]])
+                        "amount) VALUES (?,?,?,?,?,?,?)", stores)
         if dry_run:
             con.rollback()
         else:

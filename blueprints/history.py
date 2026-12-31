@@ -63,12 +63,12 @@ def api_history_import():
     {dry_run: true, reports: [{distributor, warehouse, day, on_hand: {variety: cases},
     weekly: {variety: cases}, rate_from, transfer}], windows: [{distributor, warehouse, from, to,
     cases}], store_months: [{month: "2025-03", cases}]}. A dry run unless told not to."""
-    from integrations.history_past import import_past
+    from integrations.history_past import BadImport, import_past
     body = request.get_json(silent=True)
     try:
         dry = not (isinstance(body, dict) and body.get("dry_run") is False)
         return jsonify(import_past(body, dry_run=dry))
-    except ValueError as exc:
+    except BadImport as exc:
         return jsonify({"ok": False, "error": str(exc)}), 400
     except Exception as exc:  # noqa: BLE001
         _log_exc(exc, "history import")
