@@ -110,6 +110,11 @@ def test_a_warehouse_with_no_old_reports_makes_the_old_total_partial():
     with hs._connect() as con:                                    # its first load says it opened later
         con.execute("INSERT INTO flow VALUES ('shipped', '1', '2026-04-18', 'US Foods', 'Chicago, IL', '', 952)")
     assert july()["partial"] is False
+    # A variety added months later was not missing before that.
+    with hs._connect() as con:
+        con.execute("INSERT INTO sku VALUES (98, 'y', 'Rye', 'US Foods', 'Chicago, IL')")
+        con.execute("INSERT INTO sku_day VALUES ('2026-10-05', 98, 5, 1, 1)")
+        assert [x for x in hs._spans(con, "1=1", []) if x[2] == "Rye"][0][3:] == ("2026-10-05", "2026-10-05", True)
 
 
 @pytest.mark.parametrize("body", [
@@ -158,5 +163,9 @@ def test_backups_carry_it_and_an_older_snapshot_does_not_wipe_it():
         con.execute("DROP VIEW any_day")
         con.execute("DROP TABLE past_day")
         con.execute("DELETE FROM flow WHERE kind = 'store_usage'")
+        con.execute("DELETE FROM sku WHERE variety = 'Egg'")       # added after that snapshot
+        con.execute("UPDATE sku SET id = 50")
+    eggs = hs.query("used", "month", variety="Egg", until="2025-12-31")
     hs.fingerprint(old), hs.describe_db(old), hs.restore_from(old)
     assert hs.fingerprint() == want
+    assert hs.query("used", "month", variety="Egg", until="2025-12-31")["series"] == eggs["series"] != []

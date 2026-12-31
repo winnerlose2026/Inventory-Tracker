@@ -462,7 +462,7 @@ def _spans(con, cond: str, args: list) -> list:
             f"WHERE {cond} GROUP BY sku.id", args):
         first, sure = a, a == live and a > limit
         load = opened.get((d, w), "9999")
-        if load < a:
+        if load < a and not sure:        # not a new variety at an open warehouse
             first, sure = load, True
         elif a == live and not sure:     # in stock before the tracker, since who knows when
             first = "0001-01-01"
@@ -674,10 +674,19 @@ def restore_from(snapshot_db) -> int:
     with closing(sqlite3.connect(str(snapshot_db))) as snap, closing(_connect()) as con:
         con.execute("BEGIN IMMEDIATE")
         # A snapshot from before the older reports were loaded (1.7.0) has
-        # neither half of them: what is live stays.
+        # neither half of them: what is live stays, matched to its SKU by key
+        # because the snapshot's ids replace the live ones.
         old = not _has(snap, "past_day")
+        kept = con.execute(
+            "SELECT day, on_hand, used, rep_rate, item_key, variety, distributor, warehouse "
+            "FROM past_day JOIN sku ON sku.id = sku_id").fetchall() if old else []
         for t, cols in _TABLES.items():
-            if old and t == "past_day":
+            if old and t == "past_day":  # sku, the first table, is already swapped
+                con.execute("DELETE FROM past_day")
+                con.executemany("INSERT OR IGNORE INTO sku (item_key, variety, distributor, "
+                                "warehouse) VALUES (?,?,?,?)", {r[4:] for r in kept})
+                con.executemany("INSERT INTO past_day SELECT ?, id, ?, ?, ? FROM sku "
+                                "WHERE item_key = ?", [r[:5] for r in kept])
                 continue
             con.execute(f"DELETE FROM {t}" + (
                 " WHERE kind != 'store_usage'" if old and t == "flow" else ""))
