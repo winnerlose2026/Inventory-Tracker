@@ -114,7 +114,13 @@ def test_a_warehouse_with_no_old_reports_makes_the_old_total_partial():
     with hs._connect() as con:
         con.execute("INSERT INTO sku VALUES (98, 'y', 'Rye', 'US Foods', 'Chicago, IL')")
         con.execute("INSERT INTO sku_day VALUES ('2026-10-05', 98, 5, 1, 1)")
-        assert [x for x in hs._spans(con, "1=1", []) if x[2] == "Rye"][0][3:] == ("2026-10-05", "2026-10-05", True)
+        # A whole warehouse first counted late was stocked from its first load.
+        con.execute("INSERT INTO sku VALUES (97, 'z', 'Plain', 'US Foods', 'Houston, TX')")
+        con.execute("INSERT INTO sku_day VALUES ('2026-10-05', 97, 5, 1, 1)")
+        con.execute("INSERT INTO flow VALUES ('shipped', '2', '2025-07-01', 'US Foods', 'Houston, TX', '', 56)")
+        first = {x[1:3]: x[3] for x in hs._spans(con, "1=1", [])}
+    assert first[("Chicago, IL", "Rye")] == "2026-10-05" and first[("Houston, TX", "Plain")] == "2025-07-01"
+    assert july()["partial"] is True
 
 
 @pytest.mark.parametrize("body", [

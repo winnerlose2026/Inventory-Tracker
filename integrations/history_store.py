@@ -455,16 +455,22 @@ def _spans(con, cond: str, args: list) -> list:
     # A warehouse was stocked from its first Lineage load, reports or not.
     opened = {(d, w): day for d, w, day in con.execute(
         "SELECT distributor, warehouse, MIN(day) FROM flow WHERE kind='shipped' GROUP BY 1, 2")}
+    counted = {(d, w): day for d, w, day in con.execute(
+        "SELECT distributor, warehouse, MIN(day) FROM sku_day JOIN sku ON sku.id = sku_id "
+        "GROUP BY 1, 2")}
     out = []
     for d, w, v, live, a, b in con.execute(
             "SELECT distributor, warehouse, variety, (SELECT MIN(day) FROM sku_day s WHERE "
             "s.sku_id = sku.id), MIN(day), MAX(day) FROM any_day JOIN sku ON sku.id = sku_id "
             f"WHERE {cond} GROUP BY sku.id", args):
-        first, sure = a, a == live and a > limit
+        late = a == live and a > limit   # the tracker saw it start
+        first, sure = a, late
         load = opened.get((d, w), "9999")
-        if load < a and not sure:        # not a new variety at an open warehouse
+        if late and a > counted[(d, w)]:
+            pass                         # a new variety at a warehouse already counted
+        elif load < a:
             first, sure = load, True
-        elif a == live and not sure:     # in stock before the tracker, since who knows when
+        elif a == live and not late:     # in stock before the tracker, since who knows when
             first = "0001-01-01"
         if live and live <= limit:
             first = min(first, t0)
